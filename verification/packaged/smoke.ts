@@ -12,7 +12,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { nativeTerminal, type NativeDriver } from "./native-terminal";
 import { buildEvidence, writeEvidenceReport } from "./evidence";
 
@@ -81,7 +81,7 @@ export function parseSmokeOptions(argv: readonly string[]): SmokeOptions {
   if (
     evidenceDir &&
     (resolve(evidenceDir) === resolve(outputRoot) ||
-      resolve(evidenceDir).startsWith(resolve(outputRoot) + "/"))
+      resolve(evidenceDir).startsWith(resolve(outputRoot) + sep))
   )
     throw new Error("--evidence-dir must be outside the disposable output root");
   return {

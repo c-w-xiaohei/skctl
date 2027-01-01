@@ -2,7 +2,7 @@ import { createServer as httpServer, type IncomingMessage, type ServerResponse }
 import { createServer as httpsServer } from "node:https";
 import { connect } from "node:net";
 import type { AddressInfo } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -31,6 +31,13 @@ async function gitBinaries(): Promise<{ git: string; httpBackend: string }> {
     execPath,
     process.platform === "win32" ? "git-http-backend.exe" : "git-http-backend",
   );
+  // Fail fast with the actual resolution: on Windows `git --exec-path` output
+  // form is a machine fact this check records instead of assuming.
+  await stat(backend).catch(() => {
+    throw new Error(
+      `git-http-backend not found at ${backend} (git: ${git}, exec-path: ${execPath})`,
+    );
+  });
   return { git, httpBackend: backend };
 }
 

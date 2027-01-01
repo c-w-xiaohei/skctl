@@ -285,19 +285,25 @@ async function buildPlugin(outputRoot: string): Promise<void> {
       join(dist, "index.js"),
       join(workspace, "packages/opencode-adapter/dist/index.js"),
     );
-    await run(["tar", "-C", staging, "-czf", tarball, "package"]);
-    const tarContents = (await run(["tar", "-tzf", tarball])).stdout;
+    // Bun.Archive creates and reads the tarball in-process: depending on the
+    // host tar would tie validation to its text listing, whose line endings
+    // and formatting differ across platforms.
+    await Bun.Archive.write(
+      tarball,
+      Object.fromEntries(
+        await Promise.all(
+          pluginPackageFiles.map(async (file) => [
+            `package/${file}`,
+            Bun.file(join(packageRoot, file)),
+          ]),
+        ),
+      ),
+      { compress: "gzip" },
+    );
     const expected = pluginPackageFiles.map((file) => `package/${file}`).sort();
-    if (
-      JSON.stringify(
-        tarContents
-          .trim()
-          .split("\n")
-          .filter((entry) => !entry.endsWith("/"))
-          .sort(),
-      ) !== JSON.stringify(expected)
-    )
-      throw new Error("Plugin tarball content validation failed");
+    const contents = [...(await new Bun.Archive(await readFile(tarball)).files()).keys()].sort();
+    if (JSON.stringify(contents) !== JSON.stringify(expected))
+      throw new Error(`Unexpected plugin tarball contents: ${contents.join(", ")}`);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }

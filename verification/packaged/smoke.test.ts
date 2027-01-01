@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, normalize, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildMetadata, pluginPackageFiles } from "../../scripts/build";
 import {
@@ -159,18 +159,14 @@ describe("packaged release orchestration", () => {
       ]);
       expect(await build.exited).toBe(0);
       expect((await stat(join(pluginOutput, "opencode-adapter.js"))).isFile()).toBe(true);
-      const unpack = Bun.spawn([
-        "tar",
-        "-xzf",
-        join(pluginOutput, "opencode-adapter.tgz"),
-        "-C",
-        output,
-      ]);
-      expect(await unpack.exited).toBe(0);
+      const unpacked = await new Bun.Archive(
+        await readFile(join(pluginOutput, "opencode-adapter.tgz")),
+      ).extract(output);
+      expect(unpacked).toBeGreaterThan(0);
       const packageRoot = join(output, "package");
       expect(
         (await readdir(packageRoot, { recursive: true })).filter((path) => path !== "dist").sort(),
-      ).toEqual([...pluginPackageFiles].sort());
+      ).toEqual(pluginPackageFiles.map((file) => normalize(file)).sort());
       const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
       expect(manifest.name).toBe("@skctl/opencode-adapter");
       expect(manifest.version).toBe(version);

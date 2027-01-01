@@ -12,7 +12,7 @@ jobs:
           - runner: ubuntu-latest
             artifact: skctl-linux-x64
             tui: sktui-linux-x64
-          - runner: macos-14
+          - runner: macos-latest
             artifact: skctl-darwin-arm64
             tui: sktui-darwin-arm64
           - runner: windows-latest
@@ -43,6 +43,8 @@ jobs:
         run: bun run build:tui
       - name: Test packaged orchestration
         run: bun run test:packaged
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: runner.os == 'Windows'
       - name: Run packaged smoke checks
         run: bun run smoke:packaged -- --artifact ${{ github.workspace }}/dist/${{ matrix.artifact }} --tui-artifact ${{ github.workspace }}/dist/${{ matrix.tui }} --output-root ${{ runner.temp }}/skctl-packaged
       - uses: actions/upload-artifact@v4

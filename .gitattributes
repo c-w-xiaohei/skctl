@@ -1,0 +1,3 @@
+# Test fixtures and build validation compare exact bytes; checkout must not
+# depend on the host core.autocrlf. Binary assets are unaffected by text=auto.
+* text=auto eol=lf
