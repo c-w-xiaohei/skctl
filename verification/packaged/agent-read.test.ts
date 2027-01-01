@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { bindingDigest } from "../../packages/skill-core/src/source/identity";
+import { buildMetadata } from "../../scripts/build";
 
 test("packaged Agent reads legacy snapshots offline without migration writes or directory hashing", async () => {
   const root = await mkdtemp(join(tmpdir(), "packaged-agent-read-"));
@@ -48,7 +49,15 @@ test("packaged Agent reads legacy snapshots offline without migration writes or 
     await writeFile(join(state, "state.json"), bytes);
     for (const path of ["references/one.md", "SKILL.md"]) {
       const child = Bun.spawn(
-        [resolve("dist/skctl-linux-x64"), "--project", root, "agent", "read", "c:guide", path],
+        [
+          resolve("dist", buildMetadata.nativeArtifact),
+          "--project",
+          root,
+          "agent",
+          "read",
+          "c:guide",
+          path,
+        ],
         {
           env: { ...process.env, SKCTL_STATE_DIR: state, XDG_CONFIG_HOME: join(root, "config") },
           stdin: "ignore",

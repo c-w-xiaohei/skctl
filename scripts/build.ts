@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { arch, platform, tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const workspace = resolve(import.meta.dir, "..");
@@ -93,11 +93,13 @@ async function sha256(path: string): Promise<string> {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
+// Returned paths must compare equal to the forward-slash allowlists and
+// publish forward-slash entries in SHA256SUMS, so segments join with posix.
 async function regularFiles(root: string, prefix = ""): Promise<string[]> {
   const entries = await readdir(join(root, prefix), { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
-    const name = join(prefix, entry.name);
+    const name = posix.join(prefix, entry.name);
     if (entry.isDirectory()) files.push(...(await regularFiles(root, name)));
     else if (entry.isFile()) files.push(name);
   }

@@ -33,14 +33,14 @@ jobs:
         run: bun run test:providers
       - name: Run integration tests
         run: bun run test:integration
+      - name: Package plugin
+        run: bun run pack:plugin
       - name: Run interface tests
         run: bun run test:interfaces
       - name: Build independent CLI
         run: bun run build:cli
       - name: Build independent TUI
         run: bun run build:tui
-      - name: Package plugin
-        run: bun run pack:plugin
       - name: Test packaged orchestration
         run: bun run test:packaged
       - name: Run packaged smoke checks

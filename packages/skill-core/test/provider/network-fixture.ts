@@ -20,25 +20,36 @@ export async function command(
   if (status) throw new Error(`${cmd[0]} exited ${status}: ${err}`);
   return out.trim();
 }
+// The fixture drives the host Git installation through its smart HTTP CGI.
+// Neither binary lives at a fixed POSIX path outside Linux, so both are
+// resolved at runtime: git through PATH, the backend through `git --exec-path`.
+async function gitBinaries(): Promise<{ git: string; httpBackend: string }> {
+  const git = Bun.which("git");
+  if (!git) throw new Error("networkFixture requires git on PATH");
+  const execPath = await command(".", [git, "--exec-path"]);
+  const backend = join(
+    execPath,
+    process.platform === "win32" ? "git-http-backend.exe" : "git-http-backend",
+  );
+  return { git, httpBackend: backend };
+}
+
 export async function networkFixture() {
+  const { git: gitBinary, httpBackend } = await gitBinaries();
   const root = await mkdtemp(join(tmpdir(), "provider-network-"));
-  const git = (...args: string[]) => command(root, ["/usr/bin/git", ...args]);
+  const git = (...args: string[]) => command(root, [gitBinary, ...args]);
   const work = join(root, "work"),
     bare = join(root, "remote.git");
   await mkdir(work);
-  await command(work, ["/usr/bin/git", "init"]);
-  await command(work, ["/usr/bin/git", "config", "user.email", "test@example.test"]);
-  await command(work, ["/usr/bin/git", "config", "user.name", "Test"]);
+  await command(work, [gitBinary, "init"]);
+  await command(work, [gitBinary, "config", "user.email", "test@example.test"]);
+  await command(work, [gitBinary, "config", "user.name", "Test"]);
   await writeFile(join(work, "history-only.txt"), "historical content must not be acquired\n");
-  await command(work, ["/usr/bin/git", "add", "."]);
-  await command(work, ["/usr/bin/git", "commit", "-m", "history"]);
-  const historicalCommit = await command(work, ["/usr/bin/git", "rev-parse", "HEAD"]);
-  const historicalBlob = await command(work, [
-    "/usr/bin/git",
-    "rev-parse",
-    "HEAD:history-only.txt",
-  ]);
-  await command(work, ["/usr/bin/git", "tag", "historical"]);
+  await command(work, [gitBinary, "add", "."]);
+  await command(work, [gitBinary, "commit", "-m", "history"]);
+  const historicalCommit = await command(work, [gitBinary, "rev-parse", "HEAD"]);
+  const historicalBlob = await command(work, [gitBinary, "rev-parse", "HEAD:history-only.txt"]);
+  await command(work, [gitBinary, "tag", "historical"]);
   await rm(join(work, "history-only.txt"));
   await mkdir(join(work, "unrelated"));
   await writeFile(
@@ -48,20 +59,20 @@ export async function networkFixture() {
   await writeFile(join(work, "unrelated", "resource.txt"), "unselected resource\n".repeat(4096));
   await writeFile(join(work, "SKILL.md"), "---\nname: network\ndescription: Network\n---\n");
   await writeFile(join(work, "copy.md"), "---\nname: network\ndescription: Network\n---\n");
-  await command(work, ["/usr/bin/git", "add", "."]);
-  await command(work, ["/usr/bin/git", "commit", "-m", "fixture"]);
-  const commit = await command(work, ["/usr/bin/git", "rev-parse", "HEAD"]);
-  const selectedBlob = await command(work, ["/usr/bin/git", "rev-parse", "HEAD:SKILL.md"]);
+  await command(work, [gitBinary, "add", "."]);
+  await command(work, [gitBinary, "commit", "-m", "fixture"]);
+  const commit = await command(work, [gitBinary, "rev-parse", "HEAD"]);
+  const selectedBlob = await command(work, [gitBinary, "rev-parse", "HEAD:SKILL.md"]);
   const unrelatedBlob = await command(work, [
-    "/usr/bin/git",
+    gitBinary,
     "rev-parse",
     "HEAD:unrelated/resource.txt",
   ]);
   await git("init", "--bare", bare);
   await git(`--git-dir=${bare}`, "config", "uploadpack.allowFilter", "true");
   await git(`--git-dir=${bare}`, "config", "uploadpack.allowAnySHA1InWant", "true");
-  await command(work, ["/usr/bin/git", "push", bare, "HEAD:main"]);
-  await command(work, ["/usr/bin/git", "push", bare, "refs/tags/historical"]);
+  await command(work, [gitBinary, "push", bare, "HEAD:main"]);
+  await command(work, [gitBinary, "push", bare, "refs/tags/historical"]);
   const routes: string[] = [];
   const transfers: { wants: string[]; objects: string[]; bytes: number }[] = [];
   let direct = 0;
@@ -71,7 +82,7 @@ export async function networkFixture() {
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const body = Buffer.concat(chunks);
     const wants = [...body.toString().matchAll(/want ([0-9a-f]{40})/gu)].map((match) => match[1]!);
-    const child = Bun.spawn(["/usr/lib/git-core/git-http-backend"], {
+    const child = Bun.spawn([httpBackend], {
       env: {
         ...process.env,
         GIT_PROJECT_ROOT: root,
@@ -144,7 +155,7 @@ export async function networkFixture() {
         if (pack.subarray(0, 4).toString() !== "PACK") throw new Error("Fixture expected Git pack");
         const audit = join(root, `audit-${transfers.length}.git`);
         await git("init", "--bare", audit);
-        const index = Bun.spawn(["/usr/bin/git", `--git-dir=${audit}`, "index-pack", "--stdin"], {
+        const index = Bun.spawn([gitBinary, `--git-dir=${audit}`, "index-pack", "--stdin"], {
           stdin: pack,
           stdout: "pipe",
           stderr: "pipe",

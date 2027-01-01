@@ -21,6 +21,8 @@ jobs:
         run: bun run test:providers
       - name: Run integration tests
         run: bun run test:integration
+      - name: Package plugin
+        run: bun run pack:plugin
       - name: Run interface tests
         run: bun run test:interfaces
   native:
