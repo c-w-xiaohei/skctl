@@ -1,6 +1,11 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
-import type { WorkspaceView, UpdateObservation } from "@skctl/core";
+import {
+  ProviderUnavailable,
+  type OperationResult,
+  type UpdateObservation,
+  type WorkspaceView,
+} from "@skctl/core";
 import {
   InputRenderable,
   ScrollBoxRenderable,
@@ -13,7 +18,9 @@ import { ButtonRenderable } from "@tuiparts/core/button";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect } from "effect";
 import { App } from "../src/app";
+import { testCoreRuntime } from "./test-core-runtime";
 import { openMainPage } from "./main-page-controls";
 import { collectionFilterPathKey } from "../src/collections/collection-filter-tree";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
@@ -32,6 +39,8 @@ const viewports = [
   [80, 16],
   [43, 30],
 ] as const;
+const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
+
 async function renderApp(
   core: ReturnType<typeof directSourceCore>,
   size = { width: 80, height: 24 },
@@ -47,7 +56,10 @@ async function renderApp(
     await rm(cache, { recursive: true, force: true });
   };
   try {
-    setup = await testRender(() => <App core={core} exit={() => {}} />, size);
+    setup = await testRender(
+      () => <App {...testCoreRuntime()} core={core} exit={() => {}} />,
+      size,
+    );
     return { setup, dispose };
   } catch (error) {
     await dispose();
@@ -126,26 +138,26 @@ function updateCore(projection: WorkspaceView) {
   const updates: unknown[] = [];
   const reads: unknown[] = [];
   const core = directSourceCore(projection, {
-    getUpdateBaseline: async (_options, { source }) => ({
-      value: `checked-${source}`,
-      diagnostics: [],
-    }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks.push(source);
-      const paths = projection.installedSkills
-        .filter((skill) => skill.address.source === source)
-        .map((skill) => skill.address.path);
-      completed.push(source);
-      return { value: observation(source, paths), diagnostics: [] };
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      updates.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      reads.push(request);
-      throw new Error("Updates navigation must not read installed Skill content");
-    },
+    getUpdateBaseline: ({ source }) => Effect.succeed(result(`checked-${source}`)),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        const paths = projection.installedSkills
+          .filter((skill) => skill.address.source === source)
+          .map((skill) => skill.address.path);
+        completed.push(source);
+        return Effect.succeed(result(observation(source, paths)));
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        updates.push(request);
+        return Effect.succeed(result(undefined));
+      }),
+    loadInstalledSkill: (request) =>
+      Effect.suspend(() => {
+        reads.push(request);
+        return Effect.die(new Error("Updates navigation must not read installed Skill content"));
+      }),
   });
   return { core, checks, completed, updates, reads };
 }
@@ -229,23 +241,23 @@ test.each([12, 2])(
     const completed: string[] = [];
     const reads: unknown[] = [];
     const core = directSourceCore(projection, {
-      getUpdateBaseline: async (_options, { source }) => ({
-        value: `checked-${source}`,
-        diagnostics: [],
-      }),
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        checks.push(source);
-        try {
-          if (source === "source-12") throw new Error(longFailure);
-          return { value: observation(source, []), diagnostics: [] };
-        } finally {
-          completed.push(source);
-        }
-      },
-      loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        reads.push(request);
-        throw new Error("Opening Updates must not read installed content");
-      },
+      getUpdateBaseline: ({ source }) => Effect.succeed(result(`checked-${source}`)),
+      checkUpdate: ({ source }) =>
+        Effect.suspend(() => {
+          checks.push(source);
+          try {
+            if (source === "source-12")
+              return Effect.fail(new ProviderUnavailable({ message: longFailure }));
+            return Effect.succeed(result(observation(source, [])));
+          } finally {
+            completed.push(source);
+          }
+        }),
+      loadInstalledSkill: (request) =>
+        Effect.suspend(() => {
+          reads.push(request);
+          return Effect.die(new Error("Opening Updates must not read installed content"));
+        }),
     });
     const mounted = await renderApp(core, { width: 80, height: 16 });
     const { setup } = mounted;
@@ -299,13 +311,15 @@ test.each([12, 2])(
               !current.isDestroyed &&
               !!current.parent &&
               setup.renderer.currentFocusedRenderable === current &&
-              detailText(current.content).includes(longFailure)
+              // Since OpenTUI 0.9 children live on the ScrollBox itself; its
+              // content facade only forwards the same child list.
+              detailText(current).includes(longFailure)
             );
           });
           const detail = setup.renderer.root.findDescendantById(
             "updates-feedback-pane",
           ) as ScrollBoxRenderable;
-          expect(detailText(detail.content)).toContain(longFailure);
+          expect(detailText(detail)).toContain(longFailure);
           expect(detail.screenY + detail.height).toBeLessThanOrEqual(height - 1);
           setup.mockInput.pressKey("END");
           await setup.renderOnce();
@@ -514,18 +528,15 @@ test("An empty Source draft submits all legal targets; Stop before mutation keep
   const get = fixture.core.getWorkspace;
   let holdSubmission = false;
   let heldSignal: AbortSignal | undefined;
-  fixture.core.getWorkspace = async (_environment: import("@skctl/core").CoreOptions, options) => {
-    if (holdSubmission) {
-      heldSignal = options?.signal;
-      await new Promise<void>((_resolve, reject) => {
-        options!.signal!.addEventListener(
-          "abort",
-          () => reject(Object.assign(new Error("Stopped before mutation"), { code: "CANCELLED" })),
-          { once: true },
-        );
-      });
-    }
-    return get(_environment, options);
+  fixture.core.getWorkspace = () => {
+    if (!holdSubmission) return get();
+    type Workspace = Effect.Success<ReturnType<typeof get>>;
+    // The request is interruptible in runCore; Stop reaches it as fiber
+    // interruption, which the callback's signal reports exactly like the
+    // fixture's old manual abort listener.
+    return Effect.callback<Workspace>((resume, signal) => {
+      heldSignal = signal;
+    });
   };
   const mounted = await renderApp(fixture.core);
   const { setup } = mounted;

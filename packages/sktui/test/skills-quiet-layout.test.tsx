@@ -5,6 +5,7 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { enterLive, filterUncollectedSkills, openAllInstalledSkills } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 for (const [width, height] of [
   [120, 30],
@@ -13,7 +14,9 @@ for (const [width, height] of [
 ]) {
   test(`Skills keeps a quiet fixed header before and after filtering at ${width}x${height}`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height },
     );
     try {

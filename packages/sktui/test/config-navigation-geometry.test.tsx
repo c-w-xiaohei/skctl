@@ -10,13 +10,20 @@ import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { enterLive, focusLive, parsedEnter } from "./reader-test-controls";
 import { openSettingsCategory } from "./settings-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 for (const level of ["global", "project", "local"] as const) {
   test.each([132, 139, 140, 144, 150, 100, 80, 79, 43])(
     `all ${level} configuration categories fit without moving chrome at %i columns`,
     async (width) => {
       const setup = await testRender(
-        () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+        () => (
+          <App
+            {...testCoreRuntime()}
+            core={directSourceCore(collectionsSourcesProjection())}
+            exit={() => {}}
+          />
+        ),
         { width, height: 24 },
       );
       const geometry = () =>

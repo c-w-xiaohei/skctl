@@ -44,11 +44,10 @@ export async function settleHighlighting(node: BaseRenderable): Promise<void> {
 }
 
 export async function waitForBody(setup: Setup, text: string) {
-  const contains = (node: BaseRenderable): boolean =>
-    (node instanceof CodeRenderable && node.plainText.includes(text)) ||
-    node.getChildren().some(contains);
-  await setup.waitFor(() => contains(setup.renderer.root));
-  await setup.renderOnce();
+  // Since OpenTUI 0.9 Markdown prose is painted by native TextRenderables, not
+  // CodeRenderables. What the user can read is the frame text; only actual
+  // fenced code blocks still highlight asynchronously.
+  await setup.waitForFrame((frame) => frame.includes(text));
   await settleHighlighting(setup.renderer.root);
   await setup.flush();
   expect(setup.captureCharFrame()).toContain(text);

@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "format:check": "oxfmt --check",
-    "typecheck": "./scripts/resource-run.sh sh -c 'bun node_modules/typescript/bin/tsc -p packages/skill-core/tsconfig.json --noEmit && bun node_modules/typescript/bin/tsc -p packages/skctl/tsconfig.json --noEmit && bun node_modules/typescript/bin/tsc -p packages/sktui/tsconfig.json --noEmit && bun node_modules/typescript/bin/tsc -p packages/opencode-adapter/tsconfig.json --noEmit'",
+    "typecheck": "bun node_modules/typescript/bin/tsc -p packages/skill-core/tsconfig.json --noEmit && bun node_modules/typescript/bin/tsc -p packages/skctl/tsconfig.json --noEmit && bun node_modules/typescript/bin/tsc -p packages/sktui/tsconfig.json --noEmit && bun node_modules/typescript/bin/tsc -p packages/opencode-adapter/tsconfig.json --noEmit",
     "lint": "oxlint --deny-warnings",
     "schema:write": "bun scripts/schema.ts write",
     "schema:check": "bun scripts/schema.ts check",
@@ -21,20 +21,20 @@
     "test:providers": "bun test packages/skill-core/test/provider",
     "test:integration": "bun test packages/skill-core/test/integration",
     "test:cli": "bun test packages/skctl/test",
-    "test:tui": "./scripts/resource-run.sh bun test --max-concurrency=1 --preload @opentui/solid/preload --preload ./packages/sktui/test/test-renderer-preload.ts packages/sktui/test",
+    "test:tui": "bun test --max-concurrency=1 --preload @opentui/solid/preload --preload ./packages/sktui/test/test-renderer-preload.ts packages/sktui/test",
     "dev:tui": "bun --preload @opentui/solid/preload packages/sktui/src/main.ts",
     "test:interfaces": "bun run test:cli && bun run test:tui && bun test packages/opencode-adapter/test packages/integrations/test",
     "test:packaged": "bun test verification/packaged",
     "smoke:packaged": "bun verification/packaged/smoke.ts",
-    "build:cli": "./scripts/resource-run.sh bun scripts/build.ts cli",
-    "build:tui": "./scripts/resource-run.sh bun scripts/build.ts tui",
-    "build:native": "./scripts/resource-run.sh bun scripts/build.ts native",
-    "pack:plugin": "./scripts/resource-run.sh bun scripts/build.ts plugin"
+    "build:cli": "bun scripts/build.ts cli",
+    "build:tui": "bun scripts/build.ts tui",
+    "build:native": "bun scripts/build.ts native",
+    "pack:plugin": "bun scripts/build.ts plugin"
   },
   "devDependencies": {
     "@opencode-ai/sdk": "1.18.4",
-    "@types/bun": "1.4.3",
-    "@valibot/to-json-schema": "1.8.0",
+    "@types/bun": "1.5.0",
+    "effect": "4.2.2",
     "husky": "9.1.7",
     "opencode-ai": "1.18.4",
     "oxfmt": "0.59.0",
@@ -42,8 +42,8 @@
     "typescript": "7.0.2"
   },
   "overrides": {
-    "@opentui/core": "0.5.14",
-    "@opentui/solid": "0.5.14"
+    "@opentui/core": "0.9.19",
+    "@opentui/solid": "0.9.19"
   },
   "engines": {
     "bun": ">=1.4.3"

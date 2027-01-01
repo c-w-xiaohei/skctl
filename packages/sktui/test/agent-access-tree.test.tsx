@@ -8,6 +8,8 @@ import { readerProjection } from "./installed-reader.fixture";
 import { openMainPage } from "./main-page-controls";
 import { live, parsedEscape, focusLive } from "./reader-test-controls";
 import { openAgentAccess, press, rowId, selected, waitForBody } from "./agent-access-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 const owner = { level: "project" as const, file: "/project.jsonc", pointer: "/collections/root" };
 function projection(childSkillCount = 0) {
   const base = readerProjection();
@@ -57,16 +59,17 @@ async function clickPart(setup: Setup, key: string, part: "name" | "disclosure",
 }
 function readingCore(childSkillCount = 0, reads: string[] = []) {
   return directSourceCore(projection(childSkillCount), {
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => {
-      reads.push(`${address.source}/${address.path}`);
-      return {
-        address,
-        name: address.path,
-        description: "",
-        rawText: "Installed guide body",
-        markdownText: "# Guide\n\nInstalled guide body",
-      };
-    },
+    loadInstalledSkill: ({ address }) =>
+      Effect.suspend(() => {
+        reads.push(`${address.source}/${address.path}`);
+        return Effect.succeed({
+          address,
+          name: address.path,
+          description: "",
+          rawText: "Installed guide body",
+          markdownText: "# Guide\n\nInstalled guide body",
+        });
+      }),
   });
 }
 const rootPathKey = JSON.stringify([["root", null]]);
@@ -93,10 +96,13 @@ test.each([43, 120])(
         })),
       },
     };
-    const setup = await testRender(() => <App core={directSourceCore(fixture)} exit={() => {}} />, {
-      width,
-      height: 24,
-    });
+    const setup = await testRender(
+      () => <App {...testCoreRuntime()} core={directSourceCore(fixture)} exit={() => {}} />,
+      {
+        width,
+        height: 24,
+      },
+    );
     try {
       await openAgentAccess(setup);
       await focusLive(setup, "current-exposure-browser");
@@ -136,10 +142,13 @@ test.each([43, 120])(
 test.each(["RETURN", "TAB"])(
   "Agent Catalog %s enters the selected Collection preview and Back restores its tree",
   async (key) => {
-    const setup = await testRender(() => <App core={readingCore(1)} exit={() => {}} />, {
-      width: 43,
-      height: 13,
-    });
+    const setup = await testRender(
+      () => <App {...testCoreRuntime()} core={readingCore(1)} exit={() => {}} />,
+      {
+        width: 43,
+        height: 13,
+      },
+    );
     try {
       const tree = await openAgentAccess(setup);
       await focusLive(setup, tree.id);
@@ -191,17 +200,19 @@ test("Agent selection never shows another Skill body before activation", async (
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(fixture, {
-          loadInstalledSkill: async (_env, { address }) => {
-            reads.push(address.path);
-            return {
-              address,
-              name: address.path,
-              description: "",
-              rawText: `Body ${address.path}`,
-              markdownText: `Body ${address.path}`,
-            };
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              reads.push(address.path);
+              return Effect.succeed({
+                address,
+                name: address.path,
+                description: "",
+                rawText: `Body ${address.path}`,
+                markdownText: `Body ${address.path}`,
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -235,7 +246,7 @@ test("Agent selection never shows another Skill body before activation", async (
 });
 test("RENDER Agent access opens with folded Use roots and Right reveals one layer", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection(1))} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection(1))} exit={() => {}} />,
     { width: 144, height: 40 },
   );
   try {
@@ -267,7 +278,7 @@ test("RENDER Agent access opens with folded Use roots and Right reveals one laye
 });
 test("RENDER Agent access disclosure has three real Button cells and never opens a Collection", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 80, height: 40 },
   );
   try {
@@ -288,7 +299,7 @@ test("RENDER Agent access disclosure has three real Button cells and never opens
 });
 test("Agent name click only selects, Right expands and Enter enters the same object", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -316,16 +327,18 @@ test("Agent Skill activation opens the exact cached content and Back restores it
   const mutations: string[] = [];
   const core = {
     ...readingCore(12, reads),
-    installSkills: async () => {
-      mutations.push("install");
-      throw new Error("Unexpected install");
-    },
-    updateSkills: async () => {
-      mutations.push("update");
-      throw new Error("Unexpected update");
-    },
+    installSkills: () =>
+      Effect.suspend(() => {
+        mutations.push("install");
+        return Effect.die(new Error("Unexpected install"));
+      }),
+    updateSkills: () =>
+      Effect.suspend(() => {
+        mutations.push("update");
+        return Effect.die(new Error("Unexpected update"));
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 144,
     height: 40,
   });
@@ -371,7 +384,7 @@ test("Agent Skill activation opens the exact cached content and Back restores it
 });
 test("RENDER Agent access tree consumes leaf Right and root Left while Skill Left returns its parent", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -398,7 +411,7 @@ test("RENDER Agent access tree consumes leaf Right and root Left while Skill Lef
 });
 test("RENDER Agent access collapsing a root glyph with its direct Skill selected selects the root", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -418,7 +431,7 @@ test("RENDER Agent access collapsing a root glyph with its direct Skill selected
 });
 test("RENDER Agent access collapsing a Reference glyph with its direct Skill selected returns to that Reference", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection(12))} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection(12))} exit={() => {}} />,
     { width: 80, height: 40 },
   );
   try {
@@ -441,10 +454,13 @@ test("RENDER Agent access collapsing a Reference glyph with its direct Skill sel
 });
 test("RENDER Agent access Escape restores a non-root Skill path, tree scroll and expansion without another content read", async () => {
   const reads: string[] = [];
-  const setup = await testRender(() => <App core={readingCore(12, reads)} exit={() => {}} />, {
-    width: 144,
-    height: 16,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={readingCore(12, reads)} exit={() => {}} />,
+    {
+      width: 144,
+      height: 16,
+    },
+  );
   try {
     const tree = await openAgentAccess(setup);
     await clickPart(setup, rootPathKey, "name");
@@ -460,6 +476,9 @@ test("RENDER Agent access Escape restores a non-root Skill path, tree scroll and
     expect(selectedScroll).toBeGreaterThan(0);
     const readsBefore = [...reads];
     await press(setup, "RETURN");
+    // The Reader settles asynchronously after the activation keypress: focus
+    // transfer is observable, so wait for it rather than reading one frame early.
+    await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "reader-scrollbox");
     expect(setup.renderer.currentFocusedRenderable?.id).toBe("reader-scrollbox");
     await parsedEscape(setup);
     await setup.flush();

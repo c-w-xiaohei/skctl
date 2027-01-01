@@ -7,6 +7,7 @@ import { openMainPage } from "./main-page-controls";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
 import { selectScrollOffset } from "../src/select-scroll";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
@@ -62,7 +63,9 @@ function sourcesProjection(): WorkspaceView {
 
 test("RENDER Sources restores exact selected source and native offset after Inspector replacement", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(sourcesProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(sourcesProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 24 },
   );
   try {

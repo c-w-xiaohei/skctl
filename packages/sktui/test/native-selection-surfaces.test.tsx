@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { MarkdownRenderable, ScrollBoxRenderable, TextBufferRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
-import { SkctlError } from "@skctl/core";
+import { Effect } from "effect";
+import { ResourceNotFound } from "@skctl/core";
 import { App } from "../src/app";
 import {
   enterLive,
@@ -14,6 +15,7 @@ import {
   selectedReaderTab,
 } from "./reader-test-controls";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerContent, readerProjection, readerResources } from "./installed-reader.fixture";
 type Setup = Awaited<ReturnType<typeof testRender>>;
 function selectionText(setup: Setup) {
@@ -73,10 +75,11 @@ async function dragFirstLine(setup: Setup, id: string, width: number) {
 function readerApp(overrides: Parameters<typeof directSourceCore>[1] = {}) {
   return (
     <App
+      {...testCoreRuntime()}
       core={directSourceCore(readerProjection(), {
         ...overrides,
-        loadInstalledSkill: async () => readerContent,
-        listInstalledResources: async () => readerResources,
+        loadInstalledSkill: () => Effect.succeed(readerContent),
+        listInstalledResources: () => Effect.succeed(readerResources),
       })}
       exit={() => {}}
     />
@@ -127,15 +130,13 @@ test("RENDER native text resource selection exposes file content through the ren
   const setup = await testRender(
     () =>
       readerApp({
-        readInstalledResource: async (
-          _environment: import("@skctl/core").CoreOptions,
-          request,
-        ) => ({
-          kind: "text" as const,
-          path: request.path,
-          text: "selectable resource text",
-          format: "text" as const,
-        }),
+        readInstalledResource: (request) =>
+          Effect.succeed({
+            kind: "text" as const,
+            path: request.path,
+            text: "selectable resource text",
+            format: "text" as const,
+          }),
       }),
     { width: 120, height: 40 },
   );
@@ -158,15 +159,13 @@ test("RENDER native unsupported-resource selection exposes descriptor metadata",
   const setup = await testRender(
     () =>
       readerApp({
-        readInstalledResource: async (
-          _environment: import("@skctl/core").CoreOptions,
-          request,
-        ) => ({
-          kind: "not-text" as const,
-          path: request.path,
-          reason: "binary",
-          metadata: { path: request.path, kind: "file" as const, size: 8 },
-        }),
+        readInstalledResource: (request) =>
+          Effect.succeed({
+            kind: "not-text" as const,
+            path: request.path,
+            reason: "binary",
+            metadata: { path: request.path, kind: "file" as const, size: 8 },
+          }),
       }),
     { width: 120, height: 40 },
   );
@@ -201,9 +200,8 @@ test("RENDER native resource read errors expose their typed code and message", a
   const setup = await testRender(
     () =>
       readerApp({
-        readInstalledResource: async () => {
-          throw new SkctlError("RESOURCE_NOT_FOUND", "resource moved");
-        },
+        readInstalledResource: () =>
+          Effect.fail(new ResourceNotFound({ message: "resource moved" })),
       }),
     { width: 120, height: 40 },
   );
@@ -239,15 +237,13 @@ test("RENDER native Markdown resource selection records the memory-renderer boun
   const setup = await testRender(
     () =>
       readerApp({
-        readInstalledResource: async (
-          _environment: import("@skctl/core").CoreOptions,
-          request,
-        ) => ({
-          kind: "text" as const,
-          path: request.path,
-          text: "# Resource heading\n\nstable prose for native selection",
-          format: "markdown" as const,
-        }),
+        readInstalledResource: (request) =>
+          Effect.succeed({
+            kind: "text" as const,
+            path: request.path,
+            text: "# Resource heading\n\nstable prose for native selection",
+            format: "markdown" as const,
+          }),
       }),
     { width: 120, height: 40 },
   );

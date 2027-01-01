@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as service from "../../src/source/service";
+import { failure, run, runExit } from "../effect-kit";
+import { Effect } from "effect";
 afterEach(() => {
   delete process.env.SKCTL_SOURCE_CACHE_DIR;
 });
@@ -24,28 +26,33 @@ async function fixture() {
     "---\nname: review\ndescription: First\n---\n",
   );
   const core = { cwd: root };
-  await api.registerSource(core, {
-    level: "project",
-    id: "local",
-    binding: { kind: "local", path: "./skills", root: "" },
-  });
-  await api.installSkills(core, { source: "local", paths: ["review"] });
+  await run(
+    api.registerSource({
+      level: "project",
+      id: "local",
+      binding: { kind: "local", path: "./skills", root: "" },
+    }),
+    core,
+  );
+  await run(api.installSkills({ source: "local", paths: ["review"] }), core);
   return { root, core };
 }
 test("update baselines persist across Core instances and invalidate for local content or installed state", async () => {
   const value = await fixture();
   try {
-    const initial = await api.getUpdateBaseline(value.core, { source: "local" });
+    const initial = await run(api.getUpdateBaseline({ source: "local" }), value.core);
     const restarted = { cwd: value.root };
-    expect((await api.getUpdateBaseline(restarted, { source: "local" })).value).toBe(initial.value);
+    expect((await run(api.getUpdateBaseline({ source: "local" }), restarted)).value).toBe(
+      initial.value,
+    );
     await writeFile(
       join(value.root, "skills", "review", "SKILL.md"),
       "---\nname: review\ndescription: Changed\n---\n",
     );
-    const afterLocalEdit = await api.getUpdateBaseline(restarted, { source: "local" });
+    const afterLocalEdit = await run(api.getUpdateBaseline({ source: "local" }), restarted);
     expect(afterLocalEdit.value).not.toBe(initial.value);
-    await api.uninstallSkills(restarted, { source: "local", paths: ["review"] });
-    expect((await api.getUpdateBaseline(restarted, { source: "local" })).value).not.toBe(
+    await run(api.uninstallSkills({ source: "local", paths: ["review"] }), restarted);
+    expect((await run(api.getUpdateBaseline({ source: "local" }), restarted)).value).not.toBe(
       afterLocalEdit.value,
     );
   } finally {
@@ -56,11 +63,11 @@ test("update baselines persist across Core instances and invalidate for local co
 test("identical bindings in isolated installation storage never share an update baseline", async () => {
   const value = await fixture();
   try {
-    const firstBaseline = await api.getUpdateBaseline(value.core, { source: "local" });
+    const firstBaseline = await run(api.getUpdateBaseline({ source: "local" }), value.core);
     process.env.SKCTL_STATE_DIR = join(value.root, "other-state");
     const isolated = { cwd: value.root };
-    await api.installSkills(isolated, { source: "local", paths: ["review"] });
-    const secondBaseline = await api.getUpdateBaseline(isolated, { source: "local" });
+    await run(api.installSkills({ source: "local", paths: ["review"] }), isolated);
+    const secondBaseline = await run(api.getUpdateBaseline({ source: "local" }), isolated);
     expect(secondBaseline.value).not.toBe(firstBaseline.value);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -70,14 +77,16 @@ test("identical bindings in isolated installation storage never share an update 
 test("update baseline rejects an installed source whose binding changed across restart", async () => {
   const value = await fixture();
   try {
-    const baseline = await api.getUpdateBaseline(value.core, { source: "local" });
+    const baseline = await run(api.getUpdateBaseline({ source: "local" }), value.core);
     await mkdir(join(value.root, "other-skills"));
     await writeFile(
       join(value.root, "skctl.jsonc"),
       '{ "sources": { "local": { "kind": "local", "path": "./other-skills", "root": "" } } }\n',
     );
     const restarted = { cwd: value.root };
-    await expect(api.getUpdateBaseline(restarted, { source: "local" })).rejects.toMatchObject({
+    expect(
+      failure(await runExit(api.getUpdateBaseline({ source: "local" }), restarted)),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(baseline.value).toBeDefined();
@@ -114,35 +123,44 @@ test("update baseline changes after a remote skill is re-materialized across res
       sourceTransport: (url: string) =>
         url === "https://example.test/skills.git" ? bare : undefined,
     };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: {
-        kind: "git",
-        origin: "https://example.test/skills.git",
-        root: "skills",
-        ref: "main",
-      },
-    });
-    const initial = await api.discoverSkills(core, { source: "remote" });
-    await api.installSkills(core, {
-      source: "remote",
-      paths: ["review"],
-      exactRevision: initial.value.exactRevision,
-    });
-    const before = await api.getUpdateBaseline(core, { source: "remote" });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: {
+          kind: "git",
+          origin: "https://example.test/skills.git",
+          root: "skills",
+          ref: "main",
+        },
+      }),
+      core,
+    );
+    const initial = await run(api.discoverSkills({ source: "remote" }), core);
+    await run(
+      api.installSkills({
+        source: "remote",
+        paths: ["review"],
+        exactRevision: initial.value.exactRevision,
+      }),
+      core,
+    );
+    const before = await run(api.getUpdateBaseline({ source: "remote" }), core);
     process.env.SKCTL_STATE_DIR = join(root, "other-state");
     const isolated = {
       cwd: root,
       sourceTransport: (url: string) =>
         url === "https://example.test/skills.git" ? bare : undefined,
     };
-    await api.installSkills(isolated, {
-      source: "remote",
-      paths: ["review"],
-      exactRevision: initial.value.exactRevision,
-    });
-    expect((await api.getUpdateBaseline(isolated, { source: "remote" })).value).not.toBe(
+    await run(
+      api.installSkills({
+        source: "remote",
+        paths: ["review"],
+        exactRevision: initial.value.exactRevision,
+      }),
+      isolated,
+    );
+    expect((await run(api.getUpdateBaseline({ source: "remote" }), isolated)).value).not.toBe(
       before.value,
     );
     process.env.SKCTL_STATE_DIR = join(root, "state");
@@ -154,9 +172,12 @@ test("update baseline changes after a remote skill is re-materialized across res
     await git(work, "commit", "-m", "second");
     const revision = await git(work, "rev-parse", "HEAD");
     await git(work, "push", "origin", "HEAD:main");
-    await api.updateSkills(core, { source: "remote", paths: ["review"], exactRevision: revision });
+    await run(
+      api.updateSkills({ source: "remote", paths: ["review"], exactRevision: revision }),
+      core,
+    );
     const restarted = { cwd: root };
-    expect((await api.getUpdateBaseline(restarted, { source: "remote" })).value).not.toBe(
+    expect((await run(api.getUpdateBaseline({ source: "remote" }), restarted)).value).not.toBe(
       before.value,
     );
   } finally {
@@ -171,24 +192,31 @@ test("reviewed baselines guard updates; an unreviewed invocation captures its ow
       join(value.root, "skills", "review", "SKILL.md"),
       "---\nname: review\ndescription: Second\n---\n",
     );
-    const observation = await api.checkUpdate(value.core, { source: "local" });
+    const observation = await run(api.checkUpdate({ source: "local" }), value.core);
     const baseline = observation.value.baseline;
     expect(baseline).toBeDefined();
     if (!baseline) throw new Error("checkUpdate must return an update baseline");
-    expect((await api.getUpdateBaseline(value.core, { source: "local" })).value).toBe(baseline);
+    expect((await run(api.getUpdateBaseline({ source: "local" }), value.core)).value).toBe(
+      baseline,
+    );
     await writeFile(
       join(value.root, "skills", "review", "SKILL.md"),
       "---\nname: review\ndescription: Third\n---\n",
     );
-    await expect(
-      api.updateSkills(value.core, {
-        source: "local",
-        paths: ["review"],
-        expectedBaseline: baseline,
-      }),
-    ).rejects.toMatchObject({ code: "TRANSACTION_CONFLICT" });
-    await api.updateSkills(value.core, { source: "local", paths: ["review"] });
-    expect((await api.getWorkspace(value.core)).value.installedSkills[0]).toMatchObject({
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "local",
+            paths: ["review"],
+            expectedBaseline: baseline,
+          }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({ code: "TRANSACTION_CONFLICT" });
+    await run(api.updateSkills({ source: "local", paths: ["review"] }), value.core);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills[0]).toMatchObject({
       description: "Third",
     });
   } finally {
@@ -199,19 +227,27 @@ test("reviewed baselines guard updates; an unreviewed invocation captures its ow
 test("checkUpdate rejects a local change after candidate capture instead of returning mixed metadata and baseline", async () => {
   const value = await fixture();
   const compare = service.compareSource;
-  const inspection = spyOn(service, "compareSource").mockImplementation(async (...args) => {
-    const result = await compare(...args);
-    await writeFile(
-      join(value.root, "skills", "review", "SKILL.md"),
-      "---\nname: review\ndescription: Unseen\n---\n",
-    );
-    return result;
-  });
+  const inspection = spyOn(service, "compareSource").mockImplementation(
+    (...args: Parameters<typeof service.compareSource>) =>
+      Effect.gen(function* () {
+        const result = yield* compare(...args);
+        yield* Effect.promise(() =>
+          writeFile(
+            join(value.root, "skills", "review", "SKILL.md"),
+            "---\nname: review\ndescription: Unseen\n---\n",
+          ),
+        );
+        // An online comparison never yields undefined; that branch is retained-only.
+        if (result === undefined)
+          return yield* Effect.die(new Error("Unexpected undefined comparison"));
+        return result;
+      }),
+  );
   try {
-    await expect(api.checkUpdate(value.core, { source: "local" })).rejects.toMatchObject({
+    expect(failure(await runExit(api.checkUpdate({ source: "local" }), value.core))).toMatchObject({
       code: "TRANSACTION_CONFLICT",
     });
-    expect((await api.getWorkspace(value.core)).value.installedSkills[0]).toMatchObject({
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills[0]).toMatchObject({
       description: "First",
     });
   } finally {

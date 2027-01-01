@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ScrollBoxRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerContent, readerProjection, readerResources } from "./installed-reader.fixture";
@@ -16,10 +17,17 @@ import {
 import { openMainPage } from "./main-page-controls";
 import { openSettingsCategory } from "./settings-test-controls";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("Instructions and Settings omit a menu with no object commands", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 24 },
   );
   try {
@@ -41,14 +49,16 @@ test("Reader preserves reading position across pages and resize without a layout
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => {
-            reads++;
-            return {
-              ...readerContent,
-              markdownText: Array.from({ length: 100 }, (_, i) => `Line ${i}`).join("\n\n"),
-            };
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              reads++;
+              return Effect.succeed({
+                ...readerContent,
+                markdownText: Array.from({ length: 100 }, (_, i) => `Line ${i}`).join("\n\n"),
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -94,14 +104,16 @@ test("Reader closes its resource first and Actions has no manual layout command"
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          listInstalledResources: async () => readerResources,
-          readInstalledResource: async (_env, request) => ({
-            kind: "text",
-            path: request.path,
-            format: "text",
-            text: "Resource body",
-          }),
+          listInstalledResources: () => Effect.succeed(readerResources),
+          readInstalledResource: ({ path }) =>
+            Effect.succeed({
+              kind: "text" as const,
+              path,
+              format: "text" as const,
+              text: "Resource body",
+            }),
         })}
         exit={() => {}}
       />
@@ -141,7 +153,13 @@ test.each([
   "%s automatically adapts and returns to its original browser",
   async (page, browserId, objectId) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(collectionsSourcesProjection())}
+          exit={() => {}}
+        />
+      ),
       { width: 120, height: 30 },
     );
     try {

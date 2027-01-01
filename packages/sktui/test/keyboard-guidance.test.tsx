@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerContent, readerProjection, readerResources } from "./installed-reader.fixture";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -22,15 +24,17 @@ async function mount(width: number, height = 30) {
   let loads = 0;
   let updates = 0;
   const core = directSourceCore(readerProjection(), {
-    loadInstalledSkill: async () => {
-      loads++;
-      return readerContent;
-    },
-    listInstalledResources: async () => readerResources,
-    updateSkills: async () => {
-      updates++;
-      return { value: undefined, diagnostics: [] };
-    },
+    loadInstalledSkill: () =>
+      Effect.suspend(() => {
+        loads++;
+        return Effect.succeed(readerContent);
+      }),
+    listInstalledResources: () => Effect.succeed(readerResources),
+    updateSkills: () =>
+      Effect.suspend(() => {
+        updates++;
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
   let setup: Awaited<ReturnType<typeof testRender>> | undefined;
   const dispose = async () => {
@@ -40,7 +44,10 @@ async function mount(width: number, height = 30) {
     await rm(cache, { recursive: true, force: true });
   };
   try {
-    setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+    setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+      width,
+      height,
+    });
     await openAllInstalledSkills(setup);
     await enterLive(setup, "installed-skill-browser");
     await setup.waitFor(() => !!setup!.renderer.root.findDescendantById("reader-scrollbox"));

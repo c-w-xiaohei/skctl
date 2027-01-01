@@ -649,8 +649,12 @@ test("RENDER terminal frames cover themes, compact containers and selection with
             "table-row-a:cell-status",
           ) as TextRenderable;
           expect(cell.screenX + cell.width).toBeLessThanOrEqual(root.screenX + root.width);
-          expect(body.verticalScrollBar.focusable).toBe(false);
-          expect(body.verticalScrollBar.slider.focusable).toBe(false);
+          // Since 0.9 the bars are native state without parts or focus, so the
+          // body ScrollBox is the only renderable a bar hit resolves to. It
+          // must stay non-focusable: focus enters the table through the root,
+          // which owns navigation keys. A bar press itself starts a native
+          // scroll session and preventDefaults, so it focuses nothing.
+          expect(body.focusable).toBe(false);
           const focused = setup.captureSpans();
           expect(focused.cols).toBe(width);
           const value = setup.captureCharFrame();

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { SelectRenderable, TextRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import type { WorkspaceView } from "@skctl/core";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { selectScrollOffset } from "../src/select-scroll";
 import { directSourceCore } from "./direct-source.fixture";
@@ -12,6 +13,7 @@ import {
   parsedEnter,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 function projectionWithSkills(count: number): WorkspaceView {
   const projection = readerProjection();
   const template = projection.installedSkills[0]!;
@@ -36,20 +38,19 @@ test("All Installed Skills Reader follows native arrow selection without an Insp
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projectionWithSkills(2), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => {
-            loads.push(address);
-            return {
-              address,
-              name: address.path,
-              description: `Description for ${address.path}`,
-              rawText: `# ${address.path}\n`,
-              markdownText: `# ${address.path}\n`,
-            };
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              loads.push(address);
+              return Effect.succeed({
+                address,
+                name: address.path,
+                description: `Description for ${address.path}`,
+                rawText: `# ${address.path}\n`,
+                markdownText: `# ${address.path}\n`,
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -86,7 +87,13 @@ test("All Installed Skills Reader follows native arrow selection without an Insp
 });
 test("clicking a visible installed skill after native scrolling opens that row", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projectionWithSkills(120))} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(projectionWithSkills(120))}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {

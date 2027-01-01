@@ -12,14 +12,12 @@ Stage the native OpenCode 2.0.32 binary as `tmp/opencode-v2-host/opencode` befor
 verification. The probe also accepts its path as its first argument. Then run:
 
 ```sh
-scripts/resource-run.sh --timeout 300 bun scripts/build.ts native
-scripts/resource-run.sh --timeout 120 bun verification/opencode-v2-composition.ts
+bun run build:native
+bun verification/opencode-v2-composition.ts
 ```
 
-All host processes run within the runner's 1 CPU, 2 GiB, no-extra-swap, 128-PID
-limits. The probe creates its own temporary credentials and redacts them from
-server logs. Executable fixtures live in the checkout mount because Docker's
-temporary directory is mounted noexec. The packaged adapter is not instrumented.
+The probe creates its own temporary credentials and redacts them from server
+logs. The packaged adapter is not instrumented.
 
 ## Verified behavior
 

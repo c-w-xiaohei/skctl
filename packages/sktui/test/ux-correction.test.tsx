@@ -18,6 +18,7 @@ import {
   selectedReaderTab,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 const emptyProjection = () =>
@@ -26,6 +27,7 @@ const mount = (empty = false, width = 120, height = 40) =>
   testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(empty ? emptyProjection() : readerProjection())}
         exit={() => {}}
       />

@@ -1,7 +1,9 @@
 import * as api from "@skctl/core";
+import { Effect } from "effect";
+import { withTuiCore } from "../packages/sktui/src/core-runtime";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { testRender } from "@opentui/solid";
+import { createTestRenderer, type TestRendererSetup as Setup } from "@opentui/core/testing";
 import {
   ScrollBoxRenderable,
   SelectRenderable,
@@ -9,17 +11,18 @@ import {
   type RGBA,
 } from "@opentui/core";
 import { selectScrollOffset } from "../packages/sktui/src/select-scroll";
-import { App } from "../packages/sktui/src/app";
+import { mountApp } from "../packages/sktui/src/app";
 // A bounded visual preview, not a test-suite runner. It reads a real Core projection
 // and mounts production App. No mutation, build, network fixture, or assertion suite.
 // Readiness follows parsed input, including the native standalone-Esc delay.
 const output = resolve(process.argv[3] ?? "tmp/tui-visual-reset-preview");
 const project = resolve(process.argv[2] ?? ".");
-const core = { cwd: project, project };
+const environment = { cwd: project, project };
 const startedAt = new Date().toISOString();
 const sources = await Promise.all(
   [
     "packages/sktui/src/app.tsx",
+    "packages/sktui/src/core-runtime.ts",
     "packages/sktui/src/workspace-page.tsx",
     "packages/sktui/src/ui/route-shell.tsx",
     "packages/sktui/src/ui/pane.tsx",
@@ -44,9 +47,6 @@ const sources = await Promise.all(
     sha256: new Bun.CryptoHasher("sha256").update(await readFile(path)).digest("hex"),
   })),
 );
-const projection = await api.getWorkspace(core);
-const previewCore = { ...api, getWorkspace: async () => projection };
-await mkdir(output, { recursive: true });
 const escapeHtml = (text: string) =>
   text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const color = (value: RGBA, fallback: string) => {
@@ -71,7 +71,6 @@ const samples: {
   html: string;
 }[] = [];
 const interactions: unknown[] = [];
-type Setup = Awaited<ReturnType<typeof testRender>>;
 async function parsedEscape(setup: Setup) {
   await new Promise<void>((resolve, reject) => {
     const parsed = (event: { name: string }) => {
@@ -112,19 +111,44 @@ async function pointerFocusCycle(setup: Setup, id: string) {
   }
   interactions.push({ pane: id, pointerFocus: start, forward, backward });
 }
-for (const [width, height] of [
-  [120, 40],
-  [80, 24],
-  [43, 30],
-] as const) {
-  const setup = await testRender(
-    () => <App core={previewCore} environment={core} exit={() => {}} />,
-    {
-      width,
-      height,
-    },
-  );
-  try {
+await withTuiCore(environment, async (host) => {
+  const workspace = await host.boundary.runCore(api.getWorkspace());
+  const previewCore = { ...api, getWorkspace: () => Effect.succeed(workspace) };
+  await mkdir(output, { recursive: true });
+
+  async function capture(
+    width: number,
+    height: number,
+    visit: (setup: Setup, width: number, height: number) => Promise<void>,
+  ) {
+    // testRender only hands back the setup after mounting succeeds.
+    const errors: unknown[] = [];
+    const remember = (error: unknown) => errors.push(error);
+    try {
+      await using setup = await createTestRenderer({ width, height });
+      await mountApp(
+        setup.renderer,
+        { ...host, core: previewCore, environment, exit: () => {} },
+        remember,
+      );
+      if (!errors.length) await visit(setup, width, height).catch(remember);
+    } catch (error) {
+      remember(error);
+    }
+    if (errors.length) throw errors[0];
+  }
+
+  for (const [width, height] of [
+    [120, 40],
+    [80, 24],
+    [43, 30],
+  ] as const) {
+    await capture(width, height, captureWorkspace);
+  }
+  await writeFile(join(output, "interaction-traces.json"), JSON.stringify(interactions, null, 2));
+  await capture(80, 16, captureCompact);
+
+  async function captureWorkspace(setup: Setup, width: number, height: number) {
     await setup.waitForVisualIdle({ maxFrames: 20 });
     const browser = setup.renderer.root.findDescendantById("installed-skill-browser");
     browser?.focus();
@@ -258,19 +282,10 @@ for (const [width, height] of [
         html: frameHtml(setup.captureSpans()),
       });
     }
-  } finally {
-    setup.renderer.destroy();
   }
-}
-await writeFile(join(output, "interaction-traces.json"), JSON.stringify(interactions, null, 2));
-const compact = await testRender(
-  () => <App core={previewCore} environment={core} exit={() => {}} />,
-  {
-    width: 80,
-    height: 16,
-  },
-);
-try {
+});
+
+async function captureCompact(compact: Setup) {
   await compact.waitForVisualIdle({ maxFrames: 20 });
   const sourcesTab = compact.renderer.root.findDescendantById("shell-section-tab-sources");
   if (!sourcesTab) throw new Error("Compact Sources navigation not mounted");
@@ -349,15 +364,12 @@ try {
   await compact.renderOnce();
   await writeFile(join(output, "80x16-config-sources.txt"), compact.captureCharFrame());
   samples.push({ label: "80×16 — Global Config Sources", html: frameHtml(compact.captureSpans()) });
-} finally {
-  compact.renderer.destroy();
 }
 await writeFile(join(output, "interaction-traces.json"), JSON.stringify(interactions, null, 2));
 await writeFile(
   join(output, "preview.html"),
   `<!doctype html><meta charset="utf-8"><title>skctl UI preview</title><style>body{background:#101317;color:#b8c0cc;padding:24px;font:14px system-ui}pre{display:inline-block;background:#1b2025;padding:12px;font:14px/20px monospace;white-space:pre}section{margin-bottom:32px;overflow:auto}h2{font-size:16px}</style><h1>Production App — bounded renderer preview</h1><p>Real Core snapshot; no mutations. Captured OpenTUI cells, not a native terminal screenshot or human approval.</p>${samples.map((sample) => `<section><h2>${sample.label}</h2><pre>${sample.html}</pre></section>`).join("")}`,
 );
-console.log(`Saved ${samples.length} UI previews to ${output}`);
 await writeFile(
   join(output, "manifest.json"),
   JSON.stringify(
@@ -379,3 +391,4 @@ await writeFile(
     2,
   ),
 );
+console.log(`Saved ${samples.length} UI previews to ${output}`);

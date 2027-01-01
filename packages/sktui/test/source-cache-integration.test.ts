@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { createRoot } from "solid-js";
 import * as core from "@skctl/core";
+import { Effect } from "effect";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { networkFixture } from "../../skill-core/test/provider/network-fixture";
 import { createTuiSession } from "../src/session";
 import { createOperationState } from "../src/operation-state";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("real TUI sessions restore cached Core comparisons without HTTP; expired manual checks resolve only the ref", async () => {
   const fixture = await networkFixture();
@@ -20,6 +22,7 @@ test("real TUI sessions restore cached Core comparisons without HTTP; expired ma
   process.env.SKCTL_SOURCE_CACHE_DIR = join(root, "cache");
   process.env.SKTUI_UPDATE_SCHEDULE_DIR = join(root, "schedule");
   const environment = { cwd: root, project: root, userConfigPath: join(root, "user.jsonc") };
+  const host = testCoreRuntime(environment);
   const sessions: ReturnType<typeof createTuiSession>[] = [];
   const disposers: (() => void)[] = [];
   function session(workspace: core.WorkspaceView) {
@@ -28,9 +31,10 @@ test("real TUI sessions restore cached Core comparisons without HTTP; expired ma
       return createTuiSession(
         {
           ...core,
-          getUpdateBaseline: async () => {
-            throw new Error("Core checkUpdate already validates its baseline");
-          },
+          // The legacy host never read the baseline this way: its raw throw
+          // surfaces as a defect in the new Effect contract.
+          getUpdateBaseline: () =>
+            Effect.die(new Error("Core checkUpdate already validates its baseline")),
         },
         createOperationState(),
         {
@@ -40,7 +44,7 @@ test("real TUI sessions restore cached Core comparisons without HTTP; expired ma
             throw new Error(error.message);
           },
         },
-        environment,
+        host.boundary,
       );
     });
     value.selectUpdatesScope({ kind: "workspace" }, workspace);
@@ -48,18 +52,25 @@ test("real TUI sessions restore cached Core comparisons without HTTP; expired ma
     return value;
   }
   try {
-    await core.registerSource(environment, {
-      level: "project",
-      id: "team",
-      binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
-    });
-    const discovery = (await core.discoverSkills(environment, { source: "team" })).value;
-    await core.installSkills(environment, {
-      source: "team",
-      paths: [""],
-      exactRevision: discovery.exactRevision,
-    });
-    const workspace = (await core.getWorkspace(environment)).value;
+    // Seed the fixture through the same environment-bound runtime the sessions
+    // use: the legacy `core.op(environment, request)` calls are exactly one
+    // mutation or query evaluation of each new Effect operation.
+    await host.boundary.runMutation(
+      core.registerSource({
+        level: "project",
+        id: "team",
+        binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
+      }),
+    );
+    const discovery = (await host.boundary.runCore(core.discoverSkills({ source: "team" }))).value;
+    await host.boundary.runMutation(
+      core.installSkills({
+        source: "team",
+        paths: [""],
+        exactRevision: discovery.exactRevision,
+      }),
+    );
+    const workspace = (await host.boundary.runCore(core.getWorkspace())).value;
     const first = session(workspace);
     const before = { requests: fixture.direct, packs: fixture.transfers.length };
     expect(await first.checkUpdates()).toBe(true);

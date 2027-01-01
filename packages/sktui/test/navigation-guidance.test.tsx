@@ -4,7 +4,9 @@ import { ScrollBoxRenderable, TextRenderable } from "@opentui/core";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect } from "effect";
 import { App } from "../src/app";
+import { testCoreRuntime } from "./test-core-runtime";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import {
@@ -21,19 +23,18 @@ async function mount(width = 100, height = 30) {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => ({
-            address,
-            name: address.path,
-            description: "",
-            rawText: Array.from({ length: 100 }, (_, index) => `Content ${index}`).join("\n"),
-            markdownText: Array.from({ length: 100 }, (_, index) => `Content ${index}`).join(
-              "\n\n",
-            ),
-          }),
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed({
+              address,
+              name: address.path,
+              description: "",
+              rawText: Array.from({ length: 100 }, (_, index) => `Content ${index}`).join("\n"),
+              markdownText: Array.from({ length: 100 }, (_, index) => `Content ${index}`).join(
+                "\n\n",
+              ),
+            }),
         })}
         exit={() => {}}
       />

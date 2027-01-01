@@ -3,7 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { Effect } from "effect";
 import { readWorkspace } from "../../src/workspace/capture";
+import { run } from "../effect-kit";
 import { resolveCollectionUse, resolveCollections } from "../../src/collection/graph";
 
 test("rejects legacy declarations rather than importing or shadowing them", async () => {
@@ -11,7 +13,7 @@ test("rejects legacy declarations rather than importing or shadowing them", asyn
   const config = join(root, "skctl.jsonc");
   try {
     await writeFile(config, '{ "profiles": { "old": [] } }');
-    const workspace = (await readWorkspace({ cwd: root })).value;
+    const workspace = (await run(readWorkspace(), { cwd: root })).view;
     expect(workspace.configs.find((view) => view.level === "project")?.file).toMatchObject({
       status: "invalid",
     });
@@ -28,14 +30,16 @@ test("rejects legacy declarations rather than importing or shadowing them", asyn
 });
 
 test("empty Collection Use is complete; nonempty Use requires installed roots", () => {
-  const resolved = resolveCollections(
-    [
-      {
-        id: "engineering",
-        declaration: { members: { review: { source: "local", path: "review" } } },
-      },
-    ],
-    [{ source: "local", path: "review", name: "review" }],
+  const resolved = Effect.runSync(
+    resolveCollections(
+      [
+        {
+          id: "engineering",
+          declaration: { members: { review: { source: "local", path: "review" } } },
+        },
+      ],
+      [{ source: "local", path: "review", name: "review" }],
+    ),
   );
   expect(resolveCollectionUse(resolved, [])).toMatchObject({ complete: true });
   expect(resolveCollectionUse(resolved, ["missing"])).toMatchObject({ complete: false });

@@ -1,4 +1,4 @@
-import type { WorkspaceView, ResourceDescriptor } from "@skctl/core";
+import type { LoadedInstalledSkill, WorkspaceView, ResourceDescriptor } from "@skctl/core";
 import { directOwner, workspaceProjection } from "./direct-source.fixture";
 
 export const readerAddress = { source: "team-main", path: "guide" };
@@ -96,7 +96,7 @@ export const sourceFilteredReaderProjection = (): WorkspaceView => {
   };
 };
 
-export const readerContent = {
+export const readerContent: LoadedInstalledSkill = {
   address: readerAddress,
   name: "guide",
   description: "A rich Installed Skill",
@@ -104,7 +104,7 @@ export const readerContent = {
   markdownText: `# Guide\n\nneedle in prose\n\n- first\n- second\n\n| Name | Value |\n| --- | --- |\n| link | [docs](https://example.com) |\n\n\`\`\`ts\nconst needle = true;\n\`\`\`\n\nneedle again\n`,
 };
 
-export const readerSecondContent = {
+export const readerSecondContent: LoadedInstalledSkill = {
   address: readerSecondAddress,
   name: "reference",
   description: "A distinct Installed Skill",
@@ -112,7 +112,7 @@ export const readerSecondContent = {
   markdownText: `# Reference\n\nother needle\n\nreference needle\n`,
 };
 
-export const readerResources: readonly ResourceDescriptor[] = [
+export const readerResources: ResourceDescriptor[] = [
   { path: "docs", kind: "directory" },
   { path: "docs/guide.md", kind: "file", size: 12 },
   { path: "bin/run", kind: "file", size: 4, executable: true },

@@ -1,25 +1,27 @@
-import { SkctlError, type OperationOptions, type OperationResult } from "../shared";
-import { type ConfigLevel } from "../config/types";
-import { type CollectionInspection } from "./types";
-import { type CoreOptions } from "../shared";
+import { Effect } from "effect";
+import type { ConfigLevel } from "../config/schema";
+import { ReferenceNotFound } from "./errors";
 import { reachableCollections, skillAddressKey } from "./graph";
 import { readWorkspace } from "../workspace/capture";
 
-export async function inspectCollection(
-  options: CoreOptions,
-  request: { readonly collection: string; readonly level?: ConfigLevel },
-  operation?: OperationOptions,
-): Promise<OperationResult<CollectionInspection>> {
-  const workspace = await readWorkspace({ ...options, signal: operation?.signal });
-  const effective = workspace.value.effective;
+export const inspectCollection = Effect.fnUntraced(function* (request: {
+  readonly collection: string;
+  readonly level?: ConfigLevel;
+}) {
+  const workspace = yield* readWorkspace();
+  const effective = workspace.view.effective;
   if (effective.status !== "complete")
-    throw new SkctlError("REFERENCE_NOT_FOUND", `Collection not found: ${request.collection}`);
+    return yield* new ReferenceNotFound({
+      message: `Collection not found: ${request.collection}`,
+    });
   const view = effective.collectionsView.find((item) => item.id === request.collection);
   if (!view)
-    throw new SkctlError("REFERENCE_NOT_FOUND", `Collection not found: ${request.collection}`);
+    return yield* new ReferenceNotFound({
+      message: `Collection not found: ${request.collection}`,
+    });
   const reachable = reachableCollections(effective.collectionsView, effective.use);
   const installed = new Set(
-    workspace.value.installedSkills
+    workspace.view.installedSkills
       .filter((skill) => skill.owner.health === "healthy")
       .map((skill) => skillAddressKey(skill.address)),
   );
@@ -64,4 +66,4 @@ export async function inspectCollection(
     },
     diagnostics: workspace.diagnostics,
   };
-}
+});

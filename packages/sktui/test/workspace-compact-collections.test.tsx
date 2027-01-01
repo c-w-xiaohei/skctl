@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { ScrollBoxRenderable, SelectRenderable } from "@opentui/core";
+import { ScrollBoxRenderable, SelectRenderable, type Renderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
   parsedEnter,
   parsedEscape,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 let setup: Awaited<ReturnType<typeof testRender>> | undefined;
 afterEach(() => {
@@ -74,7 +75,7 @@ function projection(dense = false) {
 
 async function mount(width: number, height: number, dense = false) {
   setup = await testRender(
-    () => <App core={directSourceCore(projection(dense))} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection(dense))} exit={() => {}} />,
     { width, height },
   );
   await openAllInstalledSkills(setup);
@@ -192,15 +193,25 @@ test.each(["root", "disclosure", "scrollbar"])(
     const tree = setup!.renderer.root.findDescendantById(
       "collection-filter-tree",
     ) as ScrollBoxRenderable;
-    const target =
-      kind === "root"
-        ? tree
-        : kind === "scrollbar"
-          ? tree.verticalScrollBar
-          : setup!.renderer.root.findDescendantById(disclosureId)!;
     tree.scrollTo(8);
     await setup!.renderOnce();
-    target.focus();
+    let target: Renderable;
+    if (kind === "root") {
+      target = tree;
+      target.focus();
+    } else if (kind === "scrollbar") {
+      // Since OpenTUI 0.9 the bar is native geometry of the ScrollBox, so a
+      // press on its track enters the region through the tree itself: the
+      // focused target is the ScrollBox, as it is for every bar press.
+      const bar = tree.verticalScrollBar;
+      expect(bar.visible).toBe(true);
+      await setup!.mockMouse.click(bar.screenX, bar.screenY);
+      await setup!.flush();
+      target = tree;
+    } else {
+      target = setup!.renderer.root.findDescendantById(disclosureId)!;
+      target.focus();
+    }
     expect(setup!.renderer.currentFocusedRenderable === target).toBe(true);
     for (const [width, height] of [
       [100, 24],
@@ -221,4 +232,31 @@ test.each(["root", "disclosure", "scrollbar"])(
     expect(setup!.renderer.currentFocusedRenderable === browser).toBe(true);
   },
 );
+
+test("Collection filter stays visible and focusable when narrowed after focus returned from the Reader", async () => {
+  await mount(144, 40, true);
+  await openSkillsCollections(setup!);
+  const tree = await focusLive(setup!, "collection-filter-tree");
+  // Open a Skill so focus enters the Reader while the filter browser stays open.
+  const browser = setup!.renderer.root.findDescendantById(
+    "installed-skill-browser",
+  ) as SelectRenderable;
+  await focusLive(setup!, "installed-skill-browser");
+  await parsedEnter(setup!);
+  await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "reader-scrollbox");
+  setup!.resize(80, 24);
+  await setup!.flush();
+  setup!.resize(144, 40);
+  await setup!.renderOnce();
+  expect(setup!.renderer.root.findDescendantById("collection-filter-tree")).toBe(tree);
+  await focusLive(setup!, "collection-filter-tree");
+  expect(setup!.renderer.currentFocusedRenderable).toBe(tree);
+  setup!.resize(80, 24);
+  await setup!.flush();
+  // List-side focus keeps the narrow level on the list surface: the tree pane
+  // stays visible and never loses its focusability or its focus.
+  expect(tree.focusable).toBe(true);
+  expect(setup!.renderer.currentFocusedRenderable === tree).toBe(true);
+  expect(browser.isDestroyed).toBe(false);
+});
 import { openSkillsCollections } from "./reader-test-controls";

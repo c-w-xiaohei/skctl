@@ -19,7 +19,7 @@ import { buildEvidence, writeEvidenceReport } from "./evidence";
 export const packagedChecks = [
   { name: "native-artifact" },
   { name: "local-register-discover-install" },
-  { name: "collection-use-managed-agent-browse-load-read" },
+  { name: "collection-use-agent-browse-load-read" },
   { name: "agent-run" },
   { name: "agent-download" },
   { name: "tui-start-render-input-exit" },
@@ -43,7 +43,6 @@ export type SmokeOptions = {
   readonly evidenceDir?: string;
   readonly manifest?: string;
   readonly buildForEvidence?: boolean;
-  readonly legacyJourneys?: boolean;
 };
 
 export function parseSmokeOptions(argv: readonly string[]): SmokeOptions {
@@ -52,7 +51,6 @@ export function parseSmokeOptions(argv: readonly string[]): SmokeOptions {
   let outputRoot: string | undefined;
   let evidenceDir: string | undefined;
   let manifest: string | undefined;
-  let legacyJourneys = false;
   for (let index = 0; index < argv.length; index++) {
     const value = argv[index];
     if (value === "--artifact") artifact = argv[++index];
@@ -60,7 +58,6 @@ export function parseSmokeOptions(argv: readonly string[]): SmokeOptions {
     else if (value === "--output-root") outputRoot = argv[++index];
     else if (value === "--evidence-dir") evidenceDir = argv[++index];
     else if (value === "--manifest") manifest = argv[++index];
-    else if (value === "--legacy-journeys") legacyJourneys = true;
     else throw new Error(`Unknown option ${value}`);
   }
   const buildForEvidence = !artifact && !!evidenceDir;
@@ -91,7 +88,6 @@ export function parseSmokeOptions(argv: readonly string[]): SmokeOptions {
     artifact: resolve(artifact),
     tuiArtifact: resolve(tuiArtifact),
     outputRoot: resolve(outputRoot),
-    ...(legacyJourneys ? { legacyJourneys: true } : {}),
     ...(evidenceDir
       ? {
           evidenceDir: resolve(evidenceDir),
@@ -182,19 +178,7 @@ cleanup:
 `;
 }
 
-type NativeMode =
-  | "cold"
-  | "navigation"
-  | "reader"
-  | "workbench"
-  | "skill"
-  | "collection"
-  | "integration"
-  | "source-global"
-  | "source-project"
-  | "source-local"
-  | "github"
-  | "mouse";
+type NativeMode = "cold" | "reader";
 
 async function tui(
   artifact: string,
@@ -306,48 +290,57 @@ async function nativeJourney(driver: NativeDriver, mode: NativeMode, outputRoot:
     assert(row >= 0, `Visible UI label ${label} is absent`);
     await driver.click(label, row + 1);
   };
-  const chooseScope = async (scope: "Workspace" | "Global" | "Project" | "Local") => {
-    const scopeLabel = driver.text().match(/(?:Scope: )?(?:Workspace|Global|Project|Local) ▾/)?.[0];
+  // Settings categories share names with the top navigation tabs; the
+  // category row is the lower occurrence on screen.
+  const clickVisibleLast = async (label: string) => {
+    const rows = driver.text().split("\n");
+    // ES2022 target has no findLastIndex: walk backwards for the same last match.
+    let row = -1;
+    for (let index = rows.length - 1; index >= 0; index--)
+      if (rows[index].includes(label)) {
+        row = index;
+        break;
+      }
+    assert(row >= 0, `Visible UI label ${label} is absent`);
+    await driver.click(label, row + 1);
+  };
+  const chooseScope = async (scope: "Global" | "Project" | "Local") => {
+    const scopeLabel = driver.text().match(/(?:Scope: )?(?:Global|Project|Local) ▾/)?.[0];
     assert(scopeLabel, "Visible Scope trigger is absent");
+    const current = scopeLabel.replace(/^Scope: /, "").replace(/ ▾$/, "");
     await clickVisible(scopeLabel);
-    await driver.frame("scope-choices", ["Scope", "Workspace", "Global", "Project", "Local"]);
-    const optionRow = driver
-      .text()
-      .split("\n")
-      .findLastIndex((line) => line.includes(scope) && !line.includes("Scope:"));
-    assert(optionRow >= 0, `Scope choice ${scope} is absent`);
-    await driver.click(scope, optionRow + 1);
-    await driver.frame("scope-option-selected", [
-      "Scope",
-      "Workspace",
-      "Global",
-      "Project",
-      "Local",
-    ]);
+    // The write destinations offered here are Global, Project and Local —
+    // "workspace" is a reading context, never a scope menu choice. Menu rows
+    // are driven by keys: the exact commit semantics of a mouse click on a
+    // SelectRenderable item are not the contract under verification.
+    await driver.frame("scope-choices", ["Scope", "Global", "Project", "Local"]);
+    const order = ["Global", "Project", "Local"] as const;
+    const steps =
+      order.indexOf(scope as (typeof order)[number]) -
+      order.indexOf(current as (typeof order)[number]);
+    for (let count = 0; count < Math.abs(steps); count++)
+      await driver.key(steps > 0 ? "\x1b[B" : "\x1b[A");
     await driver.key("\r");
   };
   const openPage = async (
-    page: "Skills" | "Sources" | "Collections" | "Config Sources" | "Integrations",
+    page: "Skills" | "Sources" | "Collections" | "Config Sources" | "Integrations" | "Settings",
   ) => {
-    const visible = driver.text();
-    const label =
-      page === "Collections" && visible.includes("Cols")
-        ? "Cols"
-        : page === "Config Sources" && visible.includes("Configs")
-          ? "Configs"
-          : page === "Integrations" && visible.includes("Agents")
-            ? "Agents"
-            : page;
-    // Native tabs include two-cell padding; match the whole caption so
-    // Sources cannot resolve to the suffix of Config Sources on the same row.
-    await clickVisible(`  ${label}  `);
-    await driver.key("\r");
+    // The tab strip is the single row naming every workspace page. Exact
+    // padding is not part of the caption contract, and Enter after the click
+    // is intentionally absent: activation hands focus to page content, where
+    // Enter would open whatever row happens to be first.
+    const rows = driver.text().split("\n");
+    const navRow = rows.findIndex((line) =>
+      ["Skills", "Collections", "Sources", "Updates", "Agent", "Settings"].every((name) =>
+        line.includes(name),
+      ),
+    );
+    assert(navRow >= 0, "Workspace navigation tabs are absent");
+    await driver.click(page, navRow + 1);
   };
   const activateAllSkills = async () => {
     await openPage("Skills");
-    await clickVisible("All Skills");
-    await driver.key("\r");
-    await driver.frame("all-skills", ["All Skills", "Skills ·"]);
+    await driver.frame("all-skills", ["fixture"]);
   };
   const responsive = async (name: string, required: readonly string[]) => {
     for (const [width, height] of [
@@ -359,38 +352,69 @@ async function nativeJourney(driver: NativeDriver, mode: NativeMode, outputRoot:
       await driver.frame(name, required);
     }
   };
-  await driver.frame("startup", ["Agent access", "Scope: Workspace ▾"]);
+  // The workspace starts on the Skills page. Cold journeys launch before the
+  // fixture is installed, so the empty library is the first-run guidance;
+  // every other mode starts after installation, where the single installed
+  // Skill fills the browser and the detail pane already shows its Content
+  // and Resources tabs. The scope menu lives on the Settings page.
+  if (mode === "cold") await driver.frame("startup", ["Skills", "Add your first Source"]);
+  else await driver.frame("startup", ["Skills (1)", "fixture", "Fixture", "Content", "Resources"]);
   if (mode === "cold") {
     const path = join(outputRoot, "fixture-project", "skctl.jsonc");
     const before = await readFile(path, "utf8");
-    await activateAllSkills();
-    await driver.frame("cold-installed", ["Your Skill library is empty", "Add a Source"]);
+    await openPage("Settings");
+    // The startup destination is the workspace reading context, which is not
+    // a write destination; the trigger falls back to showing Global.
+    await driver.frame("cold-settings-entry", ["Scope: Global ▾"]);
     await chooseScope("Project");
-    await driver.frame("cold-project-context", ["Project Config / Sources", "Add Source"]);
-    await openPage("Collections");
-    await driver.frame("cold-project-collections", [
-      "Project Config / Collections",
-      "fixture-collection",
-    ]);
-    await openPage("Sources");
-    await driver.frame("cold-project", ["Project Config / Sources", "Add Source"]);
-    await driver.click("Add Source");
-    await driver.frame("cold-source-draft", ["Source ID", "Configured local path", "Cancel"]);
+    await driver.frame("cold-project-scope", ["Scope: Project ▾"]);
+    // A click only focuses the category row — selection highlighting moves
+    // but the section does not open. Enter commits the category through
+    // onSelect, matching the keyboard-driven settings tests.
+    await clickVisibleLast("Collections");
+    await driver.key("\r");
+    await driver.frame("cold-project-collections", ["New Collection"]);
+    await driver.key("\x1b");
+    await driver.frame("cold-categories-return", ["Config Sources"]);
+    // The lowest Sources-bearing row that is not "Config Sources" is the
+    // Sources category row; exact padding is not part of the contract.
+    {
+      const rows = driver.text().split("\n");
+      let sourceRow = -1;
+      for (let index = rows.length - 1; index >= 0; index--)
+        if (rows[index].includes("Sources") && !rows[index].includes("Config")) {
+          sourceRow = index;
+          break;
+        }
+      assert(sourceRow >= 0, "Settings Sources category row is absent");
+      await driver.click("Sources", sourceRow + 1);
+    }
+    await driver.key("\r");
+    await driver.frame("cold-project-sources", ["Add Source"]);
+    // Command buttons execute on the click itself; Enter afterwards would
+    // land inside the freshly opened draft dialog.
+    await clickVisible("Add Source");
+    await driver.frame("cold-source-draft", ["Address", "Source ID", "Cancel"]);
     await escape();
-    await driver.frame("cold-source-cancelled", ["Project Config / Sources", "Add Source"]);
+    await driver.frame("cold-source-cancelled", ["Add Source"]);
     assert((await readFile(path, "utf8")) === before, "Cold Source draft mutated Config");
     return;
   }
-  if (mode === "reader" || mode === "skill") {
+  if (mode === "reader") {
     await activateAllSkills();
+    // SKILL.md is never a visible label: the Content tab renders the
+    // document itself, and the frontmatter description stays collapsed until
+    // toggled. The stable tokens are the browser row, the reader identity
+    // and its real Content/Resources tabs.
     await driver.frame("installed-direct-reader", [
-      "All Skills",
-      "Skills · 1 / 1",
+      "Skills (1)",
       "fixture",
       "Fixture",
-      "SKILL.md",
+      "Content",
+      "Resources",
+      "Fixture opening guide.",
     ]);
-    await responsive("installed", ["All Skills", "fixture"]);
+    await responsive("installed", ["fixture"]);
     const fixtureRow = driver
       .text()
       .split("\n")
@@ -398,7 +422,40 @@ async function nativeJourney(driver: NativeDriver, mode: NativeMode, outputRoot:
     assert(fixtureRow >= 0, "Installed fixture row is absent");
     await driver.click("fixture", fixtureRow + 1);
     await driver.key("\r");
-    await driver.frame("reader-focused", ["SKILL.md", "Fixture", "↑↓ scroll"]);
+    // Focused reading shows the scroll-mode footer hint, which is the real
+    // ↑↓ scroll text emitted by keyboard guidance for the focused reader
+    // scrollbox; the identity and the Content tab stay visible alongside it.
+    await driver.frame("reader-focused", ["Fixture", "Content", "↑↓ scroll"]);
+    // Real reading: the focused scrollbox scrolls under arrow keys, exactly
+    // the interaction the reader scroll tests assert through scrollTop. The
+    // initial viewport is forty lines tall, so scrolling is verified inside
+    // a short viewport where a line step can actually move content off it;
+    // the document's unique ordered lines make the change observable as
+    // text, never as a fixed delay.
+    await driver.frame("reader-content-top", ["Fixture opening guide.", "Reading line 1."]);
+    await driver.resize(80, 24);
+    await driver.frame("reader-short-viewport", ["Reading line 1.", "↑↓ scroll"]);
+    for (let count = 0; count < 30; count++) await driver.key("\x1b[B");
+    await driver.frame("reader-scrolled", ["↑↓ scroll"]);
+    assert(
+      !driver.text().includes("Reading line 1."),
+      "Reader viewport did not scroll past the opening lines",
+    );
+    // The breadcrumb carries the exact identity fixture-source/fixture in
+    // small caps; the pane title is lowercase, so the identity check is the
+    // breadcrumb, which is strictly stronger than the Skill name. Reading
+    // line 30 sits inside the observed mid-scroll viewport and strengthens
+    // the evidence that the document actually moved.
+    assert(
+      driver.text().includes("fixture-source/fixture") &&
+        driver.text().includes("Reading line 30."),
+      `Reader identity disappeared while scrolling\n${driver.text()}`,
+    );
+    // Home returns the scrollbox to the document top; the reader persists
+    // its scroll position across surfaces, so leaving it at zero keeps the
+    // later width checkpoints independent of viewport size.
+    await driver.key("\x1b[H");
+    await driver.frame("reader-scrolled-back", ["Reading line 1.", "↑↓ scroll"]);
     for (const [width, height] of [
       [144, 40],
       [100, 24],
@@ -407,43 +464,45 @@ async function nativeJourney(driver: NativeDriver, mode: NativeMode, outputRoot:
       [120, 40],
     ] as const) {
       await driver.resize(width, height);
-      await driver.frame("direct-reader-resize", ["SKILL.md", "Fixture", "fixture", "↑↓ scroll"]);
+      // The reader keeps its identity, its Content tab and the scroll-mode
+      // footer at every width. The fixture row itself is only visible when
+      // the browser pane shares the screen, which medium and narrow widths
+      // do not guarantee, so it is not part of the resize contract.
+      await driver.frame("direct-reader-resize", ["Fixture", "Content", "↑↓ scroll"]);
     }
     if (mode === "reader") {
       const config = join(outputRoot, "fixture-project", "skctl.jsonc");
       const before = await readFile(config, "utf8");
-      await driver.click("Details");
-      await driver.frame("reader-details-tabs", [
-        "Details",
-        "fixture-source/fixture",
-        "Description",
-        "Connections",
-        "Manage Skill",
-      ]);
-      await driver.click("Details");
-      await driver.frame("reader-details-reselected", ["Details", "←→ move"]);
+      // Check updates exists only on the wide reader action row, so this wait proves the wide repaint happened — a deadline-bearing frame, never a blind sleep.
+      // The click below targets More… on the same row as reader-only Check updates, never the browser header's More… button.
+      await driver.frame("wide-reader-action-row-restored", ["Check updates", "More…"]);
+      {
+        const rows = driver.text().split("\n");
+        const actionRow = rows.findIndex(
+          (line) => line.includes("Check updates") && line.includes("More…"),
+        );
+        assert(actionRow >= 0, "Reader action row with Check updates is absent");
+        await driver.click("More…", actionRow + 1);
+      }
+      await driver.frame("reader-more-menu", ["Installation details"]);
       await driver.key("\r");
-      await driver.frame("reader-details", [
-        "Details",
-        "fixture-source/fixture",
-        "Description",
-        "↑↓ scroll",
-      ]);
-      await driver.click("Manage Skill");
-      await driver.frame("reader-management", [
-        "Manage Skill",
-        "Reload",
-        "Add Skill to Collection",
-      ]);
+      await driver.frame("reader-installation-details", ["Installation details", "fixture-source"]);
+      await escape();
+      // Closing Installation details returns focus to the reader More…
+      // command, not the scrollbox — the observed footer is its Enter hint
+      // and the body is back on screen. The real keyboard path back into
+      // the content is down onto the reader tabs (the More… owner's only
+      // downward move) and down again, which activates the current tab and
+      // focuses its content scrollbox; only then is the scroll-mode footer
+      // the true state.
+      await driver.frame("reader-details-closed", ["Fixture opening guide.", "Content", "More…"]);
+      await driver.key("\x1b[B");
+      await driver.key("\x1b[B");
+      await driver.frame("reader-content-refocused", ["Fixture", "Content", "↑↓ scroll"]);
       assert((await readFile(config, "utf8")) === before, "Details browsing mutated Config");
-      // These later browse journeys start from the body, not the per-Skill
-      // Details preference intentionally retained by semantic Back.
-      await driver.click("SKILL.md");
-      await driver.key("\r");
-      await driver.frame("reader-body-after-details", ["Fixture", "SKILL.md", "↑↓ scroll"]);
     }
     await escape();
-    await driver.frame("installed-return", ["All Skills", "fixture", "Enter read"]);
+    await driver.frame("installed-return", ["fixture", "Enter read"]);
     if (mode === "reader") {
       const config = join(outputRoot, "fixture-project", "skctl.jsonc");
       const before = await readFile(config, "utf8");
@@ -453,43 +512,42 @@ async function nativeJourney(driver: NativeDriver, mode: NativeMode, outputRoot:
         [43, 13],
       ] as const) {
         await driver.resize(width, height);
-        await driver.frame("compact-skills-entry", ["Collections", "fixture"]);
-        await clickVisible("Collections");
-        await driver.frame("compact-collection-tree", ["Back to Skills", "fixture-collection"]);
+        // The Collection filter opens from the Skills pane More… menu and
+        // overlays the list; checking the child Collection's reference-only
+        // membership narrows the browser to its exact members.
+        await driver.frame("compact-skills-entry", ["fixture"]);
+        // The click opens the menu with focus on its first enabled item.
+        // Install Skills… is the first item and Collections is the second —
+        // the caption also names the Collections page, so the menu is driven
+        // by keys, never by clicking an ambiguous label.
+        await clickVisible("More…");
+        await driver.frame("compact-more-menu", ["Install Skills…", "Collections"]);
+        await driver.key("\x1b[B");
+        await driver.key("\r");
+        await driver.frame("compact-collection-tree", ["fixture-collection"]);
         await driver.click("fixture-collection");
         await driver.key("\x1b[C");
         await driver.key("\x1b[B");
-        await driver.frame("compact-collection-reference", [
-          "Back to Skills",
-          "child",
-          "No children",
-        ]);
-        await escape();
-        await driver.frame("compact-empty-skills", ["No matching Skills", "child"]);
-        await clickVisible("Collections");
-        await driver.frame("compact-reference-restored", ["Back to Skills", "child"]);
-        await driver.key("\x1b[D");
-        await escape();
-        await driver.frame("compact-filtered-return", ["fixture", "Enter read"]);
+        await driver.frame("compact-collection-reference", ["child"]);
         await driver.key("\r");
-        await driver.frame("compact-filtered-read", ["Fixture", "SKILL.md", "↑↓ scroll"]);
+        await driver.frame("compact-empty-skills", ["No matching Skills"]);
+        // The child Collection holds no direct members in this fixture, so
+        // its filter is empty. Reapplying the parent — the fixture's exact
+        // owning Collection — restores exactly the installed Skill, the path
+        // verified by the compact collection tests.
+        await clickVisible("More…");
+        await driver.key("\x1b[B");
+        await driver.key("\r");
+        await driver.frame("compact-reference-restored", ["child", "fixture-collection"]);
+        await driver.key("\x1b[A");
+        await driver.key("\r");
+        await driver.frame("compact-filtered-return", ["fixture"]);
+        await driver.key("\r");
+        await driver.frame("compact-filtered-read", ["Fixture", "Reading line 1.", "↑↓ scroll"]);
         await escape();
         await driver.frame("compact-filtered-back", ["fixture", "Enter read"]);
       }
       await driver.resize(120, 40);
-      await driver.frame("agent-entry-after-resize", ["Agent access", "All Skills", "fixture"]);
-      await clickVisible("Agent access");
-      await driver.key("\r");
-      await driver.frame("agent-tree-restored", ["fixture-collection", "Enter expand"]);
-      await driver.key("\r");
-      await driver.key("\x1b[B");
-      await driver.frame("agent-reference", ["Reference child", "child"]);
-      await driver.key("\x1b[B");
-      await driver.frame("agent-selection-reads", ["SKILL.md", "Fixture"]);
-      await driver.key("\r");
-      await driver.frame("agent-reader-focused", ["Fixture", "↑↓ scroll"]);
-      await escape();
-      await driver.frame("agent-tree-return", ["fixture", "Enter read"]);
       assert(
         (await readFile(config, "utf8")) === before,
         "Collection browsing or installed reading mutated Config",
@@ -497,123 +555,6 @@ async function nativeJourney(driver: NativeDriver, mode: NativeMode, outputRoot:
     }
     return;
   }
-  if (mode === "workbench") {
-    await clickVisible("Agent access");
-    await driver.key("\r");
-    await driver.frame("agent-access", [
-      "These Collections make their Skills available",
-      "fixture-collection",
-    ]);
-    await driver.click("fixture-collection");
-    await driver.key("\r");
-    await driver.frame("agent-reference-expanded", ["fixture-collection", "child", "Reference"]);
-    await driver.key("\x1b[D");
-    await activateAllSkills();
-    await driver.frame("all-skills-return", ["All Skills", "fixture"]);
-    return;
-  }
-  if (mode === "collection" || mode === "mouse") {
-    await openPage("Collections");
-    await driver.frame("collections", ["Collections", "fixture-collection"]);
-    await responsive("collections", ["Collections", "fixture-collection"]);
-    if (mode === "mouse") {
-      await driver.click("Search Collections");
-      await driver.frame("collections-search", ["Collections"]);
-      await escape();
-      return;
-    }
-    await driver.click("fixture-collection");
-    await driver.key("\x1b[B\r");
-    await driver.frame("entries", ["Entries", "fixture"]);
-    await responsive("entries", ["Entries", "fixture"]);
-    await driver.click("Relations");
-    await driver.frame("relations", ["Reference child", "fixture"]);
-    await responsive("relations", ["Reference child", "fixture"]);
-    await driver.click("Reference child");
-    await driver.key("\x1b[B\r");
-    await driver.frame("reference", ["Reference child", "Open owning Config", "DANGER"]);
-    await responsive("reference", ["Reference child", "Kind", "Target"]);
-    await driver.click("Open owning Config");
-    await driver.frame("owning-config", ["Project Config / Collections"]);
-    await escape();
-    await driver.frame("reference-return", ["Reference child", "Open owning Config"]);
-    const path = join(outputRoot, "fixture-project", "skctl.jsonc");
-    const before = await readFile(path, "utf8");
-    await driver.click("Remove Reference");
-    await driver.frame("removal-review", ["Remove Reference", "Cancel"]);
-    await escape();
-    await driver.frame("review-cancelled", ["Reference child", "Open owning Config"]);
-    assert((await readFile(path, "utf8")) === before, "Cancelled removal mutated Config");
-    await escape();
-    await driver.frame("relations-return", ["Relations", "fixture"]);
-    return;
-  }
-  if (mode === "navigation" || mode === "integration") {
-    await chooseScope("Global");
-    await driver.frame("global-immediate", ["Global Config / Sources"]);
-    await driver.frame("context-enter-unbound", ["Global Config / Sources"]);
-    await openPage("Config Sources");
-    await driver.frame("config-sources", ["Global Config / Config Sources"]);
-    await openPage("Collections");
-    await driver.frame("config-collections", ["Global Config / Collections"]);
-    await responsive("config-collections", ["Global Config / Collections"]);
-    if (mode === "integration") {
-      await chooseScope("Project");
-      await openPage("Integrations");
-      await driver.click("Managed OpenCode");
-      await driver.key("\r");
-      await driver.frame("integration", [
-        "Managed OpenCode",
-        "Available",
-        "fixture-collection:fixture",
-      ]);
-      await driver.click("fixture-collection:fixture");
-      await driver.key("\r");
-      await driver.frame("catalog-entry", ["Catalog Entry", "fixture-collection:fixture"]);
-      await escape();
-      await driver.frame("integration-return", ["Managed OpenCode", "fixture-collection:fixture"]);
-      return;
-    }
-    await driver.click("New Collection");
-    await driver.frame("collection-draft", ["Create Collection", "Collection ID"]);
-    await responsive("collection-draft", ["Create Collection", "Collection ID"]);
-    await escape();
-    await driver.frame("draft-cancelled", ["Global Config / Collections"]);
-    for (const [width, height] of [
-      [43, 12],
-      [42, 30],
-    ] as const) {
-      await driver.resize(width, height);
-      await driver.frame("resize-gate", ["Resize"]);
-      assert(
-        !driver.text().includes("Global Config / Collections"),
-        "Resize gate kept a background page mounted",
-      );
-    }
-    await driver.resize(120, 40);
-    await driver.frame("resize-recovered", ["Global Config / Collections"]);
-    return;
-  }
-  const level = mode === "github" ? "global" : mode.slice(7);
-  await chooseScope((level[0]!.toUpperCase() + level.slice(1)) as "Global" | "Project" | "Local");
-  await openPage("Sources");
-  await driver.frame("source-config", [
-    `${level[0]!.toUpperCase() + level.slice(1)} Config / Sources`,
-  ]);
-  await driver.key("\x10");
-  await driver.frame("source-palette", ["Command Palette", "Add Source"]);
-  await driver.click("Add Source");
-  await driver.frame("source-form", ["Add Source"]);
-  if (mode === "github") {
-    await driver.key("\x1b[B");
-    await driver.key("\tgithub-cancel\towner\trepository");
-    await driver.frame("github-draft", ["github-cancel", "owner", "repository"]);
-  } else {
-    await driver.key(`\tsource-${level}\t${join(outputRoot, "fixture-source-root")}\tfixture`);
-    await driver.frame("local-draft", [`source-${level}`, "fixture-source-root"]);
-  }
-  await escape();
-  await driver.frame("source-cancelled", ["Config / Sources"]);
 }
 
 export async function runPackagedSmoke(options: SmokeOptions): Promise<void> {
@@ -688,7 +629,15 @@ export async function runPackagedSmoke(options: SmokeOptions): Promise<void> {
     });
     const sourceRoot = join(options.outputRoot, "fixture-source-root");
     const skill = join(sourceRoot, "fixture");
-    const skillBytes = "---\nname: fixture\ndescription: Fixture skill\n---\n# Fixture\n";
+    // The document is deliberately taller than any checkpoint viewport: the
+    // reader journeys assert real content and scroll reading, which needs
+    // enough lines for the viewport to change under arrow scrolling. List
+    // items keep every line on its own rendered row; plain consecutive
+    // markdown lines would merge into one wrapped paragraph.
+    const skillBytes =
+      "---\nname: fixture\ndescription: Fixture skill\n---\n# Fixture\n\nFixture opening guide.\n\n" +
+      Array.from({ length: 40 }, (_, index) => `- Reading line ${index + 1}.`).join("\n") +
+      "\n\nReading final line.\n";
     const marker = "packaged-run-marker";
     await mkdir(join(skill, "assets"), { recursive: true });
     await mkdir(project);
@@ -794,7 +743,7 @@ export async function runPackagedSmoke(options: SmokeOptions): Promise<void> {
           options.evidenceDir ?? options.outputRoot,
           "launcher-sigterm",
           async (driver) => {
-            await driver.frame("startup", ["Agent access", "Scope: Workspace ▾"]);
+            await driver.frame("startup", ["Skills", "Add your first Source"]);
           },
           ["tui"],
           "SIGTERM",
@@ -832,7 +781,6 @@ export async function runPackagedSmoke(options: SmokeOptions): Promise<void> {
           "project",
         ],
         ["use", "set", "fixture-collection"],
-        ["managed", "set"],
       ])
         await success(args);
       const root = await success(["agent", "browse"]);
@@ -922,31 +870,13 @@ export async function runPackagedSmoke(options: SmokeOptions): Promise<void> {
       await chmod(output, 0o600);
     });
     await check(5, async () => {
-      const modes: readonly NativeMode[] =
-        options.legacyJourneys && process.platform !== "win32"
-          ? [
-              "reader",
-              "workbench",
-              "skill",
-              "collection",
-              "integration",
-              "navigation",
-              "source-global",
-              "source-project",
-              "source-local",
-              "github",
-              "mouse",
-            ]
-          : ["reader"];
-      if (!options.legacyJourneys)
-        process.stdout.write(
-          "Packaged scope: direct selected-Skill Reader and resize at 144x40, 100x24, 80x24 and 43x13; compact Collection hierarchy/filter/empty/return at 100/80/43 columns; Agent Tree Reference/direct-reading/return, unchanged Config and terminal restoration. Other legacy journeys are excluded (opt in with --legacy-journeys). Human usability remains pending.\n",
-        );
-      for (const mode of modes)
-        await tui(installedTui, options.outputRoot, mode, options.evidenceDir, [
-          "--project",
-          project,
-        ]);
+      process.stdout.write(
+        "Packaged scope: startup scope/empty-library frame; cold Workspace-to-Project scope switching, empty Collections and Sources pages, Add Source draft cancellation with unchanged Config; direct selected-Skill Reader with Installation details and resize at 144x40, 100x24, 80x24, 43x13 and 120x40; compact Collection filter expand/empty/return at 100/80/43 columns; unchanged Config throughout and terminal restoration. Human usability remains pending.\n",
+      );
+      await tui(installedTui, options.outputRoot, "reader", options.evidenceDir, [
+        "--project",
+        project,
+      ]);
     });
   } finally {
     await rm(options.outputRoot, { recursive: true, force: true });

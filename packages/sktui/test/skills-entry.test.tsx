@@ -14,12 +14,14 @@ import { filterSkills } from "../src/skills-filter";
 import { openMainPage } from "./main-page-controls";
 import { openWorkspaceProblems } from "./reader-test-controls";
 import { mkdir, writeFile } from "node:fs/promises";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("Skills opens the inventory without view tabs and Problems returns to it", async () => {
   const base = readerProjection();
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...base,
           diagnostics: [{ code: "TEST", message: "Workspace issue", severity: "warning" }],
@@ -54,6 +56,7 @@ for (const page of ["collections", "sources", "updates", "agent", "settings"] as
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore({
             ...base,
             diagnostics: [{ code: "TEST", message: "Workspace issue", severity: "warning" }],
@@ -81,10 +84,13 @@ for (const page of ["collections", "sources", "updates", "agent", "settings"] as
 
 test("Actions can open empty diagnostics without a persistent problem badge", async () => {
   const base = readerProjection();
-  const setup = await testRender(() => <App core={directSourceCore(base)} exit={() => {}} />, {
-    width: 43,
-    height: 13,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(base)} exit={() => {}} />,
+    {
+      width: 43,
+      height: 13,
+    },
+  );
   try {
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("installed-skill-browser"));
     expect(!!setup.renderer.root.findDescendantById("workspace-problems")).toBe(false);
@@ -99,7 +105,9 @@ test("Actions can open empty diagnostics without a persistent problem badge", as
 
 test("Skills breadcrumb leaves global Problems for inventory rather than its originating page", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 24 },
   );
   try {
@@ -122,7 +130,9 @@ test("Skills breadcrumb leaves global Problems for inventory rather than its ori
 
 test("Agent breadcrumb returns from a connection to its host list", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 24 },
   );
   try {
@@ -139,7 +149,9 @@ test("Agent breadcrumb returns from a connection to its host list", async () => 
 
 test("breadcrumb root returns from the Reader and Back sits beside the path below Pages", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 13 },
   );
   try {

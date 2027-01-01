@@ -1,61 +1,45 @@
 import { findNodeAtLocation, parseTree } from "jsonc-parser";
-import * as v from "valibot";
-import { edit, parseDocument } from "../config/document";
-import { identityDocuments, identityLimitation, sameReview } from "../config/identity";
+import { Effect, Schema } from "effect";
 import {
-  SkctlError,
-  type CoreOptions,
-  type OperationOptions,
-  type OperationResult,
-} from "../shared";
-import { StateCoordinator } from "../storage/state";
-import { capturedWorkspace, readWorkspaceUnlocked } from "../workspace/capture";
+  edit,
+  parseDocument,
+  pointerSegment,
+  rejectDuplicates,
+  validateAgentDocumentFinal,
+  validateAgentDocumentText,
+} from "../config/document";
+import { identityLimitation, sameReview } from "../config/identity";
+import { ConfigConflict, ConfigInvalid } from "../config/errors";
+import { InvalidArgument } from "../errors";
+import { State } from "../storage/state";
+import { assertDisclosureSettingsCoherent, captureWorkspaceEvidence } from "../workspace/capture";
 import {
-  collectionRenameImpactSchema,
   reviewedCollectionRenameRequestSchema,
+  type CollectionRenameImpact,
+  type CollectionRenameRequest,
+  type ReviewedCollectionRenameRequest,
 } from "./domain.schema";
 import { parseQualifiedName } from "./names";
 import { resolveEffectiveCollections } from "./resolve";
-import type {
-  CollectionRenameImpact,
-  CollectionRenameRequest,
-  ReviewedCollectionRenameRequest,
-} from "./types";
+import { configInputs } from "../config/inputs";
+import { WorkspaceEnv } from "../runtime/environment";
 
-async function capture(
-  options: CoreOptions,
-  request: CollectionRenameRequest,
-  coordinator: StateCoordinator,
-  operation?: OperationOptions,
-) {
-  if (operation?.signal?.aborted) throw new SkctlError("CANCELLED", "Rename cancelled");
-  parseQualifiedName(request.collection);
-  parseQualifiedName(request.target);
-  const workspace = await readWorkspaceUnlocked(
-    { ...options, signal: operation?.signal },
-    coordinator,
-  );
-  const state = capturedWorkspace(workspace.value)!.state;
-  const effective = workspace.value.effective;
-  const { documents, baseline, readSet } =
-    effective.status === "complete"
-      ? await identityDocuments(workspace.value, state, coordinator.root)
-      : { documents: [], baseline: "incomplete", readSet: [] };
-  if (effective.status === "complete") {
-    const rechecked = await readWorkspaceUnlocked(
-      { ...options, signal: operation?.signal },
-      coordinator,
-    );
-    if (!sameReview(workspace.value, rechecked.value))
-      throw new SkctlError("CONFIG_CONFLICT", "Workspace changed during capture");
-  }
+const capture = Effect.fnUntraced(function* (request: CollectionRenameRequest) {
+  yield* parseQualifiedName(request.collection);
+  yield* parseQualifiedName(request.target);
+  const { workspace, evidence } = yield* captureWorkspaceEvidence();
+  // Unreadable settings would be skipped by the edit, stranding registrations under the old name.
+  yield* assertDisclosureSettingsCoherent(workspace.capture);
+  const state = workspace.capture.state;
+  const effective = workspace.view.effective;
+  const { documents, baseline, readSet, agentDocuments } = evidence;
   const old =
     effective.status === "complete"
       ? effective.collectionsView.find((item) => item.id === request.collection)
       : undefined;
   const declarations = old?.declared ?? [];
   const references: CollectionRenameImpact["references"][number][] = [];
-  for (const config of workspace.value.configs)
+  for (const config of workspace.view.configs)
     for (const use of config.direct.collectionUse)
       if (use.collection === request.collection) references.push({ kind: "use", owner: use.owner });
   if (effective.status === "complete")
@@ -70,7 +54,7 @@ async function capture(
   const blockers: CollectionRenameImpact["blockers"][number][] = [];
   if (
     effective.status !== "complete" ||
-    capturedWorkspace(workspace.value)!.resolved.missing.size > 0 ||
+    workspace.capture.resolved.missing.size > 0 ||
     (effective.use.length > 0 && effective.agent.status !== "available")
   )
     blockers.push({ reason: "incomplete" });
@@ -78,6 +62,17 @@ async function capture(
     if (!old || !declarations.length) blockers.push({ reason: "missing" });
     if (effective.collectionsView.some((item) => item.id === request.target))
       blockers.push({ reason: "collision" });
+    // Own keys only — `in` would count prototype members like "constructor".
+    for (const agent of workspace.capture.agents)
+      if (agent.value.collections && Object.hasOwn(agent.value.collections, request.target))
+        blockers.push({
+          reason: "collision",
+          owner: {
+            level: agent.level,
+            file: agent.file,
+            pointer: `/collections/${pointerSegment(request.target)}`,
+          },
+        });
     if (old?.repository.derived) blockers.push({ reason: "repository-derived" });
     for (const owner of declarations)
       if (owner.contribution) blockers.push({ reason: "immutable", owner });
@@ -107,83 +102,122 @@ async function capture(
     blockers,
     allowed: !blockers.length,
   };
-  return { workspace, state, documents, readSet, impact };
-}
+  return { workspace, state, documents, readSet, agentDocuments, impact };
+});
 
-export async function previewCollectionRename(
-  options: CoreOptions,
+export const previewCollectionRename = Effect.fnUntraced(function* (
   request: CollectionRenameRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<CollectionRenameImpact>> {
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const current = await capture(options, request, coordinator, operation);
-    return { value: current.impact, diagnostics: current.workspace.diagnostics };
-  });
-}
+) {
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const current = yield* capture(request);
+      return { value: current.impact, diagnostics: current.workspace.diagnostics };
+    }),
+  );
+});
 
-export async function renameCollection(
-  options: CoreOptions,
+export const renameCollection = Effect.fnUntraced(function* (
   request: ReviewedCollectionRenameRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<CollectionRenameImpact>> {
-  if (
-    !v.is(reviewedCollectionRenameRequestSchema, request) ||
-    !v.is(collectionRenameImpactSchema, request.reviewedImpact)
-  )
-    throw new SkctlError("INVALID_ARGUMENT", "Reviewed rename impact is required");
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const current = await capture(options, request, coordinator, operation);
-    if (!sameReview(request.reviewedImpact, current.impact))
-      throw new SkctlError("CONFIG_CONFLICT", "Rename impact changed after review");
-    if (!current.impact.allowed)
-      throw new SkctlError("CONFIG_CONFLICT", "Collection rename is blocked");
-    const targets = current.documents.map((doc) => {
-      let next = doc.text;
-      for (const [id, declaration] of Object.entries(doc.value.collections ?? {})) {
-        for (const [index, link] of (declaration.links ?? []).entries())
-          if (link === request.collection)
-            next = edit(next, ["collections", id, "links", index], request.target);
-        for (const [name, reference] of Object.entries(declaration.references ?? {}))
-          if (reference.collection === request.collection)
-            next = edit(
-              next,
-              ["collections", id, "references", name, "collection"],
-              request.target,
-            );
-      }
-      for (const [index, id] of (doc.value.use ?? []).entries())
-        if (id === request.collection) next = edit(next, ["use", index], request.target);
-      if (doc.value.collections?.[request.collection]) {
-        const node = findNodeAtLocation(parseTree(next)!, ["collections", request.collection]);
+) {
+  if (!Schema.is(reviewedCollectionRenameRequestSchema)(request))
+    return yield* new InvalidArgument({ message: "Reviewed rename impact is required" });
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const current = yield* capture(request);
+      if (!sameReview(request.reviewedImpact, current.impact))
+        return yield* new ConfigConflict({ message: "Rename impact changed after review" });
+      if (!current.impact.allowed)
+        return yield* new ConfigConflict({ message: "Collection rename is blocked" });
+      const targets = yield* Effect.all(
+        current.documents.map((doc) =>
+          Effect.gen(function* () {
+            let next = doc.text;
+            for (const [id, declaration] of Object.entries(doc.value.collections ?? {})) {
+              for (const [index, link] of (declaration.links ?? []).entries())
+                if (link === request.collection)
+                  next = edit(next, ["collections", id, "links", index], request.target);
+              for (const [name, reference] of Object.entries(declaration.references ?? {}))
+                if (reference.collection === request.collection)
+                  next = edit(
+                    next,
+                    ["collections", id, "references", name, "collection"],
+                    request.target,
+                  );
+            }
+            for (const [index, id] of (doc.value.use ?? []).entries())
+              if (id === request.collection) next = edit(next, ["use", index], request.target);
+            if (doc.value.collections?.[request.collection]) {
+              const node = findNodeAtLocation(parseTree(next)!, [
+                "collections",
+                request.collection,
+              ]);
+              const key = node?.parent?.children?.[0];
+              if (!key)
+                return yield* new ConfigInvalid({
+                  message: "Collection declaration key unavailable",
+                });
+              next =
+                next.slice(0, key.offset) +
+                JSON.stringify(request.target) +
+                next.slice(key.offset + key.length);
+            }
+            return {
+              target: doc.file,
+              bytes: next,
+              value: yield* parseDocument(next, doc.file, doc.level),
+              changed: next !== doc.text,
+            };
+          }),
+        ),
+      );
+      // Settings registrations move in the same transaction; unrelated bytes stay byte for byte.
+      const agentTargets: { target: string; bytes: string }[] = [];
+      for (const agent of current.agentDocuments ?? []) {
+        // The value is parsed from this document's own text, so surgery can never be computed from a different read.
+        const value = yield* validateAgentDocumentText(agent.text, agent.file);
+        if (!value.collections || !Object.hasOwn(value.collections, request.collection)) continue;
+        yield* rejectDuplicates(agent.text, agent.file);
+        const node = findNodeAtLocation(parseTree(agent.text)!, [
+          "collections",
+          request.collection,
+        ]);
         const key = node?.parent?.children?.[0];
-        if (!key) throw new SkctlError("CONFIG_INVALID", "Collection declaration key unavailable");
-        next =
-          next.slice(0, key.offset) +
+        if (!key)
+          return yield* new ConfigInvalid({
+            message: "Collection settings key unavailable",
+          });
+        const next =
+          agent.text.slice(0, key.offset) +
           JSON.stringify(request.target) +
-          next.slice(key.offset + key.length);
+          agent.text.slice(key.offset + key.length);
+        // Final-text validation before the bytes can reach the transaction.
+        yield* validateAgentDocumentFinal(next, agent.file);
+        agentTargets.push({ target: agent.file, bytes: next });
       }
-      return {
-        target: doc.file,
-        bytes: next,
-        value: parseDocument(next, doc.file, doc.level),
-        changed: next !== doc.text,
-      };
-    });
-    await resolveEffectiveCollections(
-      options,
-      current.workspace.value,
-      current.state,
-      coordinator,
-      targets.map(({ target, value }) => ({ file: target, value })),
-    );
-    if (operation?.signal?.aborted) throw new SkctlError("CANCELLED", "Rename cancelled");
-    await coordinator.publish(
-      targets.filter((item) => item.changed).map(({ target, bytes }) => ({ target, bytes })),
-      undefined,
-      current.readSet,
-    );
-    return { value: current.impact, diagnostics: current.workspace.diagnostics };
-  });
-}
+      const env = yield* WorkspaceEnv;
+      yield* resolveEffectiveCollections({
+        workspace: current.workspace.view,
+        capture: current.workspace.capture,
+        state: current.state,
+        inputs: configInputs(
+          env,
+          current.workspace.view.project.resolution === "global-only"
+            ? undefined
+            : current.workspace.view.project.root,
+        ),
+        override: targets.map(({ target, value }) => ({ file: target, value })),
+      });
+      yield* state.publish(
+        [
+          ...targets.filter((item) => item.changed).map(({ target, bytes }) => ({ target, bytes })),
+          ...agentTargets,
+        ],
+        undefined,
+        current.readSet,
+      );
+      return { value: current.impact, diagnostics: current.workspace.diagnostics };
+    }),
+  );
+});

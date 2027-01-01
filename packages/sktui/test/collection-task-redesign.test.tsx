@@ -7,10 +7,18 @@ import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { openMainPage } from "./main-page-controls";
 import { enterLive, focusLive, parsedEscape } from "./reader-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("Collection view commands fit one row at 100 columns", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 100, height: 24 },
   );
   try {
@@ -42,6 +50,7 @@ test("Collection Details restores the selected member and scrolled list through 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...base,
           effective: {
@@ -99,7 +108,13 @@ test("Collection Details restores the selected member and scrolled list through 
 for (const width of [120, 43]) {
   test(`Collection tasks stay direct and details only explain origins at ${width} columns`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(collectionsSourcesProjection())}
+          exit={() => {}}
+        />
+      ),
       { width, height: width === 43 ? 13 : 32 },
     );
     try {
@@ -173,7 +188,13 @@ for (const width of [120, 43]) {
 
 test("Settings omits empty inclusions and catalog-wide controls while keeping configuration on demand", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -201,7 +222,13 @@ test("Settings omits empty inclusions and catalog-wide controls while keeping co
 
 test("Browsing another Collection does not display or hide content using the previous member's Details", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 32 },
   );
   try {
@@ -262,31 +289,33 @@ test("multi-location removal previews only the chosen location and keeps the oth
   const requests: import("@skctl/core").MemberEditRequest[] = [];
   const writes: import("@skctl/core").ReviewedMemberEditRequest[] = [];
   const core = directSourceCore(workspace);
-  core.previewMembershipBatch = async (_environment, request) => {
-    requests.push(request);
-    return {
-      value: {
-        kind: "membership-batch",
-        collection: request.collection,
-        decision: { kind: "direct", owner: request.expectedOwner! },
-        additions: [],
-        removals: request.removals,
-        affected: [],
-        blockers: [],
-        allowed: true,
-        effectful: true,
-      },
-      diagnostics: [],
-    };
-  };
-  core.editMembers = async (_environment, request) => {
-    writes.push(request);
-    return {
-      value: { level: request.level, file: request.expectedOwner!.file, changed: true },
-      diagnostics: [],
-    };
-  };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  core.previewMembershipBatch = (request) =>
+    Effect.suspend(() => {
+      requests.push(request);
+      return Effect.succeed({
+        value: {
+          kind: "membership-batch",
+          collection: request.collection,
+          decision: { kind: "direct", owner: request.expectedOwner! },
+          additions: [],
+          removals: request.removals,
+          affected: [],
+          blockers: [],
+          allowed: true,
+          effectful: true,
+        },
+        diagnostics: [],
+      });
+    });
+  core.editMembers = (request) =>
+    Effect.suspend(() => {
+      writes.push(request);
+      return Effect.succeed({
+        value: { level: request.level, file: request.expectedOwner!.file, changed: true },
+        diagnostics: [],
+      });
+    });
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 100,
     height: 24,
   });

@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 // Source: https://tuiparts.sh/r/solid/button.json, @tuiparts/solid@0.0.5 (MIT).
 import { Button as ButtonPrimitive } from "@tuiparts/solid/button";
+import type { BoxRenderable } from "@opentui/core";
 import { Show, splitProps } from "solid-js";
 import { tint } from "./theme";
 import { useTheme } from "./use-theme";
@@ -69,6 +70,17 @@ export function Button(props: ButtonProps) {
               ? tokens().density.comfortablePaddingX
               : tokens().density.paddingX
           }
+          onMouseOut={function (this: BoxRenderable, event) {
+            // `out` fires per leaf, so motion crossing a child boundary inside
+            // this box must not reach the primitive's press cancellation.
+            if (
+              event.x >= this.screenX &&
+              event.x < this.screenX + this.width &&
+              event.y >= this.screenY &&
+              event.y < this.screenY + this.height
+            )
+              event.stopPropagation();
+          }}
         >
           <text
             width={

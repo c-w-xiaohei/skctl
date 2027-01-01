@@ -1,15 +1,28 @@
+import { Context, Effect, Exit, Layer, Schema } from "effect";
 import { cp, lstat, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { decodeStrictText } from "../content/text";
+import { ConfigInvalid } from "../config/errors";
+import { InvalidArgument } from "../errors";
+import { SkillNotFound } from "../installed/errors";
 import { processIdentity, processStatus } from "../runtime/process";
-import { SkctlError } from "../shared";
+import { ProviderIntegrityFailed } from "../source/errors";
 import type { SkillAddress } from "../source/schema";
+import {
+  DestinationExists,
+  TransactionConflict,
+  WriteFailed,
+  readFailed,
+  writeFailed,
+} from "./errors";
 import { isFileLockHeld, withFileLock } from "./file-lock";
 import {
   assertPath,
   ensureDirectory,
   readOptional,
+  statLenient,
+  statOptional,
   syncDirectory,
   writeAtomic,
   writeSynced,
@@ -21,50 +34,76 @@ import {
   snapshotIdSchema,
   tombstoneOwnerSchema,
   type InstalledMaterialization,
-  type PrivateState,
   type StateContents,
   type SnapshotUse,
 } from "./schema";
-import * as v from "valibot";
 
+const strict = { onExcessProperty: "error" } as const;
 const digestPattern = /^[a-f0-9]{64}$/;
-const entries = async (path: string) => {
-  await assertPath(path, "directory", true);
-  return readdir(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return [];
-    throw error;
+const entries = Effect.fnUntraced(function* (path: string) {
+  yield* assertPath(path, "directory", true);
+  return yield* Effect.tryPromise({
+    try: () =>
+      readdir(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [] as string[];
+        throw error;
+      }),
+    catch: readFailed(path),
   });
+});
+
+/** Expected JSON corruption is data, not a defect: parse failure becomes undefined. */
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 };
 
-async function syncContent(path: string) {
-  for (const entry of await readdir(path, { withFileTypes: true })) {
-    const child = join(path, entry.name);
-    const stat = await lstat(child);
-    if (entry.name === ".git" || stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()))
-      throw new SkctlError(
-        "PROVIDER_INTEGRITY_FAILED",
-        "Prepared content contains an unsafe entry",
-      );
-    if (stat.isDirectory()) await syncContent(child);
-    else {
-      const file = await open(child, "r");
-      try {
-        await file.sync();
-      } finally {
-        await file.close();
-      }
+/** Publication durability requires per-file fsync; symbolic links and .git entries are unsafe. */
+const syncContent: (path: string) => Effect.Effect<void, ProviderIntegrityFailed | WriteFailed> =
+  Effect.fnUntraced(function* (path: string) {
+    // A failed scan or stat inside publication is part of the write operation:
+    // it surfaces as a typed write failure, never a bare defect.
+    for (const entry of yield* Effect.tryPromise({
+      try: () => readdir(path, { withFileTypes: true }),
+      catch: writeFailed(path),
+    })) {
+      const child = join(path, entry.name);
+      const stat = yield* Effect.tryPromise({
+        try: () => lstat(child),
+        catch: writeFailed(child),
+      });
+      if (entry.name === ".git" || stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()))
+        return yield* new ProviderIntegrityFailed({
+          message: "Prepared content contains an unsafe entry",
+        });
+      if (stat.isDirectory()) yield* syncContent(child);
+      else
+        yield* Effect.tryPromise({
+          try: async () => {
+            const file = await open(child, "r");
+            try {
+              await file.sync();
+            } finally {
+              await file.close();
+            }
+          },
+          catch: writeFailed(child),
+        }).pipe(Effect.uninterruptible);
     }
-  }
-  await syncDirectory(path);
-}
+    yield* syncDirectory(path);
+  });
 
+/** Root resolution stays a synchronous host-input read; invalid input throws InvalidArgument. */
 export function resolveStateRoot(
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform = process.platform,
 ) {
   if (env.SKCTL_STATE_DIR !== undefined) {
     if (!isAbsolute(env.SKCTL_STATE_DIR))
-      throw new SkctlError("INVALID_ARGUMENT", "SKCTL_STATE_DIR must be absolute");
+      throw new InvalidArgument({ message: "SKCTL_STATE_DIR must be absolute" });
     return resolve(env.SKCTL_STATE_DIR);
   }
   const home = env.HOME ?? homedir();
@@ -72,6 +111,16 @@ export function resolveStateRoot(
   if (platform === "darwin") return join(home, "Library", "Application Support", "skctl");
   return join(env.XDG_STATE_HOME ?? join(home, ".local", "state"), "skctl");
 }
+
+/** Validated content identity or a typed rejection; never throws. */
+const contentPathEffect = (
+  root: string,
+  kind: "snapshots" | "configs",
+  id: string,
+): Effect.Effect<string, InvalidArgument> =>
+  (kind === "snapshots" ? Schema.is(snapshotIdSchema)(id) : digestPattern.test(id))
+    ? Effect.succeed(join(root, kind, id, kind === "snapshots" ? "root" : "config.jsonc"))
+    : Effect.fail(new InvalidArgument({ message: "Invalid content identity" }));
 
 /** Local publication authority. No provider, ref observation or acquisition lives here. */
 export class StateCoordinator {
@@ -84,248 +133,373 @@ export class StateCoordinator {
     this.transactions = new Transactions(this.root);
   }
 
-  async withLock<T>(operation: () => Promise<T>): Promise<T> {
-    if (isFileLockHeld(this.lock)) return operation();
-    return withFileLock(this.lock, async () => {
-      await this.transactions.recover();
-      return operation();
+  withLock<A, E, R>(effect: Effect.Effect<A, E, R>) {
+    return Effect.gen({ self: this }, function* () {
+      if (yield* isFileLockHeld(this.lock)) return yield* effect;
+      return yield* withFileLock(
+        this.lock,
+        Effect.gen({ self: this }, function* () {
+          yield* this.transactions.recover();
+          return yield* effect;
+        }),
+      );
     });
   }
 
-  async read(): Promise<PrivateState> {
-    const path = join(this.root, "state.json");
-    await assertPath(path, "file", true);
-    return parseState(await readOptional(path));
+  read() {
+    return Effect.gen({ self: this }, function* () {
+      const path = join(this.root, "state.json");
+      yield* assertPath(path, "file", true);
+      return yield* parseState(yield* readOptional(path));
+    });
   }
 
-  async publish(
+  publish(
     targets: readonly { readonly target: string; readonly bytes: string | Uint8Array }[],
     expectedState?: number,
     readSet?: readonly { readonly path: string; readonly hash: string | null }[],
   ) {
-    return this.withLock(() => this.transactions.publish(targets, expectedState, readSet));
+    return this.withLock(this.transactions.publish(targets, expectedState, readSet));
   }
 
-  async write(next: StateContents, expected: number): Promise<PrivateState> {
-    return this.withLock(async () => {
-      const current = await this.read();
-      if (current.generation !== expected)
-        throw new SkctlError("TRANSACTION_CONFLICT", "State generation changed");
-      const value = {
-        version: 4 as const,
-        generation: expected + 1,
-        installed: [...next.installed],
-        configs: next.configs,
-      };
-      if (!value.installed.every((item) => v.is(materializationSchema, item)))
-        throw new SkctlError("CONFIG_INVALID", "Installed Skill identity is invalid");
-      const bytes = `${JSON.stringify(value)}\n`;
-      const validated = parseState(Buffer.from(bytes));
-      await this.transactions.publish([{ target: join(this.root, "state.json"), bytes }], expected);
-      return validated;
-    });
+  write(next: StateContents, expected: number) {
+    return this.withLock(
+      Effect.gen({ self: this }, function* () {
+        const current = yield* this.read();
+        if (current.generation !== expected)
+          return yield* new TransactionConflict({ message: "State generation changed" });
+        const value = {
+          version: 4 as const,
+          generation: expected + 1,
+          installed: [...next.installed],
+          configs: next.configs,
+        };
+        if (!value.installed.every((item) => Schema.is(materializationSchema)(item)))
+          return yield* new ConfigInvalid({ message: "Installed Skill identity is invalid" });
+        const bytes = `${JSON.stringify(value)}\n`;
+        const validated = yield* parseState(Buffer.from(bytes));
+        yield* this.transactions.publish(
+          [{ target: join(this.root, "state.json"), bytes }],
+          expected,
+        );
+        return validated;
+      }),
+    );
   }
 
-  private contentPath(kind: "snapshots" | "configs", id: string) {
-    if (!(kind === "snapshots" ? v.is(snapshotIdSchema, id) : digestPattern.test(id)))
-      throw new SkctlError("INVALID_ARGUMENT", "Invalid content identity");
-    return join(this.root, kind, id, kind === "snapshots" ? "root" : "config.jsonc");
-  }
-
-  async snapshotRoot(snapshotId: string) {
-    const path = this.contentPath("snapshots", snapshotId);
-    await assertPath(path, "directory", true);
-    if (
-      !(await lstat(path).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      }))
-    )
-      throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Installed content is missing");
-    const marker = await lstat(join(path, "SKILL.md")).catch(() => undefined);
-    if (!marker?.isFile() || marker.isSymbolicLink())
-      throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Installed Skill marker is unavailable");
-    return path;
-  }
-
-  async publishSnapshot(snapshotId: string, source: string) {
-    return this.withLock(async () => {
-      const destination = this.contentPath("snapshots", snapshotId);
-      await assertPath(destination, "directory", true);
-      if (await lstat(destination).catch(() => undefined))
-        throw new SkctlError("DESTINATION_EXISTS", "Snapshot already exists");
-      await assertPath(source, "directory");
-      await ensureDirectory(join(this.root, "staging"));
-      const stage = await mkdtemp(join(this.root, "staging", "content-"));
-      try {
-        const copy = join(stage, "root");
-        await cp(source, copy, {
-          recursive: true,
-          dereference: false,
-          verbatimSymlinks: true,
-          errorOnExist: true,
+  snapshotRoot(snapshotId: string) {
+    return Effect.gen({ self: this }, function* () {
+      const path = yield* contentPathEffect(this.root, "snapshots", snapshotId);
+      yield* assertPath(path, "directory", true);
+      if (!(yield* statOptional(path)))
+        return yield* new ProviderIntegrityFailed({ message: "Installed content is missing" });
+      const marker = yield* statLenient(join(path, "SKILL.md"));
+      if (!marker?.isFile() || marker.isSymbolicLink())
+        return yield* new ProviderIntegrityFailed({
+          message: "Installed Skill marker is unavailable",
         });
-        const marker = await lstat(join(copy, "SKILL.md"));
-        if (!marker.isFile() || marker.isSymbolicLink())
-          throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Prepared Skill marker is unsafe");
-        await syncContent(copy);
-        await ensureDirectory(join(this.root, "snapshots", snapshotId));
-        await rename(copy, destination);
-        await syncDirectory(join(this.root, "snapshots", snapshotId));
-        await syncDirectory(join(this.root, "snapshots"));
-      } finally {
-        await rm(stage, { recursive: true, force: true });
-      }
+      return path;
     });
+  }
+
+  publishSnapshot(snapshotId: string, source: string) {
+    return this.withLock(
+      Effect.gen({ self: this }, function* () {
+        const destination = yield* contentPathEffect(this.root, "snapshots", snapshotId);
+        yield* assertPath(destination, "directory", true);
+        if (yield* Effect.promise(() => lstat(destination).catch(() => undefined)))
+          return yield* new DestinationExists({ message: "Snapshot already exists" });
+        yield* assertPath(source, "directory");
+        yield* ensureDirectory(join(this.root, "staging"));
+        yield* Effect.acquireUseRelease(
+          Effect.tryPromise({
+            try: () => mkdtemp(join(this.root, "staging", "content-")),
+            catch: writeFailed(join(this.root, "staging")),
+          }),
+          (stage) =>
+            Effect.gen({ self: this }, function* () {
+              const copy = join(stage, "root");
+              yield* Effect.tryPromise({
+                try: () =>
+                  cp(source, copy, {
+                    recursive: true,
+                    dereference: false,
+                    verbatimSymlinks: true,
+                    errorOnExist: true,
+                  }),
+                catch: writeFailed(copy),
+              }).pipe(Effect.uninterruptible);
+              const marker = yield* Effect.tryPromise({
+                try: () => lstat(join(copy, "SKILL.md")),
+                catch: readFailed(join(copy, "SKILL.md")),
+              });
+              if (!marker.isFile() || marker.isSymbolicLink())
+                return yield* new ProviderIntegrityFailed({
+                  message: "Prepared Skill marker is unsafe",
+                });
+              yield* syncContent(copy);
+              yield* ensureDirectory(join(this.root, "snapshots", snapshotId));
+              yield* Effect.uninterruptible(
+                Effect.gen({ self: this }, function* () {
+                  yield* Effect.tryPromise({
+                    try: () => rename(copy, destination),
+                    catch: writeFailed(destination),
+                  });
+                  yield* syncDirectory(join(this.root, "snapshots", snapshotId));
+                  yield* syncDirectory(join(this.root, "snapshots"));
+                }),
+              );
+            }),
+          (stage) => Effect.promise(() => rm(stage, { recursive: true, force: true })),
+        );
+      }),
+    );
   }
 
   /** Publishes immutable bytes only; Config operations own validation and the state transaction. */
-  async publishConfig(bytes: Uint8Array) {
-    decodeStrictText(bytes);
-    const digest = contentHash(bytes),
-      path = this.contentPath("configs", digest);
-    await this.withLock(async () => {
-      await assertPath(path, "file", true);
-      const existing = await readOptional(path);
-      if (existing && contentHash(existing) !== digest)
-        throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Installed Config digest mismatch");
-      if (!existing) await writeAtomic(path, bytes);
+  publishConfig(bytes: Uint8Array) {
+    return Effect.gen({ self: this }, function* () {
+      yield* decodeStrictText(bytes);
+      const digest = contentHash(bytes);
+      const path = yield* contentPathEffect(this.root, "configs", digest);
+      yield* this.withLock(
+        Effect.gen(function* () {
+          yield* assertPath(path, "file", true);
+          const existing = yield* readOptional(path);
+          if (existing && contentHash(existing) !== digest)
+            return yield* new ProviderIntegrityFailed({
+              message: "Installed Config digest mismatch",
+            });
+          if (!existing) yield* writeAtomic(path, bytes);
+        }),
+      );
+      return digest;
     });
-    return digest;
   }
 
-  private async createUse(snapshotId: string) {
-    const path = join(this.root, "uses", `${crypto.randomUUID()}.json`);
-    await ensureDirectory(join(this.root, "uses"));
-    await writeSynced(
-      path,
-      JSON.stringify({ ...(await processIdentity()), snapshotId, nonce: crypto.randomUUID() }),
-      true,
-    );
-    await syncDirectory(join(this.root, "uses"));
-    return path;
+  private createUse(snapshotId: string) {
+    return Effect.gen({ self: this }, function* () {
+      const path = join(this.root, "uses", `${crypto.randomUUID()}.json`);
+      yield* ensureDirectory(join(this.root, "uses"));
+      const identity = yield* processIdentity();
+      yield* writeSynced(
+        path,
+        JSON.stringify({ ...identity, snapshotId, nonce: crypto.randomUUID() }),
+        true,
+      );
+      yield* syncDirectory(join(this.root, "uses")).pipe(
+        Effect.onError(() => Effect.promise(() => rm(path, { force: true }))),
+      );
+      return path;
+    });
   }
 
-  private async finishUse(path: string | undefined) {
-    if (path) await this.withLock(() => rm(path, { force: true }));
+  private finishUse(path: string | undefined) {
+    return path
+      ? this.withLock(
+          Effect.tryPromise({
+            try: () => rm(path, { force: true }),
+            catch: writeFailed(path),
+          }),
+        )
+      : Effect.void;
   }
 
-  async withInstalledRoot<T>(
-    address: SkillAddress | (() => Promise<InstalledMaterialization>),
-    operation: (found: {
+  withInstalledRoot<A, E, R, EA = SkillNotFound, RA = never>(
+    address: SkillAddress | (() => Effect.Effect<InstalledMaterialization, EA, RA>),
+    use: (found: {
       readonly item: InstalledMaterialization;
       readonly root: string;
-    }) => Promise<T>,
-  ): Promise<T> {
-    let use: string | undefined;
-    const found = await this.withLock(async () => {
-      const item =
-        typeof address === "function"
-          ? await address()
-          : (await this.read()).installed.find(
-              (item) => item.source === address.source && item.path === address.path,
+    }) => Effect.Effect<A, E, R>,
+  ) {
+    return Effect.suspend(() => {
+      let usePath: string | undefined;
+      const acquire = this.withLock(
+        Effect.gen({ self: this }, function* () {
+          const item =
+            typeof address === "function"
+              ? yield* address()
+              : (yield* this.read()).installed.find(
+                  (entry) => entry.source === address.source && entry.path === address.path,
+                );
+          if (!item) return yield* new SkillNotFound({ message: "Installed Skill not found" });
+          const root =
+            item.kind === "remote" ? yield* this.snapshotRoot(item.snapshotId) : item.root;
+          yield* assertPath(root, "directory");
+          if (item.kind === "remote") {
+            yield* Effect.uninterruptible(
+              Effect.gen({ self: this }, function* () {
+                usePath = yield* this.createUse(item.snapshotId);
+              }),
             );
-      if (!item) throw new SkctlError("SKILL_NOT_FOUND", "Installed Skill not found");
-      const root = item.kind === "remote" ? await this.snapshotRoot(item.snapshotId) : item.root;
-      await assertPath(root, "directory");
-      if (item.kind === "remote") use = await this.createUse(item.snapshotId);
-      return { item, root };
-    });
-    try {
-      return await operation(found);
-    } finally {
-      await this.finishUse(use);
-    }
-  }
-
-  async withRunRoot<T>(operation: (root: string) => Promise<T>): Promise<T> {
-    await ensureDirectory(join(this.root, "runs"));
-    const directory = await mkdtemp(join(this.root, "runs", "operation-")),
-      root = join(directory, "root");
-    await ensureDirectory(root);
-    try {
-      return await operation(root);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  }
-
-  async gc() {
-    const garbage: string[] = [];
-    await this.withLock(async () => {
-      const state = await this.read();
-      const snapshots = new Set(
-        state.installed.filter((item) => item.kind === "remote").map((item) => item.snapshotId),
-      );
-      const configs = new Set(Object.values(state.configs).map((item) => item.digest));
-      const uses: (SnapshotUse & { path: string })[] = [];
-      for (const name of await entries(join(this.root, "uses"))) {
-        const path = join(this.root, "uses", name);
-        await assertPath(path, "file");
-        try {
-          const record: unknown = JSON.parse((await readOptional(path))!.toString());
-          const parsed = v.safeParse(snapshotUseSchema, record);
-          if (!parsed.success) return;
-          uses.push({ ...parsed.output, path });
-        } catch {
-          return;
-        }
-      }
-      for (const use of uses) {
-        if ((await processStatus(use)) !== "dead") snapshots.add(use.snapshotId);
-        else await rm(use.path);
-      }
-      const trash = join(this.root, "trash");
-      await ensureDirectory(trash);
-      for (const name of await entries(trash)) {
-        const path = join(trash, name);
-        try {
-          await assertPath(path, "directory");
-          await assertPath(join(path, "owner.json"), "file");
-          const owner: unknown = JSON.parse(
-            (await readOptional(join(path, "owner.json")))!.toString(),
-          );
-          if (v.is(tombstoneOwnerSchema, owner) && (await processStatus(owner)) === "dead")
-            garbage.push(path);
-        } catch {
-          /* Unprovable ownership never authorizes collection. */
-        }
-      }
-      for (const [kind, retained] of [
-        ["snapshots", snapshots],
-        ["configs", configs],
-      ] as const) {
-        for (const digest of await entries(join(this.root, kind))) {
-          if (
-            retained.has(digest) ||
-            !(kind === "snapshots" ? v.is(snapshotIdSchema, digest) : digestPattern.test(digest))
-          )
-            continue;
-          const path = join(this.root, kind, digest);
-          try {
-            await assertPath(path, "directory");
-            if (kind === "configs") {
-              const file = this.contentPath(kind, digest);
-              await assertPath(file, "file");
-              const bytes = await readOptional(file);
-              if (!bytes || contentHash(bytes) !== digest) continue;
-              decodeStrictText(bytes);
-            }
-          } catch {
-            continue;
           }
-          const tombstone = join(trash, crypto.randomUUID());
-          await ensureDirectory(tombstone);
-          await writeSynced(
-            join(tombstone, "owner.json"),
-            JSON.stringify({ ...(await processIdentity()), nonce: crypto.randomUUID() }),
-            true,
-          );
-          await rename(path, join(tombstone, "content"));
-          garbage.push(tombstone);
-        }
-      }
+          return { item, root };
+        }),
+      );
+      // Register cleanup before waiting for the lock. Cancellation while the
+      // lock is being released must not strand a successfully created use.
+      return acquire.pipe(
+        Effect.flatMap(use),
+        Effect.onExit(() => this.finishUse(usePath)),
+      );
     });
-    for (const path of garbage) await rm(path, { recursive: true, force: true });
   }
+
+  withRunRoot<A, E, R>(use: (root: string) => Effect.Effect<A, E, R>) {
+    const runs = join(this.root, "runs");
+    return Effect.acquireUseRelease(
+      Effect.andThen(
+        ensureDirectory(runs),
+        Effect.tryPromise({
+          try: () => mkdtemp(join(runs, "operation-")),
+          catch: writeFailed(runs),
+        }),
+      ),
+      (directory) => {
+        const root = join(directory, "root");
+        return Effect.andThen(ensureDirectory(root), () => use(root));
+      },
+      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    );
+  }
+
+  gc() {
+    return Effect.gen({ self: this }, function* () {
+      const garbage: string[] = [];
+      yield* this.withLock(
+        Effect.gen({ self: this }, function* () {
+          const state = yield* this.read();
+          const snapshots = new Set(
+            state.installed.filter((item) => item.kind === "remote").map((item) => item.snapshotId),
+          );
+          const configs = new Set(Object.values(state.configs).map((item) => item.digest));
+          // Decoding every use record before touching any of them. One unreadable
+          // or malformed record yields `null` and abandons the whole round:
+          // nothing may be collected while an owner identity is in doubt
+          // (old `return` semantics inside the scan).
+          const collected = yield* Effect.gen({ self: this }, function* () {
+            const uses: (SnapshotUse & { path: string })[] = [];
+            for (const name of yield* entries(join(this.root, "uses"))) {
+              const path = join(this.root, "uses", name);
+              yield* assertPath(path, "file");
+              // Corrupt or missing content decodes to null and abandons the round;
+              // genuine read defects propagate instead of being mistaken for corruption.
+              const probed = yield* Effect.gen(function* () {
+                const bytes = yield* readOptional(path);
+                const record = bytes === undefined ? undefined : parseJson(bytes.toString());
+                const decoded = Schema.decodeUnknownExit(snapshotUseSchema, strict)(record);
+                if (Exit.isFailure(decoded)) return null;
+                return { ...decoded.value, path };
+              });
+              if (!probed) return null;
+              uses.push(probed);
+            }
+            return uses;
+          });
+          if (!collected) return;
+          for (const use of collected) {
+            if ((yield* processStatus(use)) !== "dead") snapshots.add(use.snapshotId);
+            else
+              yield* Effect.tryPromise({
+                try: () => rm(use.path),
+                catch: writeFailed(use.path),
+              }).pipe(Effect.uninterruptible);
+          }
+          const trash = join(this.root, "trash");
+          yield* ensureDirectory(trash);
+          for (const name of yield* entries(trash)) {
+            const path = join(trash, name);
+            const probed = yield* Effect.gen(function* () {
+              yield* assertPath(path, "directory");
+              yield* assertPath(join(path, "owner.json"), "file");
+              const bytes = yield* readOptional(join(path, "owner.json"));
+              const owner = bytes === undefined ? undefined : parseJson(bytes.toString());
+              if (!Schema.is(tombstoneOwnerSchema)(owner)) return undefined;
+              return owner;
+            }).pipe(
+              // Only the expected probe rejections authorize skipping; defects propagate.
+              Effect.catchTags({
+                CONFIG_INVALID: () => Effect.succeed(undefined),
+                CONFIG_SYMLINK: () => Effect.succeed(undefined),
+              }),
+            );
+            // Unprovable ownership never authorizes collection.
+            if (probed && (yield* processStatus(probed)) === "dead") garbage.push(path);
+          }
+          for (const [kind, retained] of [
+            ["snapshots", snapshots],
+            ["configs", configs],
+          ] as const) {
+            for (const digest of yield* entries(join(this.root, kind))) {
+              if (
+                retained.has(digest) ||
+                !(kind === "snapshots"
+                  ? Schema.is(snapshotIdSchema)(digest)
+                  : digestPattern.test(digest))
+              )
+                continue;
+              const path = join(this.root, kind, digest);
+              const intact = yield* Effect.gen({ self: this }, function* () {
+                yield* assertPath(path, "directory");
+                if (kind === "configs") {
+                  const file = yield* contentPathEffect(this.root, kind, digest);
+                  yield* assertPath(file, "file");
+                  const bytes = yield* readOptional(file);
+                  if (!bytes || contentHash(bytes) !== digest) return false;
+                  yield* decodeStrictText(bytes);
+                }
+                return true;
+              }).pipe(
+                Effect.catchTags({
+                  CONFIG_INVALID: () => Effect.succeed(false),
+                  CONFIG_SYMLINK: () => Effect.succeed(false),
+                  INVALID_ARGUMENT: () => Effect.succeed(false),
+                  INVALID_UTF8: () => Effect.succeed(false),
+                  TEXT_TOO_LARGE: () => Effect.succeed(false),
+                }),
+              );
+              if (!intact) continue;
+              const tombstone = join(trash, crypto.randomUUID());
+              yield* ensureDirectory(tombstone);
+              const identity = yield* processIdentity();
+              yield* writeSynced(
+                join(tombstone, "owner.json"),
+                JSON.stringify({ ...identity, nonce: crypto.randomUUID() }),
+                true,
+              );
+              yield* Effect.tryPromise({
+                try: () => rename(path, join(tombstone, "content")),
+                catch: writeFailed(join(tombstone, "content")),
+              }).pipe(Effect.uninterruptible);
+              garbage.push(tombstone);
+            }
+          }
+        }),
+      );
+      for (const path of garbage)
+        yield* Effect.uninterruptible(
+          Effect.promise(() => rm(path, { recursive: true, force: true })),
+        );
+    });
+  }
+}
+
+/** State access service. Business callers never construct coordinators directly. */
+export class State extends Context.Service<State, StateCoordinator>()("@skctl/core/storage/State") {
+  /**
+   * Environment-derived layer: resolves the state root at composition time.
+   * A non-absolute SKCTL_STATE_DIR is the expected INVALID_ARGUMENT failure,
+   * carrying the original message into the layer error channel. Hosts or tests
+   * needing a custom root use `Layer.succeed(State, new StateCoordinator(root))`.
+   */
+  static readonly layer: Layer.Layer<State, InvalidArgument> = Layer.effect(
+    State,
+    Effect.try({
+      try: () => new StateCoordinator(),
+      catch: (error) => {
+        if (error instanceof InvalidArgument) return error;
+        throw error;
+      },
+    }),
+  );
 }

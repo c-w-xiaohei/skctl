@@ -1,372 +1,522 @@
 import { lstat, readdir, rename, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import envPaths from "env-paths";
-import * as v from "valibot";
-import { SkctlError } from "../../../shared";
+import {
+  Cache,
+  Clock,
+  Effect,
+  Exit,
+  Fiber,
+  FiberSet,
+  Request,
+  RequestResolver,
+  Schema,
+  Scope,
+  Semaphore,
+} from "effect";
+import { ChildProcessSpawner } from "effect/process";
+import { CleanupFailed, findCleanupFailure, InvalidArgument, raiseCleanup } from "../../../errors";
+import { SourceEnv } from "../../../runtime/environment";
+import { LockTimeout, readFailed, writeFailed } from "../../../storage/errors";
 import { withFileLock } from "../../../storage/file-lock";
-import { assertPath, ensureDirectory, writeAtomic } from "../../../storage/files";
+import { assertPath, ensureDirectory, statOptional, writeAtomic } from "../../../storage/files";
+import { GitHubUnavailable, ProviderIntegrityFailed, ProviderUnavailable } from "../../errors";
 import { canonicalRemoteOrigin } from "../../identity";
 import { gitObjectIdSchema } from "../../schema";
 import { GitTransfer } from "./git";
-import { GitHubTransfer, GitHubUnavailable } from "./github";
+import { GitHubTransfer } from "./github";
 import {
-  createSourceOperation,
+  makeSourceOperation,
+  makeTransportActivity,
+  singleFailure,
   sourceNetworkError,
-  sourceContentBudgetMs,
+  withinDeadline,
   type SourceOperation,
 } from "./network";
 import { GitObjects, isOid } from "./objects";
-import type { RemoteRequest, Repository, RepositoryReader, Revision } from "./types";
+import type {
+  OnlineRevision,
+  RemoteRequest,
+  Repository,
+  RepositoryReader,
+  Revision,
+  RevisionError,
+  RevisionTarget,
+} from "./types";
 
 const REF_TTL = 30_000,
   IDLE_TTL = 24 * 60 * 60 * 1_000,
   TOUCH_INTERVAL = 60_000;
-const time = v.pipe(v.number(), v.finite(), v.minValue(0));
-const indexSchema = v.strictObject({
-  version: v.literal(1),
-  canonicalOrigin: v.string(),
-  lastUsedAt: time,
-  refs: v.record(v.string(), v.strictObject({ commit: gitObjectIdSchema, observedAt: time })),
-  revisions: v.record(gitObjectIdSchema, gitObjectIdSchema),
-});
-type CacheIndex = v.InferOutput<typeof indexSchema>;
 
-export function sourceCacheRoot() {
+const time = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+const cacheIndexSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  canonicalOrigin: Schema.String,
+  lastUsedAt: time,
+  refs: Schema.Record(
+    Schema.String,
+    Schema.Struct({ commit: gitObjectIdSchema, observedAt: time }),
+  ),
+  revisions: Schema.Record(gitObjectIdSchema, gitObjectIdSchema),
+});
+type CacheIndex = typeof cacheIndexSchema.Type;
+const decodeIndex = Schema.decodeUnknownEffect(Schema.fromJsonString(cacheIndexSchema), {
+  onExcessProperty: "error",
+});
+const integrity = (message: string) => new ProviderIntegrityFailed({ message });
+const originKey = (origin: string) => new Bun.CryptoHasher("sha256").update(origin).digest("hex");
+
+export const sourceCacheRoot = Effect.fnUntraced(function* () {
   const override = process.env.SKCTL_SOURCE_CACHE_DIR;
   if (override !== undefined && !isAbsolute(override))
-    throw new SkctlError("INVALID_ARGUMENT", "SKCTL_SOURCE_CACHE_DIR must be absolute");
-  if (override) return override;
-  return join(envPaths("skctl", { suffix: "" }).cache, "sources-v1");
-}
-const originKey = (origin: string) => new Bun.CryptoHasher("sha256").update(origin).digest("hex");
-async function readIndex(path: string, origin: string): Promise<CacheIndex> {
-  await assertPath(path, "file", true);
+    return yield* new InvalidArgument({ message: "SKCTL_SOURCE_CACHE_DIR must be absolute" });
+  return override ?? join(envPaths("skctl", { suffix: "" }).cache, "sources-v1");
+});
+
+const readIndex = Effect.fnUntraced(function* (path: string) {
+  yield* assertPath(path, "file", true);
   const file = Bun.file(path);
-  if (!(await file.exists()))
-    return { version: 1, canonicalOrigin: origin, lastUsedAt: Date.now(), refs: {}, revisions: {} };
-  try {
-    const index: unknown = await file.json();
-    if (!v.is(indexSchema, index) || index.canonicalOrigin !== origin)
-      throw new Error("Invalid index");
-    return index;
-  } catch {
-    throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Invalid remote cache index");
-  }
-}
-
-/** Runs under one origin lock; only validated object and revision facts are published. */
-async function readRepository<T>(
-  request: RemoteRequest,
-  path: string,
-  network: SourceOperation,
-  operation: (repository: Repository) => Promise<T>,
-) {
-  const index = await readIndex(path, request.origin);
-  const original = JSON.stringify(index);
-  const objects = new GitObjects(join(dirname(path), "objects.git"), network.signal);
-  await objects.initialize();
-  const git = new GitTransfer(
-    request.transport?.(request.origin) ?? request.origin,
-    objects,
-    network,
-  );
-  let provider: GitTransfer | GitHubTransfer | undefined;
-  let transfers = Promise.resolve();
-  const repairs = new Map<string, Promise<Revision>>();
-  let active = true;
-  const check = () => {
-    if (!active) throw new SkctlError("INTERNAL", "Repository reader escaped its lifetime");
-    if (request.signal?.aborted) throw new SkctlError("CANCELLED", "Source read cancelled");
-    network.throwIfAborted("Source read");
-  };
-  const reads = new Set<Promise<unknown>>();
-  async function own<R>(operation: () => Promise<R>): Promise<R> {
-    check();
-    const pending = operation();
-    reads.add(pending);
-    try {
-      return await pending;
-    } finally {
-      reads.delete(pending);
-    }
-  }
-  function acquire<R>(
-    transfer: (provider: GitTransfer | GitHubTransfer) => Promise<R>,
-  ): Promise<R> {
-    const task = transfers.then(async () => {
-      check();
-      provider ??=
-        request.kind === "github"
-          ? ((await GitHubTransfer.create(
-              request.origin,
-              objects,
-              network,
-              request.githubApiBaseUrl,
-            )) ?? git)
-          : git;
-      try {
-        return await transfer(provider);
-      } catch (error) {
-        if (!(error instanceof GitHubUnavailable)) throw error;
-        check();
-        provider = git;
-        try {
-          return await transfer(git);
-        } catch (fallback) {
-          throw sourceNetworkError(
-            network,
-            `${error.message}; GitHub fallback`,
-            fallback instanceof SkctlError ? fallback.code : "PROVIDER_UNAVAILABLE",
-          );
-        }
-      }
-    });
-    transfers = task.then(
-      () => {},
-      () => {},
-    );
-    return task;
-  }
-  async function exact(commit: string, offline = false): Promise<Revision | undefined> {
-    if (!isOid(commit)) throw new SkctlError("INVALID_ARGUMENT", "Expected exact remote commit");
-    const tree = index.revisions[commit];
-    if (tree) {
-      try {
-        // Acquisition verifies the full closure before indexing. Warm reads
-        // verify only objects they actually consume; child loss is repaired
-        // on access, never interpreted as an absent upstream path.
-        await objects.tree(tree);
-        return { commit, tree };
-      } catch (error) {
-        if (!(error instanceof SkctlError) || error.code !== "PROVIDER_INTEGRITY_FAILED")
-          throw error;
-      }
-    }
-    if (offline) return undefined;
-    return repair(commit);
-  }
-  function repair(commit: string) {
-    let pending = repairs.get(commit);
-    if (!pending) {
-      pending = acquire((provider) => provider.metadata(commit)).then(async (tree) => {
-        const expected = index.revisions[commit];
-        if (expected && tree !== expected)
-          throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Cached revision tree changed");
-        await objects.verifyTree(tree);
-        index.revisions[commit] = tree;
-        return { commit, tree };
-      });
-      repairs.set(commit, pending);
-    }
-    return pending;
-  }
-  async function retained(previous: CacheIndex["refs"][string] | undefined) {
-    if (!previous) return undefined;
-    const version = await exact(previous.commit, true);
-    return version && { ...version, observedAt: previous.observedAt };
-  }
-  let pendingBlobs: { ids: Set<string>; task: Promise<void> } | undefined;
-  function acquireBlobs(ids: readonly string[]) {
-    if (!pendingBlobs) {
-      const batch = new Set<string>();
-      const task = acquire(async (provider) => {
-        if (pendingBlobs?.ids === batch) pendingBlobs = undefined;
-        return provider.blobs(await objects.missingBlobs([...batch]));
-      });
-      pendingBlobs = { ids: batch, task };
-    }
-    for (const id of ids) pendingBlobs.ids.add(id);
-    return pendingBlobs.task;
-  }
-  function view(version: Revision, offline: boolean): RepositoryReader {
-    Object.freeze(version);
-    return {
-      version,
-      readTree(id) {
-        return own(async () => {
-          try {
-            return await objects.tree(id);
-          } catch (error) {
-            if (
-              offline ||
-              !(error instanceof SkctlError) ||
-              error.code !== "PROVIDER_INTEGRITY_FAILED"
-            )
-              throw error;
-            await repair(version.commit);
-            return objects.tree(id);
-          }
-        });
-      },
-      blobSize(id) {
-        check();
-        return objects.blobSize(id);
-      },
-      blobs(ids, maxBytes) {
-        return own(async () => {
-          const absent = await objects.missingBlobs(ids, maxBytes);
-          if (!offline && absent.length) await acquireBlobs(absent);
-          return objects.blobs(ids, maxBytes);
-        });
-      },
-    };
-  }
-  const repository: Repository = {
-    revision(target) {
-      return own(async () => {
-        const version = await resolve(target);
-        const offline =
-          "retained" in target || ("commit" in target && target.offline) || !!version?.refreshError;
-        return version && view(version, !!offline);
-      });
-    },
-  };
-  async function resolve(target: Parameters<Repository["revision"]>[0]) {
-    if ("commit" in target) {
-      return exact(target.commit, target.offline);
-    }
-    const previous = Object.hasOwn(index.refs, request.ref) ? index.refs[request.ref] : undefined;
-    if ("retained" in target) {
-      return retained(previous);
-    }
-    const now = Date.now();
-    if (previous && previous.observedAt <= now && now - previous.observedAt < REF_TTL)
-      return { ...(await exact(previous.commit))!, observedAt: previous.observedAt };
-    try {
-      const commit = isOid(request.ref)
-        ? request.ref
-        : await acquire((provider) => provider.resolve(request.ref));
-      const observedAt = Date.now(),
-        version = (await exact(commit))!;
-      index.refs = { ...index.refs, [request.ref]: { commit, observedAt } };
-      return { ...version, observedAt };
-    } catch (error) {
-      if (
-        request.signal?.aborted ||
-        (error instanceof SkctlError && error.code === "CLEANUP_FAILED")
-      )
-        throw error;
-      const previousVersion = await retained(previous);
-      if (!previousVersion) throw error;
-      return {
-        ...previousVersion,
-        refreshError: error instanceof Error ? error.message : "Remote refresh failed",
-      };
-    }
-  }
-  const [outcome] = await Promise.allSettled([Promise.resolve().then(() => operation(repository))]);
-  active = false;
-  await Promise.allSettled(reads);
-  const factsChanged = JSON.stringify(index) !== original;
-  if (Date.now() - index.lastUsedAt >= TOUCH_INTERVAL || index.lastUsedAt > Date.now())
-    index.lastUsedAt = Date.now();
-  const bytes = JSON.stringify(index);
-  try {
-    if (bytes !== original) await writeAtomic(path, bytes);
-  } catch (error) {
-    if (outcome.status === "fulfilled" && factsChanged) throw error;
-  }
-  if (outcome.status === "rejected") throw outcome.reason;
-  return outcome.value;
-}
-
-export async function withRepository<T>(
-  request: RemoteRequest,
-  operation: (repository: Repository) => Promise<T>,
-): Promise<T> {
-  const origin = canonicalRemoteOrigin(request.origin),
-    root = sourceCacheRoot(),
-    key = originKey(origin);
-  using network = createSourceOperation({ ...request, source: origin });
-  const result = await withFileLock(
-    join(root, "locks", key),
-    async () => {
-      const directory = join(root, "origins", key);
-      await ensureDirectory(directory);
-      return readRepository(
-        { ...request, origin },
-        join(directory, "cache.json"),
-        network,
-        operation,
-      );
-    },
-    { signal: network.signal, timeoutMs: request.budgetMs ?? sourceContentBudgetMs },
-  ).catch((error: unknown) => {
-    if (error instanceof SkctlError && ["CLEANUP_FAILED", "PROVIDER_TIMEOUT"].includes(error.code))
-      throw error;
-    network.throwIfAborted("Source read");
-    throw error;
+  if (!(yield* Effect.tryPromise({ try: () => file.exists(), catch: readFailed(path) })))
+    return undefined;
+  const text = yield* Effect.tryPromise({
+    try: () => file.text(),
+    catch: () => integrity("Invalid remote cache index"),
   });
-  await maintainSources(root).catch(() => {});
-  return result;
-}
+  return yield* decodeIndex(text).pipe(
+    Effect.mapError(() => integrity("Invalid remote cache index")),
+  );
+});
 
-/** Cross-process maintenance admission, not a scan/write after every read. */
-async function maintainSources(root: string) {
-  const stamp = join(root, "maintained");
-  const due = async () => {
-    await assertPath(stamp, "file", true);
-    const stat = await lstat(stamp).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return undefined;
-      throw error;
-    });
-    return !stat || stat.mtimeMs > Date.now() || Date.now() - stat.mtimeMs >= 60 * 60 * 1_000;
+const flushIndex = Effect.fnUntraced(function* (
+  path: string,
+  initial: CacheIndex,
+  index: CacheIndex,
+  succeeded: boolean,
+) {
+  const now = yield* Clock.currentTimeMillis;
+  const touch = now - index.lastUsedAt >= TOUCH_INTERVAL || index.lastUsedAt > now;
+  const changed = initial !== index;
+  if (!changed && (!touch || !succeeded)) return;
+  const write = Effect.suspend(() =>
+    writeAtomic(path, JSON.stringify(touch ? { ...index, lastUsedAt: now } : index)),
+  );
+  // A new fact must be durable before reporting success. A touch or an already
+  // failed operation must keep its original outcome if publication also fails.
+  yield* changed && succeeded ? write : Effect.ignoreCause(write);
+});
+
+type ProcessService = ChildProcessSpawner.ChildProcessSpawner;
+type Provider = GitTransfer | GitHubTransfer;
+type Transfer<A> = (
+  provider: Provider,
+) => Effect.Effect<A, RevisionError | GitHubUnavailable, ProcessService>;
+
+interface FetchBlobs extends Request.Request<void, RevisionError> {
+  readonly _tag: "FetchBlobs";
+  readonly ids: readonly string[];
+  readonly maxBytes: number | undefined;
+}
+const FetchBlobs = Request.tagged<FetchBlobs>("FetchBlobs");
+
+const runRepositorySession = Effect.fnUntraced(function* <A, E, R>(
+  request: RemoteRequest,
+  directory: string,
+  network: SourceOperation,
+  use: (repository: Repository) => Effect.Effect<A, E, R>,
+) {
+  const path = join(directory, "cache.json");
+  const { sourceTransport, githubApiBaseUrl } = yield* SourceEnv;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  yield* Effect.uninterruptible(ensureDirectory(directory));
+  const initial: CacheIndex = (yield* Effect.uninterruptible(readIndex(path))) ?? {
+    version: 1,
+    canonicalOrigin: network.source,
+    lastUsedAt: yield* Clock.currentTimeMillis,
+    refs: {},
+    revisions: {},
   };
-  if (!(await due())) return;
-  await withFileLock(
+  if (initial.canonicalOrigin !== network.source)
+    return yield* integrity("Invalid remote cache index");
+  let index = initial;
+  const objects = new GitObjects(join(directory, "objects.git"));
+  const transfers = yield* Semaphore.make(1);
+  // Attribution of the transfer in flight for the shared deadline: commands
+  // report their exact legacy label, and warm or cache work with no active
+  // transfer falls back to the generic read phase.
+  const activity = makeTransportActivity("Source read");
+  let provider: Provider | undefined;
+  const gitTransfer = () =>
+    new GitTransfer(
+      sourceTransport?.(network.source) ?? network.source,
+      objects,
+      network,
+      activity,
+    );
+
+  // Interrupting a Cache waiter or a resolver does not surface the exit of the
+  // interrupted worker. Preserve a failed process cleanup across that boundary.
+  let cleanup: CleanupFailed | undefined;
+  const rememberCleanup = <T, Failure>(exit: Exit.Exit<T, Failure>) => {
+    if (Exit.isFailure(exit)) cleanup ??= findCleanupFailure(exit.cause);
+    return Effect.void;
+  };
+
+  // The caller holds the transfer permit from the missing-object check through
+  // GitHub fallback. Do not even resolve a transport for offline or warm reads.
+  const transfer = <T>(send: Transfer<T>): Effect.Effect<T, RevisionError, ProcessService> =>
+    Effect.gen(function* () {
+      if (!provider) {
+        if (request.kind === "github")
+          provider = yield* GitHubTransfer.create(
+            network.source,
+            objects,
+            network,
+            githubApiBaseUrl,
+          );
+        provider ??= gitTransfer();
+      }
+      return yield* send(provider);
+    }).pipe(
+      Effect.catchCause((cause) => {
+        const unavailable = singleFailure(cause);
+        if (!(unavailable instanceof GitHubUnavailable)) return Effect.failCause(cause);
+        provider = gitTransfer();
+        const phase = `${unavailable.message}. GitHub fallback`;
+        return send(provider).pipe(
+          Effect.mapError((error) => {
+            switch (error._tag) {
+              case "CLEANUP_FAILED":
+              case "WRITE_FAILED":
+              case "READ_FAILED":
+              case "CONFIG_INVALID":
+              case "CONFIG_SYMLINK":
+                return error;
+              case "GITHUB_PROVIDER_UNAVAILABLE":
+              case "SPAWN_FAILED":
+              case "INVALID_ARGUMENT":
+              case "TEXT_TOO_LARGE":
+                return sourceNetworkError(network, phase);
+              default:
+                return sourceNetworkError(network, phase, error._tag);
+            }
+          }),
+        );
+      }),
+      Effect.mapError((error) =>
+        error instanceof GitHubUnavailable
+          ? new ProviderUnavailable({ message: error.message })
+          : error,
+      ),
+    );
+
+  const session = Effect.scopedWith((scope) =>
+    Effect.gen(function* () {
+      yield* Effect.onExit(objects.initialize(), rememberCleanup);
+      const tasks = yield* Scope.provide(scope)(FiberSet.make());
+      let open = true;
+      const provideProcess = Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        spawner,
+      );
+      const repairs = yield* Cache.make({
+        capacity: Infinity,
+        lookup: (commit: string) =>
+          Effect.gen(function* () {
+            const tree = yield* transfers.withPermit(transfer((p) => p.metadata(commit)));
+            const expected = index.revisions[commit];
+            if (expected && tree !== expected)
+              return yield* integrity("Cached revision tree changed");
+            yield* objects.verifyTree(tree);
+            if (!expected) index = { ...index, revisions: { ...index.revisions, [commit]: tree } };
+            return { commit, tree };
+          }).pipe(Effect.onExit((exit) => rememberCleanup(exit))),
+      });
+
+      const resolver = RequestResolver.makeGrouped<FetchBlobs, number | undefined>({
+        key: ({ request }) => request.maxBytes,
+        resolver: (entries, limit) =>
+          Effect.gen(function* () {
+            // Effect.request runs a started batch independently of its waiters.
+            // Register that very fiber before admitting any repository I/O.
+            yield* FiberSet.add(tasks, yield* Effect.fiber);
+            if (scope.state._tag === "Closed") return yield* Effect.interrupt;
+            yield* transfers.withPermit(
+              Effect.gen(function* () {
+                const missing = new Set<string>();
+                const admitted: Request.Entry<FetchBlobs>[] = [];
+                for (const entry of entries) {
+                  const result = yield* Effect.exit(objects.missingBlobs(entry.request.ids, limit));
+                  if (Exit.isFailure(result)) {
+                    const failure = singleFailure(result.cause);
+                    if (
+                      failure?._tag !== "TEXT_TOO_LARGE" &&
+                      failure?._tag !== "PROVIDER_INTEGRITY_FAILED"
+                    )
+                      return yield* Effect.failCause(result.cause);
+                    entry.completeUnsafe(Exit.failCause(result.cause));
+                    continue;
+                  }
+                  if (!result.value.length) {
+                    entry.completeUnsafe(Exit.void);
+                    continue;
+                  }
+                  admitted.push(entry);
+                  for (const id of result.value) missing.add(id);
+                }
+                if (missing.size) yield* transfer((p) => p.blobs([...missing]));
+                // A failed resolver completes outstanding entries with its Cause.
+                for (const entry of admitted) entry.completeUnsafe(Exit.void);
+              }),
+            );
+          }).pipe(
+            provideProcess,
+            Effect.onExit((exit) => rememberCleanup(exit)),
+          ),
+      });
+
+      const own = <T>(read: Effect.Effect<T, RevisionError, ProcessService>) =>
+        Effect.acquireUseRelease(
+          Effect.suspend(() => {
+            if (!open) return Effect.die(new Error("Repository reader escaped its lifetime"));
+            return FiberSet.run(tasks, Effect.onExit(provideProcess(read), rememberCleanup), {
+              startImmediately: false,
+            });
+          }),
+          (fiber) => Fiber.join(fiber),
+          (fiber, exit) => (Exit.hasInterrupts(exit) ? Fiber.interrupt(fiber) : Effect.void),
+        );
+
+      const warm = Effect.fnUntraced(function* (commit: string) {
+        if (!isOid(commit))
+          return yield* new InvalidArgument({ message: "Expected exact remote commit" });
+        const tree = index.revisions[commit];
+        if (!tree) return undefined;
+        const result = yield* Effect.exit(objects.tree(tree));
+        if (Exit.isSuccess(result)) return { commit, tree };
+        if (singleFailure(result.cause) instanceof ProviderIntegrityFailed) return undefined;
+        return yield* Effect.failCause(result.cause);
+      });
+      const exact = Effect.fnUntraced(function* (commit: string) {
+        return (yield* warm(commit)) ?? (yield* Cache.get(repairs, commit));
+      });
+      const retained = Effect.fnUntraced(function* (previous?: CacheIndex["refs"][string]) {
+        if (!previous) return undefined;
+        const version = yield* warm(previous.commit);
+        return version && { ...version, observedAt: previous.observedAt };
+      });
+      const refresh = Effect.fnUntraced(function* () {
+        const commit = isOid(request.ref)
+          ? request.ref
+          : yield* transfers.withPermit(transfer((p) => p.resolve(request.ref)));
+        const observedAt = yield* Clock.currentTimeMillis;
+        const version = yield* exact(commit);
+        index = { ...index, refs: { ...index.refs, [request.ref]: { commit, observedAt } } };
+        return { ...version, observedAt };
+      });
+
+      function view(version: Revision, offline: boolean): RepositoryReader {
+        return {
+          version: Object.freeze(version),
+          readTree: (id) =>
+            own(
+              Effect.gen(function* () {
+                const result = yield* Effect.exit(objects.tree(id));
+                if (Exit.isSuccess(result)) return result.value;
+                if (offline || !(singleFailure(result.cause) instanceof ProviderIntegrityFailed))
+                  return yield* Effect.failCause(result.cause);
+                yield* Cache.get(repairs, version.commit);
+                return yield* objects.tree(id);
+              }),
+            ),
+          blobSize(id) {
+            if (!open) throw new Error("Repository reader escaped its lifetime");
+            return objects.blobSize(id);
+          },
+          blobs: (ids, maxBytes) =>
+            own(
+              Effect.gen(function* () {
+                if (!offline && ids.length)
+                  yield* Effect.request(FetchBlobs({ ids, maxBytes }), resolver);
+                return yield* objects.blobs(ids, maxBytes);
+              }),
+            ),
+        };
+      }
+
+      const resolve = Effect.fnUntraced(function* (target: RevisionTarget) {
+        if ("commit" in target) {
+          if (!target.offline) return view(yield* exact(target.commit), false);
+          const version = yield* warm(target.commit);
+          return version && view(version, true);
+        }
+        const previous = Object.hasOwn(index.refs, request.ref)
+          ? index.refs[request.ref]
+          : undefined;
+        if ("retained" in target) {
+          const version = yield* retained(previous);
+          return version && view(version, true);
+        }
+        const now = yield* Clock.currentTimeMillis;
+        if (previous && previous.observedAt <= now && now - previous.observedAt < REF_TTL)
+          return view(
+            { ...(yield* exact(previous.commit)), observedAt: previous.observedAt },
+            false,
+          );
+        const result = yield* Effect.exit(refresh());
+        if (Exit.isSuccess(result)) return view(result.value, false);
+        const failure = singleFailure(result.cause);
+        if (!failure || failure instanceof CleanupFailed)
+          return yield* Effect.failCause(result.cause);
+        const fallback = yield* retained(previous);
+        if (!fallback) return yield* Effect.failCause(result.cause);
+        return view({ ...fallback, refreshError: failure.message }, true);
+      });
+      function revision(target: OnlineRevision): Effect.Effect<RepositoryReader, RevisionError>;
+      function revision(
+        target: RevisionTarget,
+      ): Effect.Effect<RepositoryReader | undefined, RevisionError>;
+      function revision(target: RevisionTarget) {
+        return own(resolve(target));
+      }
+
+      return yield* Effect.suspend(() => use({ revision })).pipe(
+        Effect.onExit((exit) => {
+          open = false;
+          // Drain admitted reads on normal return or business failure. On
+          // interruption, scope closure cancels and awaits all tracked workers.
+          // The drain is interruptible only for genuinely interruptible fibers:
+          // on an uninterruptible fiber it inherits the outer region instead,
+          // so a committed mutation's receipt is not discarded by re-delivering
+          // a pending interruption after the mutation already published.
+          return Exit.hasInterrupts(exit)
+            ? Effect.void
+            : Effect.interruptibleMask((restore) => restore(FiberSet.awaitEmpty(tasks)));
+        }),
+      );
+    }),
+  );
+
+  // The timer includes warm reads. It cannot interrupt publication or release
+  // the origin lock until the entire session scope has closed. The phase is
+  // snapshotted inside the timer fiber when the deadline fires, so an
+  // in-flight transfer is named with its exact command label while warm and
+  // cache work keeps the generic read phase.
+  return yield* session.pipe(
+    withinDeadline(network, () => activity.phase()),
+    Effect.onExit((exit) =>
+      Effect.gen(function* () {
+        yield* flushIndex(path, initial, index, Exit.isSuccess(exit) && !cleanup);
+        if (!cleanup) return;
+        if (Exit.isFailure(exit) && findCleanupFailure(exit.cause) === cleanup) return;
+        return yield* raiseCleanup(cleanup);
+      }),
+    ),
+  );
+});
+
+export const withRepository = Effect.fnUntraced(function* <A, E, R>(
+  request: RemoteRequest,
+  use: (repository: Repository) => Effect.Effect<A, E, R>,
+) {
+  const source = yield* canonicalRemoteOrigin(request.origin);
+  const root = yield* sourceCacheRoot();
+  const key = originKey(source);
+  const network = yield* makeSourceOperation({
+    source,
+    proxy: request.proxy,
+    budgetMs: request.budgetMs,
+  });
+  let waiting = true;
+  const result = yield* withFileLock(
+    join(root, "locks", key),
+    Effect.gen(function* () {
+      waiting = false;
+      if ((yield* Clock.currentTimeMillis) >= network.deadlineAt)
+        return yield* sourceNetworkError(network, "Source read", "PROVIDER_TIMEOUT");
+      return yield* runRepositorySession(request, join(root, "origins", key), network, use);
+    }),
+    { timeoutMs: network.budgetMs },
+  ).pipe(
+    Effect.mapError((error) =>
+      waiting && error instanceof LockTimeout
+        ? sourceNetworkError(network, "Source read", "PROVIDER_TIMEOUT")
+        : error,
+    ),
+  );
+  yield* Effect.ignoreCause(maintainSources(root));
+  return result;
+});
+
+/** Cross-process maintenance admission, independent of origin freshness. */
+const maintainSources = Effect.fnUntraced(function* (root: string) {
+  const stamp = join(root, "maintained");
+  const due = Effect.gen(function* () {
+    yield* assertPath(stamp, "file", true);
+    const stat = yield* statOptional(stamp);
+    const now = yield* Clock.currentTimeMillis;
+    return !stat || stat.mtimeMs > now || now - stat.mtimeMs >= 60 * 60 * 1_000;
+  });
+  if (!(yield* due)) return;
+  yield* withFileLock(
     join(root, "locks", "maintenance"),
-    async () => {
-      if (!(await due())) return;
-      await reclaimSources(root);
-      await writeAtomic(stamp, "");
-    },
+    Effect.gen(function* () {
+      if (!(yield* due)) return;
+      yield* reclaimSources(root);
+      yield* Effect.uninterruptible(writeAtomic(stamp, ""));
+    }),
     { timeoutMs: 50 },
   );
-}
+});
 
 const entries = (path: string) =>
-  readdir(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return [];
-    throw error;
+  Effect.tryPromise({
+    try: () =>
+      readdir(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      }),
+    catch: readFailed(path),
   });
-/** Reclamation takes the same origin lock, then removes only an irreversible tombstone. */
-export async function reclaimSources(root = sourceCacheRoot()) {
-  const origins = join(root, "origins"),
-    trash = join(root, "trash");
-  await assertPath(origins, "directory", true);
-  for (const key of await entries(origins)) {
+
+const reclaimOrigin = Effect.fnUntraced(function* (directory: string, key: string, trash: string) {
+  if (!(yield* Effect.promise(() => lstat(directory).catch(() => undefined)))) return;
+  yield* assertPath(directory, "directory");
+  const index = yield* readIndex(join(directory, "cache.json")).pipe(
+    Effect.catchTag("PROVIDER_INTEGRITY_FAILED", () => Effect.succeed(undefined)),
+  );
+  if (!index || originKey(index.canonicalOrigin) !== key) return;
+  if ((yield* Clock.currentTimeMillis) - index.lastUsedAt < IDLE_TTL) return;
+  yield* ensureDirectory(trash);
+  const tombstone = join(trash, crypto.randomUUID());
+  yield* Effect.tryPromise({
+    try: () => rename(directory, tombstone),
+    catch: writeFailed(tombstone),
+  });
+});
+
+/** Reclamation uses the same origin lock and only deletes irreversible tombstones. */
+export const reclaimSources = Effect.fnUntraced(function* (rootInput?: string) {
+  const root = rootInput ?? (yield* sourceCacheRoot());
+  const origins = join(root, "origins");
+  const trash = join(root, "trash");
+  yield* assertPath(origins, "directory", true);
+  for (const key of yield* entries(origins)) {
     if (!/^[a-f0-9]{64}$/.test(key)) continue;
-    try {
-      await withFileLock(
+    const reclaimed = yield* Effect.exit(
+      withFileLock(
         join(root, "locks", key),
-        async () => {
-          const directory = join(origins, key);
-          if (!(await lstat(directory).catch(() => undefined))) return;
-          await assertPath(directory, "directory");
-          const file = Bun.file(join(directory, "cache.json"));
-          if (!(await file.exists())) return;
-          let index: unknown;
-          try {
-            index = await file.json();
-          } catch {
-            return;
-          }
-          if (!v.is(indexSchema, index) || originKey(index.canonicalOrigin) !== key) return;
-          if (Date.now() - index.lastUsedAt < IDLE_TTL) return;
-          await ensureDirectory(trash);
-          await rename(directory, join(trash, crypto.randomUUID()));
-        },
+        Effect.uninterruptible(reclaimOrigin(join(origins, key), key, trash)),
         { timeoutMs: 50 },
-      );
-    } catch (error) {
-      if (!(error instanceof SkctlError) || error.code !== "LOCK_TIMEOUT") throw error;
-    }
+      ),
+    );
+    if (Exit.isFailure(reclaimed) && !(singleFailure(reclaimed.cause) instanceof LockTimeout))
+      return yield* Effect.failCause(reclaimed.cause);
   }
-  await assertPath(trash, "directory", true);
-  for (const name of await entries(trash)) {
+  yield* assertPath(trash, "directory", true);
+  for (const name of yield* entries(trash)) {
     if (!/^[a-f0-9-]{36}$/.test(name)) continue;
     const path = join(trash, name);
-    await assertPath(path, "directory", true);
-    await rm(path, { recursive: true, force: true });
+    yield* assertPath(path, "directory", true);
+    yield* Effect.uninterruptible(Effect.promise(() => rm(path, { recursive: true, force: true })));
   }
-}
+});

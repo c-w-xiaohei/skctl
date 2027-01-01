@@ -1,16 +1,40 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import {
-  SkctlError,
+  ProviderUnavailable,
+  WriteFailed,
   type DiscoveryObservation,
   type WorkspaceView,
   type UpdateObservation,
 } from "@skctl/core";
+import { Effect } from "effect";
 import { createTuiSession } from "../src/session";
-import { createOperationState } from "../src/operation-state";
+import type { ProjectionOutcomes } from "../src/projection";
+import { testCoreRuntime } from "./test-core-runtime";
 import { testEffects, testProjection } from "./direct-source.fixture";
 import { directOwner, directSourceCore } from "./direct-source.fixture";
 import { deriveUpdateScope as buildUpdateScope } from "../src/updates/scope";
 import { workspaceProjection } from "./direct-source.fixture";
+
+/** Session wiring with publication evidence: the projection outcome hook records
+ *  what the host would paint without weakening the session's own stale guards. */
+function testEffectsWithPublication(
+  core: ReturnType<typeof directSourceCore>,
+  publish: (snapshot: WorkspaceView) => void,
+) {
+  const { projection, operation } = testProjection();
+  const outcomes: ProjectionOutcomes = {
+    ...projection.outcomes,
+    applyProjection: (snapshot) => {
+      projection.outcomes.applyProjection(snapshot);
+      publish(snapshot);
+    },
+  };
+  const host = testCoreRuntime();
+  const session = createTuiSession(core, operation, outcomes, host.boundary, host.environment);
+  onTestFinished(() => host.onSessionTeardown(Promise.try(session.teardown)));
+  return { ...session, operation };
+}
+
 const observation = (source: string, paths: string[], exactRevision = "a".repeat(40)) => ({
   source,
   kind: "github" as const,
@@ -34,11 +58,12 @@ for (const kind of ["github", "local"] as const) {
     const requests: unknown[] = [];
     const effects = testEffects({
       ...core,
-      checkUpdate: async () => ({ value: captured, diagnostics: [] }),
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        requests.push(request);
-        return { value: undefined, diagnostics: [] };
-      },
+      checkUpdate: () => Effect.suspend(() => Effect.succeed({ value: captured, diagnostics: [] })),
+      updateSkills: (request) =>
+        Effect.suspend(() => {
+          requests.push(request);
+          return Effect.succeed({ value: undefined, diagnostics: [] });
+        }),
     });
     const address = { source: "team-main", path: "guide" };
     effects.selectUpdatesScope({ kind: "skill", address }, snapshot);
@@ -75,11 +100,13 @@ test("UPDATES submission forwards Core's required installed-comparison baseline"
   const requests: unknown[] = [];
   const effects = testEffects({
     ...core,
-    checkUpdate: async () => ({ value: observation("team-main", ["guide"]), diagnostics: [] }),
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      requests.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
+    checkUpdate: () =>
+      Effect.succeed({ value: observation("team-main", ["guide"]), diagnostics: [] }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        requests.push(request);
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
   effects.selectUpdatesScope({ kind: "source", source: "team-main" }, snapshot);
   expect(await effects.submitUpdates([{ source: "team-main", path: "guide" }])).toBe(true);
@@ -97,31 +124,36 @@ test("MGMT-007/008 canonical Source submission updates only selected changed roo
   const calls: unknown[] = [];
   let unrelatedMutations = 0;
   const core = directSourceCore(snapshot, {
-    checkUpdate: async () => ({
-      value: {
-        ...observation("team-main", ["guide", "reference"], "observed-commit"),
-        added: [{ path: "new", name: "new", description: "New" }],
-        removed: [{ path: "old", name: "old", description: "Removed" }],
-        unchanged: [{ path: "same", name: "same", description: "Unchanged" }],
-      },
-      diagnostics: [],
-    }),
-    installSkills: async () => {
-      unrelatedMutations++;
-      throw new Error("Updates must not install roots");
-    },
-    uninstallSkills: async () => {
-      unrelatedMutations++;
-      throw new Error("Updates must retain removed roots");
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      calls.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
-    removeSource: async () => {
-      unrelatedMutations++;
-      throw new Error("Updates must retain the Source");
-    },
+    checkUpdate: () =>
+      Effect.succeed({
+        value: {
+          ...observation("team-main", ["guide", "reference"], "observed-commit"),
+          added: [{ path: "new", name: "new", description: "New" }],
+          removed: [{ path: "old", name: "old", description: "Removed" }],
+          unchanged: [{ path: "same", name: "same", description: "Unchanged" }],
+        },
+        diagnostics: [],
+      }),
+    installSkills: () =>
+      Effect.suspend(() => {
+        unrelatedMutations++;
+        return Effect.die(new Error("Updates must not install roots"));
+      }),
+    uninstallSkills: () =>
+      Effect.suspend(() => {
+        unrelatedMutations++;
+        return Effect.die(new Error("Updates must retain removed roots"));
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        calls.push(request);
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
+    removeSource: () =>
+      Effect.suspend(() => {
+        unrelatedMutations++;
+        return Effect.die(new Error("Updates must retain the Source"));
+      }),
   });
   const effects = testEffects(core);
   const state = effects.selectUpdatesScope({ kind: "source", source: "team-main" }, snapshot)!;
@@ -194,28 +226,28 @@ function deferred<T>() {
 }
 test("UPDATES controller stops a read-only check without publishing its late result or checking later Sources", async () => {
   const initial = projection(["first", "second"]);
-  const check = deferred<{
-    value: UpdateObservation;
-    diagnostics: [];
-  }>();
+  type Reply = { value: UpdateObservation; diagnostics: [] };
+  const check = deferred<Reply>();
   const checks: string[] = [];
   let signal: AbortSignal | undefined;
   let updates = 0;
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(initial, {
-      getWorkspace: async () => ({ value: initial, diagnostics: [] }),
-      checkUpdate: (_environment: import("@skctl/core").CoreOptions, { source }, options) => {
-        checks.push(source);
-        signal = options?.signal;
-        return check.promise;
-      },
-      updateSkills: async () => {
-        updates++;
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed({ value: initial, diagnostics: [] }),
+      checkUpdate: ({ source }) =>
+        Effect.suspend(() => {
+          checks.push(source);
+          return Effect.callback<Reply>((resume, callbackSignal) => {
+            signal = callbackSignal;
+            void check.promise.then((value) => resume(Effect.succeed(value)));
+          });
+        }),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          updates++;
+          return Effect.succeed({ value: undefined, diagnostics: [] });
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, initial)!;
   const running = controller.checkUpdates();
@@ -236,34 +268,32 @@ test("UPDATES controller blocks stale public scope before update and never submi
   const initial = projection(["first"]);
   const stale = projection([]);
   let updates = 0;
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(initial, {
-      getWorkspace: async () => ({ value: stale, diagnostics: [] }),
-      checkUpdate: async () => ({ value: observation("first", []), diagnostics: [] }),
-      updateSkills: async () => {
-        updates++;
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed({ value: stale, diagnostics: [] }),
+      checkUpdate: () => Effect.succeed({ value: observation("first", []), diagnostics: [] }),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          updates++;
+          return Effect.succeed({ value: undefined, diagnostics: [] });
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, initial)!;
   state.observe(observation("first", ["guide"]));
   await controller.submitUpdates();
   expect(updates).toBe(0);
   expect(state.group("first")?.error).toContain("no longer installed");
-  const second = createTuiSession(
+  const second = testEffects(
     directSourceCore(initial, {
-      getWorkspace: async () => ({ value: initial, diagnostics: [] }),
-      checkUpdate: async () => ({ value: observation("first", []), diagnostics: [] }),
-      updateSkills: async () => {
-        updates++;
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed({ value: initial, diagnostics: [] }),
+      checkUpdate: () => Effect.succeed({ value: observation("first", []), diagnostics: [] }),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          updates++;
+          return Effect.succeed({ value: undefined, diagnostics: [] });
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   second.selectUpdatesScope({ kind: "workspace" }, initial);
   await second.submitUpdates();
@@ -273,20 +303,21 @@ test("UPDATES failed rechecks revoke old observations without blocking another S
   const initial = projection(["first", "second"]);
   let firstChecks = 0;
   const updates: unknown[] = [];
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(initial, {
-      getWorkspace: async () => ({ value: initial, diagnostics: [] }),
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        if (source === "first" && ++firstChecks === 2) throw new Error("upstream unavailable");
-        return { value: observation(source, ["guide"]), diagnostics: [] };
-      },
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        updates.push(request);
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed({ value: initial, diagnostics: [] }),
+      checkUpdate: ({ source }) =>
+        Effect.suspend(() => {
+          if (source === "first" && ++firstChecks === 2)
+            return Effect.fail(new ProviderUnavailable({ message: "upstream unavailable" }));
+          return Effect.succeed({ value: observation(source, ["guide"]), diagnostics: [] });
+        }),
+      updateSkills: (request) =>
+        Effect.suspend(() => {
+          updates.push(request);
+          return Effect.succeed({ value: undefined, diagnostics: [] });
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, initial)!;
   await controller.checkUpdates();
@@ -328,28 +359,29 @@ test.each(["before-check", "after-check"] as const)(
     const updates: unknown[] = [];
     const published: WorkspaceView[] = [];
     let reads = 0;
-    const controller = createTuiSession(
+    const controller = testEffectsWithPublication(
       directSourceCore(initial, {
-        getWorkspace: async () => ({
-          value: ++reads >= (timing === "before-check" ? 1 : 2) ? revised : initial,
-          diagnostics: [],
-        }),
-        checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-          checks.push(source);
-          return { value: observation(source, ["guide"]), diagnostics: [] };
-        },
-        updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-          expect(published).toEqual([]);
-          updates.push(request);
-          return { value: undefined, diagnostics: [] };
-        },
+        getWorkspace: () =>
+          Effect.suspend(() =>
+            Effect.succeed({
+              value: ++reads >= (timing === "before-check" ? 1 : 2) ? revised : initial,
+              diagnostics: [],
+            }),
+          ),
+        checkUpdate: ({ source }) =>
+          Effect.suspend(() => {
+            checks.push(source);
+            return Effect.succeed({ value: observation(source, ["guide"]), diagnostics: [] });
+          }),
+        updateSkills: (request) =>
+          Effect.suspend(() => {
+            expect(published).toEqual([]);
+            updates.push(request);
+            return Effect.succeed({ value: undefined, diagnostics: [] });
+          }),
       }),
-      createOperationState(),
-      {
-        ...testProjection().projection.outcomes,
-        applyProjection: (snapshot) => {
-          published.push(snapshot);
-        },
+      (snapshot) => {
+        published.push(snapshot);
       },
     );
     const state = controller.selectUpdatesScope({ kind: "workspace" }, initial)!;
@@ -392,25 +424,26 @@ test("UPDATES controller teardown never publishes a late fulfilled update", asyn
   let signal: AbortSignal | undefined;
   let reads = 0;
   const published: WorkspaceView[] = [];
-  const controller = createTuiSession(
+  const controller = testEffectsWithPublication(
     directSourceCore(initial, {
-      getWorkspace: async () => {
-        reads++;
-        return { value: initial, diagnostics: [] };
-      },
-      checkUpdate: async () => ({ value: observation("first", ["guide"]), diagnostics: [] }),
-      updateSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-        signal = options?.signal;
-        started.resolve();
-        return pending.promise;
-      },
+      getWorkspace: () =>
+        Effect.suspend(() => {
+          reads++;
+          return Effect.succeed({ value: initial, diagnostics: [] });
+        }),
+      checkUpdate: () =>
+        Effect.succeed({ value: observation("first", ["guide"]), diagnostics: [] }),
+      updateSkills: () =>
+        Effect.interruptible(
+          Effect.callback<{ value: undefined; diagnostics: [] }>((resume, callbackSignal) => {
+            signal = callbackSignal;
+            started.resolve();
+            void pending.promise.then((value) => resume(Effect.succeed(value)));
+          }),
+        ),
     }),
-    createOperationState(),
-    {
-      ...testProjection().projection.outcomes,
-      applyProjection: (snapshot) => {
-        published.push(snapshot);
-      },
+    (snapshot) => {
+      published.push(snapshot);
     },
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, initial)!;
@@ -444,10 +477,11 @@ test("UPDATES effects own one persistent same-scope draft and do not check autom
   const core = directSourceCore(snapshot);
   const effects = testEffects({
     ...core,
-    checkUpdate: async () => {
-      checks++;
-      return { value: observation("first", ["guide"]), diagnostics: [] };
-    },
+    checkUpdate: () =>
+      Effect.suspend(() => {
+        checks++;
+        return Effect.succeed({ value: observation("first", ["guide"]), diagnostics: [] });
+      }),
   });
   const first = effects.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   expect(checks).toBe(0);
@@ -474,11 +508,22 @@ test("UPDATES effects checks stay background and a late cancelled result cannot 
   let signal: AbortSignal | undefined;
   const effects = testEffects({
     ...core,
-    checkUpdate: () => check.promise,
-    discoverSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-      signal = options?.signal;
-      return discovery.promise;
-    },
+    checkUpdate: () =>
+      Effect.callback<{ value: UpdateObservation; diagnostics: [] }>((resume) => {
+        void check.promise.then((value) => resume(Effect.succeed(value)));
+      }),
+    discoverSkills: () =>
+      Effect.callback<{ value: DiscoveryObservation; diagnostics: [] }>(
+        (resume, callbackSignal) => {
+          signal = callbackSignal;
+          void discovery.promise.then(
+            (value) => resume(Effect.succeed(value)),
+            // A rejected discovery stands for the provider stopping at the abort:
+            // the only honest settlement left is the interruption itself.
+            () => resume(Effect.interrupt),
+          );
+        },
+      ),
   });
   effects.selectUpdatesScope({ kind: "workspace" }, snapshot);
   const running = effects.checkUpdates();
@@ -489,7 +534,7 @@ test("UPDATES effects checks stay background and a late cancelled result cannot 
   expect(signal?.aborted).toBe(true);
   effects.stopUpdateChecks();
   check.resolve({ value: observation("team-main", ["guide"]), diagnostics: [] });
-  discovery.reject(new SkctlError("CANCELLED", "cancelled"));
+  discovery.reject();
   await Promise.all([running, foreground]);
   expect(effects.pending()).toBe(false);
   const source = effects.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
@@ -514,12 +559,13 @@ test("UPDATES retained drafts do not revive changed work after an update attempt
   let updates = 0;
   const effects = testEffects({
     ...core,
-    getWorkspace: async () => ({ value: original, diagnostics: [] }),
-    checkUpdate: async () => ({ value: observation("first", ["guide"]), diagnostics: [] }),
-    updateSkills: async () => {
-      updates++;
-      return { value: undefined, diagnostics: [] };
-    },
+    getWorkspace: () => Effect.succeed({ value: original, diagnostics: [] }),
+    checkUpdate: () => Effect.succeed({ value: observation("first", ["guide"]), diagnostics: [] }),
+    updateSkills: () =>
+      Effect.suspend(() => {
+        updates++;
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
   effects.selectUpdatesScope({ kind: "workspace" }, original);
   await effects.checkUpdates();
@@ -539,19 +585,21 @@ test("UPDATES effects submit only an explicit current-group subset and preserve 
   const updates: unknown[] = [];
   const effects = testEffects({
     ...core,
-    getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-      value: observation(
-        source,
-        ["guide", "reference"],
-        source === "first" ? "a".repeat(40) : "b".repeat(40),
-      ),
-      diagnostics: [],
-    }),
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      updates.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
+    getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.succeed({
+        value: observation(
+          source,
+          ["guide", "reference"],
+          source === "first" ? "a".repeat(40) : "b".repeat(40),
+        ),
+        diagnostics: [],
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        updates.push(request);
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
   const state = effects.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   await effects.checkUpdates();
@@ -582,17 +630,16 @@ test("UPDATES effects submit only an explicit current-group subset and preserve 
 test("UPDATES controller rejects requested addresses outside the bounded draft without widening", async () => {
   const snapshot = projection(["first"]);
   let updates = 0;
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: async () => ({ value: observation("first", []), diagnostics: [] }),
-      updateSkills: async () => {
-        updates++;
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+      checkUpdate: () => Effect.succeed({ value: observation("first", []), diagnostics: [] }),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          updates++;
+          return Effect.succeed({ value: undefined, diagnostics: [] });
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   state.observe(observation("first", ["guide"]));
@@ -606,15 +653,20 @@ test("UPDATES invalidates only attempted Source observations after an ambiguous 
   const core = directSourceCore(snapshot);
   const effects = testEffects({
     ...core,
-    getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-      value: observation(source, ["guide"]),
-      diagnostics: [],
-    }),
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      if (source === "first") throw new Error("publication outcome unknown");
-      return { value: undefined, diagnostics: [] };
-    },
+    getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.succeed({
+        value: observation(source, ["guide"]),
+        diagnostics: [],
+      }),
+    updateSkills: ({ source }) =>
+      Effect.suspend(() => {
+        // A publish whose outcome cannot be confirmed is WriteFailed's real
+        // meaning in updateSkills' own error union.
+        if (source === "first")
+          return Effect.fail(new WriteFailed({ message: "publication outcome unknown" }));
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
   const state = effects.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   await effects.checkUpdates();
@@ -636,9 +688,12 @@ test("UPDATES retains reviewed observations when a valid subset is refused befor
   }>();
   const effects = testEffects({
     ...core,
-    getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-    checkUpdate: async () => ({ value: observation("first", ["guide"]), diagnostics: [] }),
-    discoverSkills: () => competing.promise,
+    getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+    checkUpdate: () => Effect.succeed({ value: observation("first", ["guide"]), diagnostics: [] }),
+    discoverSkills: () =>
+      Effect.callback<{ value: DiscoveryObservation; diagnostics: [] }>((resume) => {
+        void competing.promise.then((value) => resume(Effect.succeed(value)));
+      }),
   });
   effects.selectUpdatesScope({ kind: "workspace" }, snapshot);
   await effects.checkUpdates();
@@ -696,9 +751,9 @@ test("UPDATES Effects invalidate another retained scope after an actual source s
   const core = directSourceCore(snapshot);
   const effects = testEffects({
     ...core,
-    getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-    checkUpdate: async () => ({ value: observation("first", ["guide"]), diagnostics: [] }),
-    updateSkills: async () => ({ value: undefined, diagnostics: [] }),
+    getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+    checkUpdate: () => Effect.succeed({ value: observation("first", ["guide"]), diagnostics: [] }),
+    updateSkills: () => Effect.succeed({ value: undefined, diagnostics: [] }),
   });
   const source = effects.selectUpdatesScope({ kind: "source", source: "first" }, snapshot)!;
   await effects.checkUpdates();
@@ -725,25 +780,32 @@ test("UPDATES submit keeps its initiating workspace targets while baseline reval
   const core = directSourceCore(snapshot);
   const effects = testEffects({
     ...core,
-    getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-      value: {
-        ...(source === "first" ? observation(source, ["guide"]) : observation(source, [])),
-        baseline: "baseline",
-      },
-      diagnostics: [],
-    }),
-    getUpdateBaseline: async () => {
-      if (++baselineCalls === 1) {
-        markBaselineStarted();
-        await baselineHeld;
-      }
-      return { value: "baseline", diagnostics: [] };
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      updates.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
+    getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.succeed({
+        value: {
+          ...(source === "first" ? observation(source, ["guide"]) : observation(source, [])),
+          baseline: "baseline",
+        },
+        diagnostics: [],
+      }),
+    getUpdateBaseline: () =>
+      Effect.suspend(() => {
+        if (++baselineCalls === 1) {
+          markBaselineStarted();
+          return Effect.callback<{ value: string; diagnostics: [] }>((resume) => {
+            void baselineHeld.then(() =>
+              resume(Effect.succeed({ value: "baseline", diagnostics: [] })),
+            );
+          });
+        }
+        return Effect.succeed({ value: "baseline", diagnostics: [] });
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        updates.push(request);
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
   effects.selectUpdatesScope({ kind: "workspace" }, snapshot);
   await effects.checkUpdates();

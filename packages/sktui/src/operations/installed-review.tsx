@@ -4,6 +4,7 @@ import { useTerminalSize } from "../ui/terminal-size";
 import type { InstalledSkillReview } from "../session";
 import { createModalControlRegistry, useModalControlTraversal } from "../modal-controls";
 import { ModalBody, ModalCommand, modalCommand, ModalShell } from "./modal";
+import { blockerLine } from "./use-entry-blocker";
 
 export type InstalledSkillPreviewRequest =
   | {
@@ -142,6 +143,8 @@ export function InstalledSkillReviewOverlay(props: {
             (item) => `Disappears: ${item.selector}`,
           ),
           ...props.review.impact.retainedSelectors.map((item) => `Retained: ${item.selector}`),
+          // Membership blockers duplicate the direct Membership list; only standalone use dependencies land here.
+          ...props.review.impact.blockers.filter((item) => item.reason === "use").map(blockerLine),
         ]
       : [
           `Old owner: ${props.review.address.source}`,

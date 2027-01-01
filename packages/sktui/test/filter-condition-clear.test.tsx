@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { testCoreRuntime } from "./test-core-runtime";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
@@ -22,10 +23,13 @@ test("Filter clears one dimension without clearing search or the other applied c
         : skill,
     ),
   };
-  const setup = await testRender(() => <App core={directSourceCore(base)} exit={() => {}} />, {
-    width: 120,
-    height: 40,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(base)} exit={() => {}} />,
+    {
+      width: 120,
+      height: 40,
+    },
+  );
   try {
     await openAllInstalledSkills(setup);
     const query = setup.renderer.root.findDescendantById("skills-query") as InputRenderable;

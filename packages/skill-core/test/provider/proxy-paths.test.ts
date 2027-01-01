@@ -22,14 +22,39 @@ const imports = `
 import { withRepository } from ${JSON.stringify(join(import.meta.dir, "../../src/source/service/remote/cache.ts"))};
 import { GitHubTransfer } from ${JSON.stringify(join(import.meta.dir, "../../src/source/service/remote/github.ts"))};
 import { GitObjects } from ${JSON.stringify(join(import.meta.dir, "../../src/source/service/remote/objects.ts"))};
-import { createSourceOperation } from ${JSON.stringify(join(import.meta.dir, "../../src/source/service/remote/network.ts"))};
+import { makeSourceOperation } from ${JSON.stringify(join(import.meta.dir, "../../src/source/service/remote/network.ts"))};
+import { environmentLayer } from ${JSON.stringify(join(import.meta.dir, "../../src/runtime/environment.ts"))};
+import { publicFailure } from ${JSON.stringify(join(import.meta.dir, "../../src/errors.ts"))};
+import * as BunServices from "@effect/platform-bun/BunServices";
+import { Effect, Layer, Exit, Cause } from "effect";
 import { expect } from 'bun:test';
 expect(Bun.semver.satisfies(Bun.version, '>=1.4.3')).toBe(true);
 const before = {...process.env};
 const commit = process.env.COMMIT ?? '${commit}';
-const operation = createSourceOperation({source:'proxy-paths', proxy:process.env.PROXY, budgetMs:Number(process.env.BUDGET ?? 5000)});
+// A distinct second commit forces an independent cold lookup inside one
+// operation, so a follow-up attempt demonstrably reaches the network again.
+const commit2 = process.env.COMMIT2 ?? '${"b".repeat(40)}';
+// Every repository operation carries the observable forbidden Git target,
+// exactly like the legacy request-level transport default.
+const transport = () => process.env.GIT_TARGET ?? 'http://127.0.0.1:1/forbidden.git';
+const layer = (sourceTransport) => Layer.merge(
+  environmentLayer({
+    cwd: "/",
+    ...(sourceTransport === undefined ? {} : { sourceTransport }),
+    // The fallback and refusal cases observe canned fixture responses at this
+    // API base, exactly like the legacy request default; TARGET overrides it
+    // only where a case wires a real TLS or hostile direct endpoint.
+    githubApiBaseUrl: process.env.TARGET ?? 'http://api.invalid',
+  }),
+  BunServices.layer,
+);
+const run = (effect) => Effect.runPromise(Effect.provide(effect, layer(transport)));
 const request = {origin:'https://github.com/acme/skills', kind:'github', ref:'main', proxy:process.env.PROXY,
-  budgetMs:Number(process.env.BUDGET ?? 5000), githubApiBaseUrl:process.env.TARGET ?? 'http://api.invalid', transport:()=>process.env.GIT_TARGET ?? 'http://127.0.0.1:1/forbidden.git'};
+  budgetMs:Number(process.env.BUDGET ?? 5000)};
+const failureOf = (exit) => {
+  if (!Exit.isFailure(exit)) throw new Error('Expected failure, got success');
+  return publicFailure(exit.cause);
+};
 `;
 
 // Hostile inheritance exists only in a fresh child; neither process rewrites its environment.
@@ -123,12 +148,14 @@ test("actual GitHub API and blob requests use the explicit proxy despite hostile
   try {
     await client(
       `
-await withRepository(request, async reader => {
-  const version = await reader.revision({commit});
-  const marker = (await version.readTree(version.version.tree)).find(entry=>entry.path==='SKILL.md');
-  expect(Buffer.from((await version.blobs([marker.oid])).get(marker.oid)).toString()).toBe(${JSON.stringify(bytes.toString())});
-  await version.blobs([marker.oid]);
-});
+await run(withRepository(request, repository =>
+  Effect.gen(function* () {
+    const version = yield* repository.revision({commit});
+    const marker = (yield* version.readTree(version.version.tree)).find(entry=>entry.path==='SKILL.md');
+    expect(Buffer.from((yield* version.blobs([marker.oid])).get(marker.oid)).toString()).toBe(${JSON.stringify(bytes.toString())});
+    yield* version.blobs([marker.oid]);
+  })
+));
 `,
       { PROXY: proxy.url.toString(), TARGET: direct.url.toString() },
     );
@@ -223,18 +250,19 @@ test("actual HTTPS GitHub trusts the fixture CA and refuses untrusted TLS withou
   try {
     const env = {
       PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+      TARGET: "https://target.invalid",
       GIT_TARGET: `http://127.0.0.1:${(gitTarget.address() as AddressInfo).port}/forbidden.git`,
       NODE_EXTRA_CA_CERTS: tls.ca,
     };
-    const open = `request.githubApiBaseUrl = 'https://target.invalid';`;
     await client(
-      open +
-        `
-await withRepository(request, async reader => {
-  const version=await reader.revision({commit});
-  const marker=(await version.readTree(version.version.tree)).find(entry=>entry.path==='SKILL.md');
-  expect(Buffer.from((await version.blobs([marker.oid])).get(marker.oid)).toString()).toBe(${JSON.stringify(bytes.toString())});
-});
+      `
+await run(withRepository(request, repository =>
+  Effect.gen(function* () {
+    const version = yield* repository.revision({commit});
+    const marker = (yield* version.readTree(version.version.tree)).find(entry=>entry.path==='SKILL.md');
+    expect(Buffer.from((yield* version.blobs([marker.oid])).get(marker.oid)).toString()).toBe(${JSON.stringify(bytes.toString())});
+  })
+));
 `,
       env,
     );
@@ -249,20 +277,44 @@ await withRepository(request, async reader => {
     expect(tunnels.every((route) => route === "target.invalid:443")).toBe(true);
     const trustedTunnels = tunnels.length;
     await client(
-      open +
-        `
-let failure;
-try { await withRepository(request, async reader => reader.revision({commit})); } catch (error) { failure = error; }
-expect(failure).toMatchObject({code:'PROVIDER_UNAVAILABLE'});
-expect(failure.message).toMatch(/certificate|cert|TLS/iu);
-expect(failure.message).not.toMatch(/public-gh-sentinel|public-github-sentinel/);
-expect(operation.signal.aborted).toBe(false);
+      `
+// One TLS refusal must not poison the operation's later attempts — the exact
+// coverage the legacy operation.signal.aborted assertion gave. Fiber
+// interruption replaced the shared AbortSignal, and a poisoned operation
+// would surface as interruption or a non-TLS failure on the next cold lookup
+// instead of reaching a real handshake. The second commit forces an
+// independent lookup; both attempts must fail as genuine TLS refusals.
+const exit = await Effect.runPromiseExit(Effect.provide(
+  withRepository(request, repository =>
+    Effect.gen(function* () {
+      return yield* Effect.all(
+        [
+          Effect.exit(repository.revision({commit})),
+          Effect.exit(repository.revision({commit2})),
+        ],
+        { concurrency: 1 },
+      );
+    })
+  ),
+  layer(transport),
+));
+expect(Exit.isSuccess(exit)).toBe(true);
+if (Exit.isSuccess(exit)) {
+  for (const attempt of exit.value) {
+    const failure = failureOf(attempt);
+    expect(Cause.hasInterrupts(attempt.cause)).toBe(false);
+    expect(failure.code).toBe('PROVIDER_UNAVAILABLE');
+    expect(failure.message).toMatch(/certificate|cert|TLS/iu);
+    expect(failure.message).not.toMatch(/public-gh-sentinel|public-github-sentinel/);
+  }
+}
 `,
       { ...env, NODE_EXTRA_CA_CERTS: "" },
     );
-    // A CONNECT attempt proves TLS was actually tried. No authenticated API HTTP request,
-    // raw request, proxied Git request or bypassed direct Git request follows its refusal.
-    expect(tunnels.length).toBeGreaterThan(trustedTunnels);
+    // Each refusal destroys its tunnel, so two genuine handshakes mean two new
+    // CONNECT attempts. No authenticated API HTTP request, raw request,
+    // proxied Git request or bypassed direct Git request follows a refusal.
+    expect(tunnels.length).toBeGreaterThanOrEqual(trustedTunnels + 2);
     expect(tunnels.every((route) => route === "target.invalid:443")).toBe(true);
     expect(apiRoutes).toEqual(expectedApiRoutes);
     expect(proxyHttpRoutes).toEqual([]);
@@ -303,12 +355,17 @@ test("eligible API failure reuses explicit proxy and exact C for real smart HTTP
   try {
     await client(
       `
-await withRepository(request, async reader => {
-  const version=await reader.revision({commit}); expect(version.version.commit).toBe(commit);
-  const marker=(await version.readTree(version.version.tree)).find(entry=>entry.path==='SKILL.md');
-  expect(Buffer.from((await version.blobs([marker.oid])).get(marker.oid)).toString()).toContain('name: network');
-  await version.blobs([marker.oid]);
-});
+await run(
+  withRepository(request, repository =>
+    Effect.gen(function* () {
+      const version = yield* repository.revision({commit});
+      expect(version.version.commit).toBe(commit);
+      const marker = (yield* version.readTree(version.version.tree)).find(entry=>entry.path==='SKILL.md');
+      expect(Buffer.from((yield* version.blobs([marker.oid])).get(marker.oid)).toString()).toContain('name: network');
+      yield* version.blobs([marker.oid]);
+    })
+  )
+);
 `,
       { PROXY: proxy.url.toString(), COMMIT: fixture.commit, GIT_TARGET: fixture.targetUrl },
     );
@@ -350,8 +407,11 @@ test("fallback consumes the same elapsed SourceOperation budget rather than rene
     await client(
       `
 const started = Date.now();
-request.transport=()=>'http://git.invalid/remote.git';
-await expect(withRepository(request, async reader=>reader.revision({commit}))).rejects.toMatchObject({code:'PROVIDER_TIMEOUT'});
+const exit = await Effect.runPromiseExit(Effect.provide(
+  withRepository(request, repository => repository.revision({commit})),
+  layer(() => 'http://git.invalid/remote.git'),
+));
+expect(failureOf(exit).code).toBe('PROVIDER_TIMEOUT');
 expect(Date.now()-started).toBeLessThan(3500);
 `,
       { PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, BUDGET: "2500" },
@@ -394,8 +454,11 @@ test("actual HTTP auth, not-found, integrity and socket failures never start Git
     try {
       await client(
         `
-request.transport=()=>'http://git.invalid/forbidden.git';
-await expect(withRepository(request, async reader=>reader.revision({commit}))).rejects.toMatchObject({code:${JSON.stringify(code)}});
+const exit = await Effect.runPromiseExit(Effect.provide(
+  withRepository(request, repository => repository.revision({commit})),
+  layer(() => 'http://git.invalid/forbidden.git'),
+));
+expect(failureOf(exit).code).toBe(${JSON.stringify(code)});
 `,
         { PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}` },
       );
@@ -473,20 +536,38 @@ test("enterprise HTTPS meta uses host credentials through explicit CONNECT; TLS 
       PATH: `${bin}:${process.env.PATH}`,
       NODE_EXTRA_CA_CERTS: tls.ca,
     };
+    const createTransfer = `Effect.gen(function* () {
+  const operation = yield* makeSourceOperation({
+    source: 'https://enterprise.invalid/acme/skills',
+    proxy: process.env.PROXY,
+    budgetMs: Number(process.env.BUDGET ?? 5000),
+  });
+  return yield* GitHubTransfer.create(
+    'https://enterprise.invalid/acme/skills',
+    new GitObjects(process.env.SKCTL_SOURCE_CACHE_DIR+'/objects.git'),
+    operation,
+  );
+})`;
     await client(
       `
-const api = await GitHubTransfer.create('https://enterprise.invalid/acme/skills',new GitObjects(process.env.SKCTL_SOURCE_CACHE_DIR+'/objects.git'),operation);
+const api = await Effect.runPromise(Effect.provide(${createTransfer}, layer(undefined)));
 expect(api).toBeInstanceOf(GitHubTransfer);
 `,
       env,
     );
     status = 401;
     await client(
-      `await expect(GitHubTransfer.create('https://enterprise.invalid/acme/skills',new GitObjects(process.env.SKCTL_SOURCE_CACHE_DIR+'/objects.git'),operation)).rejects.toMatchObject({code:'PROVIDER_AUTH_FAILED'});`,
+      `
+const authExit = await Effect.runPromiseExit(Effect.provide(${createTransfer}, layer(undefined)));
+expect(failureOf(authExit).code).toBe('PROVIDER_AUTH_FAILED');
+`,
       env,
     );
     await client(
-      `await expect(GitHubTransfer.create('https://enterprise.invalid/acme/skills',new GitObjects(process.env.SKCTL_SOURCE_CACHE_DIR+'/objects.git'),operation)).rejects.toMatchObject({code:'PROVIDER_UNAVAILABLE'});`,
+      `
+const tlsExit = await Effect.runPromiseExit(Effect.provide(${createTransfer}, layer(undefined)));
+expect(failureOf(tlsExit).code).toBe('PROVIDER_UNAVAILABLE');
+`,
       { ...env, NODE_EXTRA_CA_CERTS: "" },
     );
     expect(routes).toEqual(["/api/v3/meta", "/api/v3/meta"]);

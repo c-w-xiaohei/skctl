@@ -30,6 +30,7 @@ import type { UpdateAddress } from "./scope";
 import type { UpdateRun, UpdatesState } from "./state";
 import { updateFeedback, type UpdateFeedback } from "./feedback";
 import { SkillUpdatePreview, type UpdatePreviewRequest } from "./preview";
+import type { CoreBoundary } from "../core-runtime";
 
 interface UpdateSkill {
   readonly address: UpdateAddress;
@@ -37,7 +38,7 @@ interface UpdateSkill {
   readonly description: string;
 }
 export interface UpdatesPageProps {
-  readonly environment?: import("@skctl/core").CoreOptions;
+  readonly boundary: CoreBoundary;
   readonly state: UpdatesState;
   readonly skills?: readonly UpdateSkill[];
   readonly onCheck: (sources?: readonly string[]) => void;
@@ -1142,7 +1143,7 @@ function UpdateWorkbench(
               request={value.request}
               unavailableReason={value.unavailableReason}
               previewUpdate={props.previewUpdate}
-              environment={props.environment}
+              boundary={props.boundary}
               prefix={prefix}
               focusRegistry={props.focusRegistry}
               registerCommand={props.registerCommand}

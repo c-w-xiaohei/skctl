@@ -1,26 +1,17 @@
-import type { CoreOptions, OperationOptions, OperationResult } from "../shared";
-import { SkctlError } from "../shared";
-import { captureInstalled, revalidateInstalled } from "../installed/context";
+import { Effect } from "effect";
+import { ProviderUnavailable } from "./errors";
+import type { DiscoveryObservation } from "./domain.schema";
+import type { OperationResult } from "../shared";
+import { captureInstalled, revalidateInstalled, sourceContext } from "../installed/context";
 import { discoverSource } from "./service";
-import type { DiscoveryObservation } from "./types";
 
-export async function discoverSkills(
-  options: CoreOptions,
-  request: { readonly source: string },
-  operation?: OperationOptions,
-): Promise<OperationResult<DiscoveryObservation>> {
-  const captured = await captureInstalled(options, request.source, operation);
-  const result = await discoverSource({
-    binding: captured.binding,
-    ...captured.network,
-    transport: options.sourceTransport,
-    githubApiBaseUrl: options.githubApiBaseUrl,
-    signal: operation?.signal,
-  });
-  await revalidateInstalled(options, captured, operation);
+export const discoverSkills = Effect.fnUntraced(function* (request: { readonly source: string }) {
+  const captured = yield* captureInstalled(request.source);
+  const result = yield* discoverSource(sourceContext(captured));
+  yield* revalidateInstalled(captured);
   if (result.version?.refreshError)
-    throw new SkctlError("PROVIDER_UNAVAILABLE", result.version.refreshError);
-  return {
+    return yield* new ProviderUnavailable({ message: result.version.refreshError });
+  const observation: OperationResult<DiscoveryObservation> = {
     value: {
       source: request.source,
       kind: captured.binding.kind,
@@ -29,4 +20,5 @@ export async function discoverSkills(
     },
     diagnostics: [...captured.diagnostics, ...result.diagnostics],
   };
-}
+  return observation;
+});

@@ -18,6 +18,7 @@ import {
   parsedEnter,
   parsedEscape,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 async function mount(
   width = 100,
@@ -28,7 +29,7 @@ async function mount(
   const prior = process.env.SKTUI_UPDATE_SCHEDULE_DIR;
   process.env.SKTUI_UPDATE_SCHEDULE_DIR = cache;
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width, height },
   );
   return {
@@ -171,7 +172,7 @@ test.each([
       expect(
         setup.renderer.root.findDescendantById("collection-membership-inspector"),
       ).toBeUndefined();
-      expect(setup.captureCharFrame()).toContain("team");
+      expect(await setup.waitForFrame((frame) => frame.includes("team"))).toContain("team");
       if (width < 100) expect(setup.renderer.root.findDescendantById("route-back")).toBeDefined();
       const table = setup.renderer.root.findDescendantById("collection-relationships")!;
       table.focus();
@@ -213,7 +214,9 @@ test("the shared return is reachable by ordinary Tab and remains the same action
       }
     }
     expect(reached).toBe(true);
-    expect(setup.captureCharFrame()).toContain("Back");
+    // waitForFrame drains the render loop; synchronous capture can hit
+    // OutputBusy mid-paint (observed).
+    expect(await setup.waitForFrame((frame) => frame.includes("Back"))).toContain("Back");
     await parsedEnter(setup);
     await setup.waitFor(
       () => setup.renderer.currentFocusedRenderable?.id === "collection-relationships",
@@ -245,7 +248,8 @@ test("Reader ordinary characters preserve reading focus and displayed Back retur
       () => setup.renderer.currentFocusedRenderable?.id === "collection-relationships",
     );
     expect(setup.renderer.root.findDescendantById("reader-find-row")?.visible ?? false).toBe(false);
-    expect(setup.captureCharFrame()).toContain("team");
+    // Observed race: the focus wait settles before the frame paints.
+    expect(await setup.waitForFrame((frame) => frame.includes("team"))).toContain("team");
   } finally {
     await mounted.dispose();
   }
@@ -271,7 +275,7 @@ test("Actions dismissal and the resize gate never replace a local return with it
     await setup.waitFor(
       () => setup.renderer.currentFocusedRenderable?.id === "collection-relationships",
     );
-    expect(setup.captureCharFrame()).toContain("team");
+    expect(await setup.waitForFrame((frame) => frame.includes("team"))).toContain("team");
   } finally {
     await mounted.dispose();
   }
@@ -293,7 +297,7 @@ test.each([100, 80])(
         await setup.flush();
       }
       expect(setup.renderer.currentFocusedRenderable?.id).toBe("route-back");
-      expect(setup.captureCharFrame()).toContain("Back");
+      expect(await setup.waitForFrame((frame) => frame.includes("Back"))).toContain("Back");
       const old = setup.renderer.root.findDescendantById("collection-membership-inspector")!;
       setup.resize(42, 12);
       await setup.flush();
@@ -314,7 +318,7 @@ test.each([100, 80])(
         false,
       );
       expect(!!setup.renderer.root.findDescendantById("route-back")).toBe(width < 100);
-      expect(setup.captureCharFrame()).toContain("team");
+      expect(await setup.waitForFrame((frame) => frame.includes("team"))).toContain("team");
     } finally {
       await mounted.dispose();
     }
@@ -393,7 +397,14 @@ test.each(["pointer", "keyboard"])(
         await parsedEnter(setup);
       }
       await setup.waitFor(() => !setup.renderer.root.findDescendantById("membership-removal-plan"));
-      expect(setup.captureCharFrame()).toContain("2 items checked");
+      // The keyboard path's parsedEnter ends with a renderOnce that carries the
+      // close through its final paint; a pointer click has no such trailing
+      // pass, so the tree can be closed while the painted frame still shows the
+      // overlay. Flush once so the capture below reads the painted close.
+      if (activation === "pointer") await setup.flush();
+      expect(await setup.waitForFrame((frame) => frame.includes("2 items checked"))).toContain(
+        "2 items checked",
+      );
     } finally {
       await mounted.dispose();
     }

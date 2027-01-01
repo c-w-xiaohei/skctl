@@ -1,107 +1,117 @@
-import type { CoreOptions, Diagnostic } from "../../shared";
-import { SkctlError } from "../../shared";
-import type { SourceBindingView, SourceNetwork } from "../types";
+import { join } from "node:path";
+import { Effect, Schema } from "effect";
+import { FileSystem } from "effect/FileSystem";
+import { CleanupFailed, InvalidArgument } from "../../errors";
+import { WriteFailed } from "../../storage/errors";
+import {
+  DuplicateSkillName,
+  PinnedCommitUnavailable,
+  ProviderIntegrityFailed,
+  ProviderUnavailable,
+  ResourceNotFound,
+  SourceNotFound,
+} from "../errors";
+import { ConfigConflict } from "../../config/errors";
+import { SkillNotFound } from "../../installed/errors";
+import type { DiscoveredSkillCandidate, SourceBindingView, SourceNetwork } from "../domain.schema";
+import type { Diagnostic } from "../../shared";
 import { withRepository } from "./remote/cache";
-import type { RemoteRequest, Revision } from "./remote/types";
+import type { OnlineRevision } from "./remote/types";
 import { sourceCheckBudgetMs, sourceContentBudgetMs } from "./remote/network";
-import { candidateMarkers, skillTree, sourceTree, validateSkillPaths, listFiles } from "./skills";
-import { discoverLocal, inspectLocal } from "./local";
-import { skillMetadata } from "./skills";
+import {
+  candidateMarkers,
+  collectCandidate,
+  joinSourcePath,
+  requiredBlob,
+  skillTree,
+  sourceTree,
+  validateSkillPaths,
+  listFiles,
+} from "./skills";
+import { discoverLocal, inspectLocal, localBoundary, localStat, readLocalFile } from "./local";
 import { prepareRemote, type PreparedSkill } from "./prepare";
 import { previewFiles } from "./preview";
-import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { decodeStrictText } from "../../content/text";
-import { localBoundary } from "./local";
-import * as v from "valibot";
+import { decodeStrictText, textLimit, type SkillMetadata } from "../../content/text";
 import { gitTreeIdentitySchema } from "../schema";
 import { assertPath } from "../../storage/files";
 
+/** Only the captured user policy supplies a proxy. The transport comes from SourceEnv. */
 export interface SourceContext extends SourceNetwork {
   readonly binding: SourceBindingView;
-  readonly transport?: CoreOptions["sourceTransport"];
-  readonly githubApiBaseUrl?: string;
-  readonly signal?: AbortSignal;
 }
-export const installedEvidenceSchema = v.object({
-  path: v.string(),
-  name: v.optional(v.string()),
-  description: v.optional(v.string()),
-  tree: v.optional(gitTreeIdentitySchema),
-  revision: v.optional(v.string()),
-});
-export type InstalledEvidence = Readonly<v.InferOutput<typeof installedEvidenceSchema>>;
-type Target =
-  | { readonly commit: string }
-  | { readonly current: true }
-  | { readonly retained: true };
 
-function remote(context: SourceContext, budgetMs = sourceContentBudgetMs): RemoteRequest {
-  const { binding, ...options } = context;
+export const installedEvidenceSchema = Schema.Struct({
+  path: Schema.String,
+  name: Schema.optionalKey(Schema.String),
+  description: Schema.optionalKey(Schema.String),
+  tree: Schema.optionalKey(gitTreeIdentitySchema),
+  revision: Schema.optionalKey(Schema.String),
+});
+export type InstalledEvidence = Readonly<typeof installedEvidenceSchema.Type>;
+
+type Target = OnlineRevision | { readonly retained: true };
+
+const remote = Effect.fnUntraced(function* (
+  { binding, proxy }: SourceContext,
+  budgetMs = sourceContentBudgetMs,
+) {
   if (binding.kind === "local" || !binding.ref)
-    throw new SkctlError("INVALID_ARGUMENT", "Expected remote binding");
-  return { ...options, origin: binding.origin, ref: binding.ref, kind: binding.kind, budgetMs };
-}
-const cancelled = (context: SourceContext) => {
-  if (context.signal?.aborted) throw new SkctlError("CANCELLED", "Source task cancelled");
-};
-function uniqueNames(candidates: readonly { name: string }[]) {
+    return yield* new InvalidArgument({ message: "Expected remote binding" });
+  return { origin: binding.origin, ref: binding.ref, kind: binding.kind, proxy, budgetMs };
+});
+
+const uniqueNames = Effect.fnUntraced(function* (candidates: readonly { name: string }[]) {
   const names = new Set<string>();
   for (const item of candidates) {
     if (names.has(item.name))
-      throw new SkctlError("DUPLICATE_SKILL_NAME", `Duplicate Skill name: ${item.name}`);
+      return yield* new DuplicateSkillName({ message: `Duplicate Skill name: ${item.name}` });
     names.add(item.name);
   }
-}
+});
 
-export async function discoverSource(context: SourceContext) {
-  cancelled(context);
+export const discoverSource = Effect.fnUntraced(function* (context: SourceContext) {
   if (context.binding.kind === "local") {
-    const result = await discoverLocal(context.binding);
-    uniqueNames(result.candidates);
+    const result = yield* discoverLocal(context.binding);
+    yield* uniqueNames(result.candidates);
     return { ...result, version: undefined };
   }
-  return withRepository(remote(context), async (repository) => {
-    const version = (await repository.revision({ current: true }))!;
-    const boundary = await sourceTree(version, context.binding.root);
-    const markers = await candidateMarkers(version, boundary);
-    const bytes = await version.blobs(markers.map((marker) => marker.oid));
-    const candidates: { path: string; name: string; description: string }[] = [],
-      diagnostics: Diagnostic[] = [];
-    for (const marker of markers) {
-      try {
-        candidates.push({ path: marker.path, ...skillMetadata(bytes.get(marker.oid)!) });
-      } catch (error) {
-        if (!(error instanceof SkctlError)) throw error;
-        diagnostics.push({
-          code: "SKILL_FRONTMATTER_INVALID",
-          severity: "warning",
-          message: error.message,
-          location: { file: [marker.path, "SKILL.md"].filter(Boolean).join("/") },
-        });
+  return yield* withRepository(yield* remote(context), (repository) =>
+    Effect.gen(function* () {
+      const version = yield* repository.revision({ current: true });
+      const boundary = yield* sourceTree(version, context.binding.root);
+      const markers = yield* candidateMarkers(version, boundary);
+      const bytes = yield* version.blobs(markers.map((marker) => marker.oid));
+      const candidates: DiscoveredSkillCandidate[] = [];
+      const diagnostics: Diagnostic[] = [];
+      for (const marker of markers) {
+        yield* collectCandidate(
+          candidates,
+          diagnostics,
+          marker.path,
+          joinSourcePath(marker.path, "SKILL.md"),
+          yield* requiredBlob(bytes, marker.oid),
+        );
       }
-    }
-    uniqueNames(candidates);
-    return { candidates, diagnostics, version: version.version };
-  });
-}
+      yield* uniqueNames(candidates);
+      return { candidates, diagnostics, version: version.version };
+    }),
+  );
+});
 
-export async function compareSource(
+const compare = Effect.fnUntraced(function* (
   context: SourceContext,
   installed: readonly InstalledEvidence[],
   target: Target = { current: true },
 ) {
-  cancelled(context);
   const changed: string[] = [],
     removed: string[] = [],
     unchanged: string[] = [];
-  const metadata = new Map<string, { readonly name: string; readonly description: string }>();
-  if (!installed.length)
-    return { changed, removed, unchanged, metadata, version: undefined as Revision | undefined };
+  const metadata = new Map<string, SkillMetadata>();
+  const comparison = { changed, removed, unchanged, metadata };
+  if (!installed.length) return { ...comparison, version: undefined };
   if (context.binding.kind === "local") {
     for (const item of installed) {
-      const current = await inspectLocal(context.binding, item.path);
+      const current = yield* inspectLocal(context.binding, item.path);
       if (current.status !== "present") removed.push(item.path);
       else {
         metadata.set(item.path, { name: current.name, description: current.description });
@@ -111,59 +121,78 @@ export async function compareSource(
         ).push(item.path);
       }
     }
-    return { changed, removed, unchanged, metadata, version: undefined as Revision | undefined };
+    return { ...comparison, version: undefined };
   }
-  return withRepository(remote(context, sourceCheckBudgetMs), async (repository) => {
-    const version = await repository.revision(target);
-    if (!version) return undefined;
-    const boundary = await sourceTree(version, context.binding.root);
-    for (const item of installed) {
-      const current = await skillTree(version, boundary, item.path);
-      if (!current) {
-        removed.push(item.path);
-        continue;
+  const result = yield* withRepository(yield* remote(context, sourceCheckBudgetMs), (repository) =>
+    Effect.gen(function* () {
+      const version = yield* repository.revision(target);
+      if (!version) return undefined;
+      const boundary = yield* sourceTree(version, context.binding.root);
+      for (const item of installed) {
+        const current = yield* skillTree(version, boundary, item.path);
+        if (!current) {
+          removed.push(item.path);
+          continue;
+        }
+        let previous = item.tree?.objectId;
+        if (!previous) {
+          if (!item.revision)
+            return yield* new PinnedCommitUnavailable({
+              message: "Installed Skill lacks exact comparison evidence",
+            });
+          const old = yield* repository.revision({
+            commit: item.revision,
+            offline: "retained" in target,
+          });
+          if (!old) return undefined;
+          previous = yield* skillTree(old, yield* sourceTree(old, context.binding.root), item.path);
+          if (!previous)
+            return yield* new ProviderIntegrityFailed({
+              message: "Installed comparison Root is unavailable",
+            });
+        }
+        (previous === current ? unchanged : changed).push(item.path);
       }
-      let previous = item.tree?.objectId;
-      if (!previous) {
-        if (!item.revision)
-          throw new SkctlError(
-            "PINNED_COMMIT_UNAVAILABLE",
-            "Installed Skill lacks exact comparison evidence",
-          );
-        const old = await repository.revision({
-          commit: item.revision,
-          offline: "retained" in target,
-        });
-        if (!old) return undefined;
-        previous = await skillTree(old, await sourceTree(old, context.binding.root), item.path);
-        if (!previous)
-          throw new SkctlError(
-            "PROVIDER_INTEGRITY_FAILED",
-            "Installed comparison Root is unavailable",
-          );
-      }
-      (previous === current ? unchanged : changed).push(item.path);
-    }
-    return { changed, removed, unchanged, metadata, version: version.version };
-  });
+      return { ...comparison, version: version.version };
+    }),
+  );
+  if (!result && !("retained" in target))
+    return yield* new PinnedCommitUnavailable({
+      message: "Exact comparison revision is unavailable",
+    });
+  return result;
+});
+
+type Comparison = ReturnType<typeof compare>;
+export function compareSource(
+  context: SourceContext,
+  installed: readonly InstalledEvidence[],
+  target?: OnlineRevision,
+): Effect.Effect<
+  NonNullable<Effect.Success<Comparison>>,
+  Effect.Error<Comparison>,
+  Effect.Services<Comparison>
+>;
+export function compareSource(...args: Parameters<typeof compare>): Comparison;
+export function compareSource(...args: Parameters<typeof compare>) {
+  return compare(...args);
 }
 
-export async function withPreparedSkills<T>(
+export const withPreparedSkills = Effect.fnUntraced(function* <A, E, R>(
   context: SourceContext,
   paths: readonly string[],
   revision: string | undefined,
-  operation: (skills: readonly PreparedSkill[]) => Promise<T>,
+  use: (skills: readonly PreparedSkill[]) => Effect.Effect<A, E, R>,
 ) {
-  cancelled(context);
-  validateSkillPaths(paths);
-  if (!paths.length) throw new SkctlError("INVALID_ARGUMENT", "Select at least one Skill");
+  yield* validateSkillPaths(paths);
+  if (!paths.length) return yield* new InvalidArgument({ message: "Select at least one Skill" });
   if (context.binding.kind === "local") {
-    if (revision) throw new SkctlError("INVALID_ARGUMENT", "Local Source has no revision");
+    if (revision) return yield* new InvalidArgument({ message: "Local Source has no revision" });
     const prepared: PreparedSkill[] = [];
     for (const path of paths) {
-      const found = await inspectLocal(context.binding, path);
+      const found = yield* Effect.interruptible(inspectLocal(context.binding, path));
       if (found.status !== "present")
-        throw new SkctlError("SKILL_NOT_FOUND", "Local Skill is unavailable");
+        return yield* new SkillNotFound({ message: "Local Skill is unavailable" });
       prepared.push({
         kind: "local",
         path,
@@ -172,116 +201,165 @@ export async function withPreparedSkills<T>(
         description: found.description,
       });
     }
-    return operation(prepared);
+    return yield* use(prepared);
   }
   if (!revision)
-    throw new SkctlError("INVALID_ARGUMENT", "Remote Source requires an exact revision");
-  const stage = await mkdtemp(join(tmpdir(), "skctl-prepare-"));
-  try {
-    const prepared = await withRepository(remote(context), async (repository) => {
-      const version = (await repository.revision({ commit: revision }))!;
-      const boundary = await sourceTree(version, context.binding.root);
-      return prepareRemote(version, boundary, paths, stage);
-    });
-    return await operation(prepared);
-  } finally {
-    await rm(stage, { recursive: true, force: true });
-  }
-}
+    return yield* new InvalidArgument({ message: "Remote Source requires an exact revision" });
+  const fs = yield* FileSystem;
+  return yield* Effect.acquireUseRelease(
+    fs
+      .makeTempDirectory({ prefix: "skctl-prepare-" })
+      .pipe(
+        Effect.mapError(
+          () => new WriteFailed({ message: "Cannot create Skill staging directory" }),
+        ),
+      ),
+    (stage) =>
+      Effect.gen(function* () {
+        // Preparation alone re-enters an interruptible region. `use` inherits the
+        // caller's region instead, so a mutation can keep its commit phase
+        // uninterruptible on a host that runs it that way.
+        const prepared = yield* Effect.interruptible(
+          withRepository(yield* remote(context), (repository) =>
+            Effect.gen(function* () {
+              const version = yield* repository.revision({ commit: revision });
+              const boundary = yield* sourceTree(version, context.binding.root);
+              return yield* prepareRemote(version, boundary, paths, stage);
+            }),
+          ),
+        );
+        return yield* use(prepared);
+      }),
+    (stage) =>
+      fs
+        .remove(stage, { recursive: true, force: true })
+        .pipe(
+          Effect.mapError(
+            () => new CleanupFailed({ message: "Prepared Skill staging cleanup failed" }),
+          ),
+        ),
+  );
+});
 
 /** Removal eligibility reads only the selected new Roots, never old comparison evidence. */
-export async function assertRemovedSkills(
+export const assertRemovedSkills = Effect.fnUntraced(function* (
   context: SourceContext,
   paths: readonly string[],
   revision?: string,
 ) {
-  cancelled(context);
-  validateSkillPaths(paths);
+  yield* validateSkillPaths(paths);
   if (!paths.length) return;
   if (context.binding.kind === "local") {
     for (const path of paths)
-      if ((await inspectLocal(context.binding, path)).status === "present")
-        throw new SkctlError("CONFIG_CONFLICT", "Selected removal is still a valid Skill Root");
+      if ((yield* inspectLocal(context.binding, path)).status === "present")
+        return yield* new ConfigConflict({
+          message: "Selected removal is still a valid Skill Root",
+        });
     return;
   }
   if (!revision)
-    throw new SkctlError("INVALID_ARGUMENT", "Remote removal requires an exact revision");
-  await withRepository(remote(context), async (repository) => {
-    const version = (await repository.revision({ commit: revision }))!;
-    const boundary = await sourceTree(version, context.binding.root);
-    for (const path of paths)
-      if (await skillTree(version, boundary, path))
-        throw new SkctlError("CONFIG_CONFLICT", "Selected removal is still a valid Skill Root");
-  });
-}
+    return yield* new InvalidArgument({ message: "Remote removal requires an exact revision" });
+  yield* withRepository(yield* remote(context), (repository) =>
+    Effect.gen(function* () {
+      const version = yield* repository.revision({ commit: revision });
+      const boundary = yield* sourceTree(version, context.binding.root);
+      for (const path of paths)
+        if (yield* skillTree(version, boundary, path))
+          return yield* new ConfigConflict({
+            message: "Selected removal is still a valid Skill Root",
+          });
+    }),
+  );
+});
 
-export async function previewSource(
+export const previewSource = Effect.fnUntraced(function* (
   context: SourceContext,
   path: string,
   revision: string,
   installedRoot: string,
   installedRevision: string,
 ) {
-  cancelled(context);
-  validateSkillPaths([path]);
-  return withRepository(remote(context, sourceCheckBudgetMs), async (repository) => {
-    const version = (await repository.revision({ commit: revision }))!;
-    const boundary = await sourceTree(version, context.binding.root);
-    const old = (await repository.revision({ commit: installedRevision }))!;
-    const oldTree = await skillTree(old, await sourceTree(old, context.binding.root), path);
-    if (!oldTree)
-      throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Installed version Root is unavailable");
-    const before = new Map<string, { oid: string; executable: boolean; bytes: number }>();
-    for (const entry of await listFiles(old, oldTree)) {
-      if (context.signal?.aborted) throw new SkctlError("CANCELLED", "Preview cancelled");
-      if (!["100644", "100755"].includes(entry.mode))
-        throw new SkctlError(
-          "PROVIDER_INTEGRITY_FAILED",
-          "Installed version contains an unsafe entry",
-        );
-      const file = join(installedRoot, entry.path);
-      await assertPath(file, "file");
-      before.set(entry.path, {
-        oid: entry.oid,
-        executable: entry.mode === "100755",
-        bytes: Number((await lstat(file)).size),
-      });
-    }
-    return previewFiles(version, boundary, path, installedRoot, before, context.signal);
-  });
-}
+  yield* validateSkillPaths([path]);
+  return yield* withRepository(yield* remote(context, sourceCheckBudgetMs), (repository) =>
+    Effect.gen(function* () {
+      const version = yield* repository.revision({ commit: revision });
+      const boundary = yield* sourceTree(version, context.binding.root);
+      const old = yield* repository.revision({ commit: installedRevision });
+      const oldTree = yield* skillTree(old, yield* sourceTree(old, context.binding.root), path);
+      if (!oldTree)
+        return yield* new ProviderIntegrityFailed({
+          message: "Installed version Root is unavailable",
+        });
+      const fs = yield* FileSystem;
+      const before = new Map<string, { oid: string; executable: boolean; bytes: number }>();
+      for (const entry of yield* listFiles(old, oldTree)) {
+        if (!["100644", "100755"].includes(entry.mode))
+          return yield* new ProviderIntegrityFailed({
+            message: "Installed version contains an unsafe entry",
+          });
+        const file = join(installedRoot, entry.path);
+        yield* assertPath(file, "file");
+        const stat = yield* fs
+          .lstat(file)
+          .pipe(
+            Effect.mapError(
+              () => new ProviderIntegrityFailed({ message: "Installed file is unavailable" }),
+            ),
+          );
+        if (stat.type !== "File")
+          return yield* new ProviderIntegrityFailed({ message: "Installed file is unsafe" });
+        before.set(entry.path, {
+          oid: entry.oid,
+          executable: entry.mode === "100755",
+          bytes: Number(stat.size),
+        });
+      }
+      return yield* previewFiles(version, boundary, path, installedRoot, before);
+    }),
+  );
+});
 
 /** Config bytes use the same origin objects as Skills, but never Skill discovery rules. */
-export async function readSourceConfig(context: SourceContext, revision?: string) {
-  cancelled(context);
+export const readSourceConfig = Effect.fnUntraced(function* (
+  context: SourceContext,
+  revision?: string,
+) {
   if (context.binding.kind === "local") {
-    if (revision) throw new SkctlError("INVALID_ARGUMENT", "Local Config Source has no revision");
-    const boundary = await localBoundary(context.binding);
-    if (!boundary) throw new SkctlError("SOURCE_NOT_FOUND", "Local Config Source is unavailable");
-    const path = join(boundary, "config.jsonc"),
-      stat = await lstat(path);
+    if (revision)
+      return yield* new InvalidArgument({ message: "Local Config Source has no revision" });
+    const boundary = yield* localBoundary(context.binding);
+    if (!boundary)
+      return yield* new SourceNotFound({ message: "Local Config Source is unavailable" });
+    const path = join(boundary, "config.jsonc");
+    const stat = yield* localStat(path);
+    if (!stat) return yield* new ResourceNotFound({ message: "Config Source has no config.jsonc" });
     if (!stat.isFile() || stat.isSymbolicLink())
-      throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Config is not an ordinary file");
-    const bytes = await readFile(path);
-    decodeStrictText(bytes);
+      return yield* new ProviderIntegrityFailed({ message: "Config is not an ordinary file" });
+    const bytes = yield* readLocalFile(path);
+    yield* decodeStrictText(bytes);
     return { bytes, version: undefined };
   }
-  return withRepository(remote(context), async (repository) => {
-    const version = (await repository.revision(
-      revision ? { commit: revision } : { current: true },
-    ))!;
-    if (version.version.refreshError)
-      throw new SkctlError("PROVIDER_UNAVAILABLE", version.version.refreshError);
-    const boundary = await sourceTree(version, context.binding.root);
-    const marker =
-      boundary && (await version.readTree(boundary)).find((entry) => entry.path === "config.jsonc");
-    if (!marker || !["100644", "100755"].includes(marker.mode))
-      throw new SkctlError("RESOURCE_NOT_FOUND", "Config Source has no ordinary config.jsonc");
-    const bytes = (await version.blobs([marker.oid], 1_048_576)).get(marker.oid)!;
-    decodeStrictText(bytes);
-    return { bytes, version: version.version };
-  });
-}
+  return yield* withRepository(yield* remote(context), (repository) =>
+    Effect.gen(function* () {
+      const version = revision
+        ? yield* repository.revision({ commit: revision })
+        : yield* repository.revision({ current: true });
+      if (version.version.refreshError)
+        return yield* new ProviderUnavailable({ message: version.version.refreshError });
+      const boundary = yield* sourceTree(version, context.binding.root);
+      const marker =
+        boundary &&
+        (yield* version.readTree(boundary)).find((entry) => entry.path === "config.jsonc");
+      if (!marker || !["100644", "100755"].includes(marker.mode))
+        return yield* new ResourceNotFound({
+          message: "Config Source has no ordinary config.jsonc",
+        });
+      const bytes = yield* requiredBlob(yield* version.blobs([marker.oid], textLimit), marker.oid);
+      yield* decodeStrictText(bytes);
+      return { bytes, version: version.version };
+    }),
+  );
+});
 
 export { validateSkillPaths } from "./skills";
 export type { PreparedSkill } from "./prepare";

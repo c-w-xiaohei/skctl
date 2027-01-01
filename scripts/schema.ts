@@ -1,38 +1,29 @@
-import { toJsonSchema } from "@valibot/to-json-schema";
+import { Schema } from "effect";
 import { format } from "oxfmt";
 import {
   userConfigSchema,
   projectConfigSchema,
   reusableConfigSchema,
-  proxyOriginCheck,
   schemaId,
 } from "../packages/skill-core/src/config/schema";
 
 const definitions = {
-  userConfig: userConfigSchema,
-  projectConfig: projectConfigSchema,
-  localConfig: projectConfigSchema,
-  reusableConfig: reusableConfigSchema,
+  userConfig: userConfigSchema.annotate({ identifier: "userConfig" }),
+  projectConfig: projectConfigSchema.annotate({ identifier: "projectConfig" }),
+  localConfig: projectConfigSchema.annotate({ identifier: "localConfig" }),
+  reusableConfig: reusableConfigSchema.annotate({ identifier: "reusableConfig" }),
 };
+// Strictness is part of the document: generation uses the same error mode as runtime decoding.
+const document_ = Schema.toJsonSchemaDocument(Schema.Union(Object.values(definitions)), {
+  onExcessProperty: "error",
+});
 const persistedConfigSchema = {
   $id: schemaId,
   $schema: "https://json-schema.org/draft/2020-12/schema",
   $comment:
     "Only the user/global file may contain network. Runtime selects the schema by owner scope; the editor root accepts any document form. Custom proxy URL validation is represented by its format annotation.",
-  anyOf: Object.keys(definitions).map((name) => ({ $ref: `#/$defs/${name}` })),
-  $defs: Object.fromEntries(
-    Object.entries(definitions).map(([name, schema]) => [
-      name,
-      toJsonSchema(schema, {
-        target: "draft-2020-12",
-        // Only this declared URL-origin check is runtime-only, not arbitrary checks.
-        overrideAction: ({ valibotAction, jsonSchema }) =>
-          valibotAction === proxyOriginCheck
-            ? { ...jsonSchema, format: "http-proxy-url" }
-            : undefined,
-      }),
-    ]),
-  ),
+  ...document_.schema,
+  $defs: document_.definitions,
 };
 const sort = (value: unknown): unknown =>
   Array.isArray(value)
@@ -60,7 +51,7 @@ if (mode === "write") {
 } else if (mode === "check") {
   const actual = await Bun.file(path).text();
   if (actual !== schemaJson) {
-    throw new Error(`${path} does not match the Valibot source; run bun run schema:write`);
+    throw new Error(`${path} does not match the Effect Schema source; run bun run schema:write`);
   }
 } else if (import.meta.main) {
   throw new Error("usage: bun scripts/schema.ts <write|check>");

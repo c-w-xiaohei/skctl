@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { createSignal } from "solid-js";
+import { Effect } from "effect";
 import { App } from "../src/app";
+import { testCoreRuntime } from "./test-core-runtime";
 import { SectionTabs } from "../src/components/section-tabs";
 import { createFocusRegistry } from "../src/focus";
 import { DataList } from "../src/ui/data-list";
@@ -167,7 +169,13 @@ async function openCollections(setup: Awaited<ReturnType<typeof testRender>>) {
 }
 test("wide Collections retain the browser beside root details without a Back frame", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(wideCollectionProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(wideCollectionProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 140, height: 40 },
   );
   try {
@@ -211,28 +219,31 @@ test("Source Inspector exposes Check Updates directly and leaving its workbench 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-          checkUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            observationCalls.push(request);
-            return {
-              value: {
-                source: request.source,
-                kind: "github",
-                exactRevision: "ux-update-review",
-                changed: [{ path: "guide", name: "guide", description: "Changed guide" }],
-                added: [],
-                removed: [],
-                unchanged: [],
-                baseline: "baseline:test",
-              },
-              diagnostics: [],
-            };
-          },
-          updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            updateCalls.push(request);
-            return { value: undefined, diagnostics: [] };
-          },
+          getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+          checkUpdate: (request) =>
+            Effect.suspend(() => {
+              observationCalls.push(request);
+              return Effect.succeed({
+                value: {
+                  source: request.source,
+                  kind: "github" as const,
+                  exactRevision: "ux-update-review",
+                  changed: [{ path: "guide", name: "guide", description: "Changed guide" }],
+                  added: [],
+                  removed: [],
+                  unchanged: [],
+                  baseline: "baseline:test",
+                },
+                diagnostics: [],
+              });
+            }),
+          updateSkills: (request) =>
+            Effect.suspend(() => {
+              updateCalls.push(request);
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />

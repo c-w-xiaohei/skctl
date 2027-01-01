@@ -1,6 +1,7 @@
 import type { Command } from "commander";
-import { SkctlError } from "@skctl/core";
-import type { CommandContext } from "../command-context";
+import { Effect } from "effect";
+import { InvalidArgument } from "@skctl/core";
+import { humanFailure, type CommandContext } from "../command-context";
 import {
   formatChange,
   formatObservation,
@@ -9,7 +10,9 @@ import {
   scopeOptions,
   sourceBinding,
 } from "./shared";
-export function configSourceCommand(parent: Command, { api, environment, stdout }: CommandContext) {
+
+export function configSourceCommand(parent: Command, context: CommandContext) {
+  const { api, execute, stdout } = context;
   const configs = parent
     .command("config-source")
     .description("Manage reusable Config origins and their adopted declarations.");
@@ -24,53 +27,77 @@ export function configSourceCommand(parent: Command, { api, environment, stdout 
     )
     .option("--ref <ref>", "Required tracked ref for remote git and github Config Sources.")
     .action(async (kind, id, origin, flags, action) => {
-      if (kind !== "local" && kind !== "git" && kind !== "github")
-        throw new SkctlError(
-          "INVALID_ARGUMENT",
-          "Config Source kind must be local, git, or github",
+      const program = Effect.gen(function* () {
+        if (kind !== "local" && kind !== "git" && kind !== "github")
+          return yield* new InvalidArgument({
+            message: "Config Source kind must be local, git, or github",
+          });
+        if (kind !== "local" && flags.ref === undefined)
+          return yield* new InvalidArgument({ message: "Remote Config Source requires --ref" });
+        const { value } = yield* api.registerConfigSource({
+          level: scope(flags)!,
+          id,
+          binding: sourceBinding(kind, origin, flags),
+        });
+        yield* Effect.sync(
+          () => void stdout.write(formatChange(value, `Registered config source "${id}"`)),
         );
-      if (kind !== "local" && flags.ref === undefined)
-        throw new SkctlError("INVALID_ARGUMENT", "Remote Config Source requires --ref");
-      const { value } = await api.registerConfigSource(environment(action), {
-        level: scope(flags)!,
-        id,
-        binding: sourceBinding(kind, origin, flags),
       });
-      stdout.write(formatChange(value, `Registered config source "${id}"`));
+      await execute(action, humanFailure, program);
     });
   scopeOptions(configs.command("remove <id>"), false)
     .description("Remove a directly declared Config Source at one scope.")
     .action(async (id, flags, action) => {
       const selectedScope = scope(flags, null);
-      await api.removeConfig(environment(action), { id, level: selectedScope });
-      stdout.write(
-        `Removed config source "${id}"${selectedScope ? ` from ${selectedScope} scope` : ""}.\n`,
-      );
+      const program = Effect.gen(function* () {
+        yield* api.removeConfig({ id, level: selectedScope });
+        yield* Effect.sync(
+          () =>
+            void stdout.write(
+              `Removed config source "${id}"${selectedScope ? ` from ${selectedScope} scope` : ""}.\n`,
+            ),
+        );
+      });
+      await execute(action, humanFailure, program);
     });
   configs
     .command("observe <id>")
     .option("--json")
     .action(async (id, flags, action) => {
-      const { value } = await api.observeConfigSource(environment(action), { id });
-      stdout.write(
-        formatObservation(value, !!flags.json, [
-          ...(value.exactRevision ? [`revision ${value.exactRevision}`] : []),
-          `config-source ${value.id}`,
-          `kind ${value.kind}`,
-          ...value.contributions.sources.map((source) => `source ${source.id}`),
-          ...value.contributions.collections.map((collection) => `collection ${collection.id}`),
-        ]),
-      );
+      const program = Effect.gen(function* () {
+        const { value } = yield* api.observeConfigSource({ id });
+        yield* Effect.sync(
+          () =>
+            void stdout.write(
+              formatObservation(value, !!flags.json, [
+                ...(value.exactRevision ? [`revision ${value.exactRevision}`] : []),
+                `config-source ${value.id}`,
+                `kind ${value.kind}`,
+                ...value.contributions.sources.map((source) => `source ${source.id}`),
+                ...value.contributions.collections.map(
+                  (collection) => `collection ${collection.id}`,
+                ),
+              ]),
+            ),
+        );
+      });
+      await execute(action, humanFailure, program);
     });
   configs
     .command("adopt <id>")
     .requiredOption("--revision <revision>", "Exact remote commit to adopt.", revision)
     .action(async (id, flags, action) => {
-      await api.adoptConfigSource(environment(action), { id, exactRevision: flags.revision });
-      stdout.write(`Adopted config source "${id}".\n`);
+      const program = Effect.gen(function* () {
+        yield* api.adoptConfigSource({ id, exactRevision: flags.revision });
+        yield* Effect.sync(() => void stdout.write(`Adopted config source "${id}".\n`));
+      });
+      await execute(action, humanFailure, program);
     });
   configs.command("forget <id>").action(async (id, _flags, action) => {
-    await api.forgetConfig(environment(action), { id });
-    stdout.write(`Forgot adopted config source "${id}".\n`);
+    const program = Effect.gen(function* () {
+      yield* api.forgetConfig({ id });
+      yield* Effect.sync(() => void stdout.write(`Forgot adopted config source "${id}".\n`));
+    });
+    await execute(action, humanFailure, program);
   });
 }

@@ -6,7 +6,7 @@ import {
   TextBufferRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
-import { SkctlError } from "@skctl/core";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import { selectScrollOffset } from "../src/select-scroll";
@@ -20,6 +20,7 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 function textIn(renderable: { getChildren(): readonly unknown[] }): string {
   return (
     renderable.getChildren() as {
@@ -61,7 +62,9 @@ async function navigateToCollections(setup: Awaited<ReturnType<typeof testRender
 }
 test("RENDER Scope ArrowDown/Enter selects Sources and focuses its browser", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -74,7 +77,9 @@ test("RENDER Scope ArrowDown/Enter selects Sources and focuses its browser", asy
 });
 test("RENDER Scope ArrowDown/Enter selects All Installed Skills and focuses its browser", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -89,8 +94,9 @@ test("RENDER Sources replaces the Collection browser native target", async () =>
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -113,8 +119,9 @@ test("RENDER Workspace Sources keeps source identity primary and origin secondar
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -138,8 +145,9 @@ test("RENDER wide Workspace owns bounded Sections and Content panels", async () 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -214,7 +222,7 @@ test("RENDER Current Exposure collection detail is a vertical Work Area document
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -274,7 +282,7 @@ test("RENDER Current Exposure keeps deep Reference paths bounded while retaining
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -306,7 +314,9 @@ test("RENDER Current Exposure keeps deep Reference paths bounded while retaining
 });
 test("RENDER unconfigured Agent access owns a usable setup action", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -323,8 +333,9 @@ test("RENDER medium keeps Sections and Content without a navigation rail", async
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -351,7 +362,13 @@ test("RENDER App follows the layout too-small boundaries", async () => {
     [44, 12, false],
   ] as const) {
     const setup = await testRender(
-      () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(workspaceProjection())}
+          exit={() => {}}
+        />
+      ),
       { width, height },
     );
     try {
@@ -373,7 +390,9 @@ async function openPaletteAddSkills(setup: Awaited<ReturnType<typeof testRender>
 }
 test("RENDER narrow Source browser shows one level and preserves selection through resize", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     {
       width: 79,
       height: 24,
@@ -414,7 +433,9 @@ test("RENDER narrow Source browser shows one level and preserves selection throu
 });
 test("RENDER 43x30 narrow detail returns to the retained Source browser on Escape", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 30 },
   );
   try {
@@ -451,7 +472,9 @@ test("RENDER 43x30 narrow detail returns to the retained Source browser on Escap
 });
 test("RENDER 43x30 keeps Source actions and Back visible in its compact workspace", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 30 },
   );
   try {
@@ -472,7 +495,9 @@ test("RENDER 43x30 keeps Source actions and Back visible in its compact workspac
 });
 test("RENDER Source inventory opens Reader and Escape restores the inventory and Source", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 79, height: 24 },
   );
   try {
@@ -514,12 +539,12 @@ test("RENDER narrow observation progress remains bounded at 79x24 and 43x30", as
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(workspaceProjection(), {
-            discoverSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-              new Promise((_, reject) =>
-                options?.signal?.addEventListener("abort", () => {
+            discoverSkills: () =>
+              Effect.onInterrupt(Effect.never, () =>
+                Effect.sync(() => {
                   aborts++;
-                  reject(new SkctlError("CANCELLED", "cancelled"));
                 }),
               ),
           })}
@@ -558,34 +583,32 @@ test("RENDER narrow selection remains bounded through resize at 79x24 and 43x30"
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(
             {
               ...workspaceProjection(),
               installedSkills: [],
             },
             {
-              discoverSkills: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-                value: {
-                  source: request.source,
-                  kind: "github",
-                  exactRevision: "narrow",
-                  candidates: [
-                    {
-                      path: "installed",
-                      name: "installed",
-                      description: "Installed",
-                    },
-                    { path: "review", name: "review", description: "Review" },
-                  ],
-                },
-                diagnostics: [],
-              }),
-              installSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-                new Promise((_, reject) =>
-                  options?.signal?.addEventListener("abort", () =>
-                    reject(new Error("apply stopped")),
-                  ),
-                ),
+              discoverSkills: (request) =>
+                Effect.succeed({
+                  value: {
+                    source: request.source,
+                    kind: "github" as const,
+                    exactRevision: "narrow",
+                    candidates: [
+                      {
+                        path: "installed",
+                        name: "installed",
+                        description: "Installed",
+                      },
+                      { path: "review", name: "review", description: "Review" },
+                    ],
+                  },
+                  diagnostics: [],
+                }),
+              installSkills: () =>
+                Effect.onInterrupt(Effect.never, () => Effect.die(new Error("apply stopped"))),
             },
           )}
           exit={() => {}}

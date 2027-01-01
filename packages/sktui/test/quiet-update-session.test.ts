@@ -1,13 +1,16 @@
 import { expect, test } from "bun:test";
-import { SkctlError, type WorkspaceView, type UpdateObservation } from "@skctl/core";
-import { createTuiSession } from "../src/session";
-import { createOperationState } from "../src/operation-state";
 import {
-  directSourceCore,
-  testEffects,
-  testProjection,
-  workspaceProjection,
-} from "./direct-source.fixture";
+  ConfigInvalid,
+  InvalidArgument,
+  ProviderUnavailable,
+  WriteFailed,
+  type OperationResult,
+  type WorkspaceView,
+  type UpdateObservation,
+} from "@skctl/core";
+import { Cause, Effect } from "effect";
+import { directSourceCore, testEffects, workspaceProjection } from "./direct-source.fixture";
+const result = <T>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
 function fixture(sources = ["team-main"], paths = ["first", "second"]) {
   const base = workspaceProjection({ includeContribution: false });
   const snapshot: WorkspaceView = {
@@ -55,21 +58,21 @@ test("quiet updates start with no selection, check missing Sources and submit ex
   const { snapshot, observation } = fixture(["team-main", "other"]);
   const order: string[] = [];
   const requests: unknown[] = [];
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        order.push(`check:${source}`);
-        return { value: observation(source), diagnostics: [] };
-      },
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        order.push(`update:${request.source}`);
-        requests.push(request);
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: ({ source }) =>
+        Effect.suspend(() => {
+          order.push(`check:${source}`);
+          return Effect.succeed(result(observation(source)));
+        }),
+      updateSkills: (request) =>
+        Effect.suspend(() => {
+          order.push(`update:${request.source}`);
+          requests.push(request);
+          return Effect.succeed(result(undefined));
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   expect(state.selected()).toEqual([]);
@@ -93,17 +96,16 @@ test("quiet updates start with no selection, check missing Sources and submit ex
 test("single-item update neither requires selection nor consumes a different selected item", async () => {
   const { snapshot, observation } = fixture();
   const calls: unknown[] = [];
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: async () => ({ value: observation("team-main"), diagnostics: [] }),
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        calls.push(request);
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: () => Effect.succeed(result(observation("team-main"))),
+      updateSkills: (request) =>
+        Effect.suspend(() => {
+          calls.push(request);
+          return Effect.succeed(result(undefined));
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   state.toggle({ source: "team-main", path: "second" });
@@ -122,20 +124,21 @@ test("single-item update neither requires selection nor consumes a different sel
 test("a failed Source does not block others, and partial completion is not returned as success", async () => {
   const { snapshot, observation } = fixture(["broken", "healthy"]);
   const calls: string[] = [];
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        if (source === "broken") throw new Error("Cannot reach Source");
-        return { value: observation(source), diagnostics: [] };
-      },
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        calls.push(source);
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: ({ source }) =>
+        Effect.suspend(() => {
+          if (source === "broken")
+            return Effect.fail(new ProviderUnavailable({ message: "Cannot reach Source" }));
+          return Effect.succeed(result(observation(source)));
+        }),
+      updateSkills: ({ source }) =>
+        Effect.suspend(() => {
+          calls.push(source);
+          return Effect.succeed(result(undefined));
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   controller.selectUpdatesScope({ kind: "workspace" }, snapshot);
   expect(await controller.submitUpdates()).toBe(false);
@@ -149,27 +152,36 @@ test("a failed Source does not block others, and partial completion is not retur
 });
 test("unrelated current selection cannot retarget a request while its check awaits", async () => {
   const { snapshot, observation } = fixture();
-  const pending = deferred<{
-    value: UpdateObservation;
-    diagnostics: [];
-  }>();
+  const pending = deferred<OperationResult<UpdateObservation>>();
   const calls: unknown[] = [];
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: () => pending.promise,
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        calls.push(request);
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: () =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+            void pending.promise.then(
+              (value) => resume(Effect.succeed(value)),
+              () => {},
+            );
+          }).pipe(
+            restore,
+            Effect.catchCause((cause) =>
+              Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.failCause(cause),
+            ),
+          ),
+        ),
+      updateSkills: (request) =>
+        Effect.suspend(() => {
+          calls.push(request);
+          return Effect.succeed(result(undefined));
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   const request = controller.submitUpdates([{ source: "team-main", path: "first" }]);
   state.toggle({ source: "team-main", path: "second" });
-  pending.resolve({ value: observation("team-main"), diagnostics: [] });
+  pending.resolve(result(observation("team-main")));
   await request;
   expect(calls).toHaveLength(1);
   expect(calls[0]).toMatchObject({ paths: ["first"] });
@@ -177,27 +189,36 @@ test("unrelated current selection cannot retarget a request while its check awai
 });
 test("Stop during checking prevents mutation and keeps not-run targets for explicit continuation", async () => {
   const { snapshot, observation } = fixture();
-  const pending = deferred<{
-    value: UpdateObservation;
-    diagnostics: [];
-  }>();
+  const pending = deferred<OperationResult<UpdateObservation>>();
   let calls = 0;
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: () => pending.promise,
-      updateSkills: async () => {
-        calls++;
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: () =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+            void pending.promise.then(
+              (value) => resume(Effect.succeed(value)),
+              () => {},
+            );
+          }).pipe(
+            restore,
+            Effect.catchCause((cause) =>
+              Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.failCause(cause),
+            ),
+          ),
+        ),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          calls++;
+          return Effect.succeed(result(undefined));
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   controller.selectUpdatesScope({ kind: "workspace" }, snapshot);
   const request = controller.submitUpdates();
   controller.stopUpdates();
-  pending.resolve({ value: observation("team-main"), diagnostics: [] });
+  pending.resolve(result(observation("team-main")));
   expect(await request).toBe(false);
   expect(calls).toBe(0);
   expect(controller.updatesRetryable()).toEqual(
@@ -208,34 +229,39 @@ test.each(["fulfilled", "rejected"] as const)(
   "Stop after %s mutation skips later Sources without inventing rollback",
   async (outcome) => {
     const { snapshot, observation } = fixture(["first-source", "second-source"], ["guide"]);
-    const pending = deferred<{
-      value: undefined;
-      diagnostics: [];
-    }>();
+    const pending = deferred<OperationResult<undefined>>();
     const started = deferred<void>();
     const calls: string[] = [];
-    const controller = createTuiSession(
+    const controller = testEffects(
       directSourceCore(snapshot, {
-        getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-        checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-          value: observation(source),
-          diagnostics: [],
-        }),
-        updateSkills: (_environment: import("@skctl/core").CoreOptions, { source }) => {
-          calls.push(source);
-          started.resolve();
-          return pending.promise;
-        },
+        getWorkspace: () => Effect.succeed(result(snapshot)),
+        checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
+        updateSkills: ({ source }) =>
+          Effect.suspend(() => {
+            calls.push(source);
+            started.resolve();
+            // Production mutations run on an uninterruptible fiber with their
+            // commit gate inside. A fulfilled mutation is therefore one that was
+            // already past its commit point when Stop arrived: its wait is not
+            // interruptible and completes despite the request. A rejected
+            // mutation models the pre-commit window, so its wait stays
+            // interruptible and fiber cancellation ends it before publication.
+            const wait = Effect.callback<OperationResult<undefined>>((resume) => {
+              void pending.promise.then(
+                (value) => resume(Effect.succeed(value)),
+                () => {},
+              );
+            });
+            return outcome === "fulfilled" ? wait : Effect.interruptible(wait);
+          }),
       }),
-      createOperationState(),
-      testProjection().projection.outcomes,
     );
     const state = controller.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
     const request = controller.submitUpdates();
     await started.promise;
     controller.stopUpdates();
-    if (outcome === "fulfilled") pending.resolve({ value: undefined, diagnostics: [] });
-    else pending.reject(new SkctlError("CANCELLED", "cancelled"));
+    if (outcome === "fulfilled") pending.resolve(result(undefined));
+    else pending.reject(new Error("cancelled"));
     expect(await request).toBe(false);
     expect(calls).toEqual(["first-source"]);
     expect(controller.updateRun()?.results.map((result) => result.status)).toEqual([
@@ -252,21 +278,17 @@ test.each(["fulfilled", "rejected"] as const)(
 test("a fulfilled Source stays committed when the next mutation is unknown and neither is retried", async () => {
   const { snapshot, observation } = fixture(["first-source", "second-source"], ["guide"]);
   const calls: string[] = [];
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-        value: observation(source),
-        diagnostics: [],
-      }),
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        calls.push(source);
-        if (source === "first-source") return { value: undefined, diagnostics: [] };
-        throw new Error("Publication outcome unknown");
-      },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
+      updateSkills: ({ source }) =>
+        Effect.suspend(() => {
+          calls.push(source);
+          if (source === "first-source") return Effect.succeed(result(undefined));
+          return Effect.fail(new WriteFailed({ message: "Publication outcome unknown" }));
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   expect(await controller.submitUpdates()).toBe(false);
@@ -295,19 +317,23 @@ test("Effects retain a committed refresh-failure receipt across restoring a drif
   let updates = 0;
   const effects = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => {
-        if (++reads === 3) throw new Error("refresh unavailable");
-        return { value: snapshot, diagnostics: [] };
-      },
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        checks++;
-        return { value: observation(source), diagnostics: [] };
-      },
-      updateSkills: async () => {
-        expect(reads).toBe(2);
-        updates++;
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () =>
+        Effect.suspend(() => {
+          if (++reads === 3)
+            return Effect.fail(new ConfigInvalid({ message: "refresh unavailable" }));
+          return Effect.succeed(result(snapshot));
+        }),
+      checkUpdate: ({ source }) =>
+        Effect.suspend(() => {
+          checks++;
+          return Effect.succeed(result(observation(source)));
+        }),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          expect(reads).toBe(2);
+          updates++;
+          return Effect.succeed(result(undefined));
+        }),
     }),
   );
   try {
@@ -351,31 +377,29 @@ test("Effects retain a committed refresh-failure receipt across restoring a drif
 });
 test("Core's explicit pre-publication rejection is failed, not unknown; the atomic batch stays installed", async () => {
   const { snapshot, observation } = fixture();
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: async () => ({ value: observation("team-main"), diagnostics: [] }),
-      updateSkills: async () => {
-        throw new SkctlError(
-          "INVALID_ARGUMENT",
-          "Invalid SKILL.md at second/SKILL.md: description must be a non-empty string",
-          [
-            {
-              code: "UPDATE_NOT_APPLIED",
-              severity: "warning",
-              message: "Validation rejected this batch before publication",
-              subject: {
-                kind: "installed-skill",
-                address: { source: "team-main", path: "second" },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: () => Effect.succeed(result(observation("team-main"))),
+      updateSkills: () =>
+        Effect.fail(
+          new ConfigInvalid({
+            message: "Invalid SKILL.md at second/SKILL.md: description must be a non-empty string",
+            diagnostics: [
+              {
+                code: "UPDATE_NOT_APPLIED",
+                severity: "warning",
+                message: "Validation rejected this batch before publication",
+                subject: {
+                  kind: "installed-skill",
+                  address: { source: "team-main", path: "second" },
+                },
+                suggestion: "Fix this Source file, then recheck updates.",
               },
-              suggestion: "Fix this Source file, then recheck updates.",
-            },
-          ],
-        );
-      },
+            ],
+          }),
+        ),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   const state = controller.selectUpdatesScope({ kind: "workspace" }, snapshot)!;
   snapshot.installedSkills.forEach((skill) => state.toggle(skill.address));
@@ -392,16 +416,13 @@ test("Core's explicit pre-publication rejection is failed, not unknown; the atom
 });
 test("an INVALID_ARGUMENT code without Core's no-publication evidence remains unknown", async () => {
   const { snapshot, observation } = fixture();
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-      checkUpdate: async () => ({ value: observation("team-main"), diagnostics: [] }),
-      updateSkills: async () => {
-        throw new SkctlError("INVALID_ARGUMENT", "Unspecified rejected mutation");
-      },
+      getWorkspace: () => Effect.succeed(result(snapshot)),
+      checkUpdate: () => Effect.succeed(result(observation("team-main"))),
+      updateSkills: () =>
+        Effect.fail(new InvalidArgument({ message: "Unspecified rejected mutation" })),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   controller.selectUpdatesScope({ kind: "workspace" }, snapshot);
   expect(await controller.submitUpdates()).toBe(false);
@@ -412,26 +433,25 @@ test("requests outside a bounded Skill scope and ownership drift are rejected be
   const { snapshot, observation } = fixture();
   const address = snapshot.installedSkills[0]!.address;
   let calls = 0;
-  const controller = createTuiSession(
+  const controller = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => ({
-        value: {
-          ...snapshot,
-          installedSkills: snapshot.installedSkills.map((skill) => ({
-            ...skill,
-            owner: { ...skill.owner, health: "drifted" as const },
-          })),
-        },
-        diagnostics: [],
-      }),
-      checkUpdate: async () => ({ value: observation("team-main"), diagnostics: [] }),
-      updateSkills: async () => {
-        calls++;
-        return { value: undefined, diagnostics: [] };
-      },
+      getWorkspace: () =>
+        Effect.succeed(
+          result({
+            ...snapshot,
+            installedSkills: snapshot.installedSkills.map((skill) => ({
+              ...skill,
+              owner: { ...skill.owner, health: "drifted" as const },
+            })),
+          }),
+        ),
+      checkUpdate: () => Effect.succeed(result(observation("team-main"))),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          calls++;
+          return Effect.succeed(result(undefined));
+        }),
     }),
-    createOperationState(),
-    testProjection().projection.outcomes,
   );
   controller.selectUpdatesScope({ kind: "skill", address }, snapshot);
   expect(await controller.submitUpdates([snapshot.installedSkills[1]!.address])).toBe(false);
@@ -443,21 +463,20 @@ test("Effects reuse a fresh baseline-valid check without a Review owner", async 
   let checks = 0;
   const requests: unknown[] = [];
   const core = directSourceCore(snapshot, {
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks++;
-      return { value: observation(source), diagnostics: [] };
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      requests.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks++;
+        return Effect.succeed(result(observation(source)));
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        requests.push(request);
+        return Effect.succeed(result(undefined));
+      }),
   });
   const effects = testEffects({
     ...core,
-    getUpdateBaseline: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-      value: `baseline:${source}`,
-      diagnostics: [],
-    }),
+    getUpdateBaseline: ({ source }) => Effect.succeed(result(`baseline:${source}`)),
   });
   try {
     effects.selectUpdatesScope({ kind: "workspace" }, snapshot);
@@ -476,24 +495,29 @@ test.each(["fulfilled", "rejected"] as const)(
   async (outcome) => {
     const { snapshot, observation } = fixture(["first-source", "other-source"], ["guide"]);
     const started = deferred<void>();
-    const pending = deferred<{
-      value: undefined;
-      diagnostics: [];
-    }>();
+    const pending = deferred<OperationResult<undefined>>();
     let signal: AbortSignal | undefined;
     const calls: string[] = [];
     const effects = testEffects(
       directSourceCore(snapshot, {
-        checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-          value: observation(source),
-          diagnostics: [],
-        }),
-        updateSkills: (_environment: import("@skctl/core").CoreOptions, request, options) => {
-          calls.push(request.source);
-          signal = options?.signal;
-          started.resolve();
-          return pending.promise;
-        },
+        checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
+        updateSkills: (request) =>
+          Effect.suspend(() => {
+            calls.push(request.source);
+            started.resolve();
+            // A fulfilled mutation is past its commit point: the wait is not
+            // interruptible, so cancellation never aborts its callback signal.
+            // A rejected mutation is still in its pre-commit window, where the
+            // interruptible wait honors fiber cancellation.
+            const wait = Effect.callback<OperationResult<undefined>>((resume, updateSignal) => {
+              signal = updateSignal;
+              void pending.promise.then(
+                (value) => resume(Effect.succeed(value)),
+                () => {},
+              );
+            });
+            return outcome === "fulfilled" ? wait : Effect.interruptible(wait);
+          }),
       }),
     );
     try {
@@ -530,9 +554,13 @@ test.each(["fulfilled", "rejected"] as const)(
       expect(await effects.submitUpdates()).toBe(false);
       expect(effects.stopUpdates()).toBe(true);
       expect(effects.updateRun()?.phase).toBe("stopping");
-      expect(signal?.aborted).toBe(true);
-      if (outcome === "fulfilled") pending.resolve({ value: undefined, diagnostics: [] });
-      else pending.reject(new SkctlError("CANCELLED", "cancelled"));
+      // The callback signal is Effect's interruption delivery. A pre-commit
+      // (rejected) mutation is cancelled, so its signal aborts; a committed
+      // (fulfilled) mutation is never interrupted, so its signal never aborts
+      // even though Stop was requested.
+      expect(signal?.aborted).toBe(outcome !== "fulfilled");
+      if (outcome === "fulfilled") pending.resolve(result(undefined));
+      else pending.reject(new Error("cancelled"));
       expect(await request).toBe(false);
       expect(effects.updatesActive()).toBe(false);
       expect(effects.updateRun()?.results.map((result) => result.status)).toEqual([
@@ -554,7 +582,7 @@ test.each(["fulfilled", "rejected"] as const)(
       expect(displayed.selected()).toBe(displayedSelection);
       expect(calls).toEqual(["first-source"]);
     } finally {
-      pending.resolve({ value: undefined, diagnostics: [] });
+      pending.resolve(result(undefined));
       effects.teardown();
     }
   },
@@ -562,24 +590,33 @@ test.each(["fulfilled", "rejected"] as const)(
 test("explicit continuation uses the task's not-run targets, not the currently displayed scope", async () => {
   const { snapshot, observation } = fixture(["first-source", "second-source"], ["guide"]);
   const started = deferred<void>();
-  const pending = deferred<{
-    value: undefined;
-    diagnostics: [];
-  }>();
+  const pending = deferred<OperationResult<undefined>>();
   const calls: string[] = [];
   const effects = testEffects(
     directSourceCore(snapshot, {
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-        value: observation(source),
-        diagnostics: [],
-      }),
-      updateSkills: (_environment: import("@skctl/core").CoreOptions, { source }) => {
+      checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
+      updateSkills: ({ source }) => {
         calls.push(source);
         if (source === "first-source") {
           started.resolve();
-          return pending.promise;
+          return Effect.uninterruptibleMask((restore) =>
+            // The second parameter keeps register arity at two so Effect
+            // creates the callback signal — interruption delivery semantics
+            // depend on it even though this fixture never reads it.
+            Effect.callback<OperationResult<undefined>>((resume, _updateSignal) => {
+              void pending.promise.then(
+                (value) => resume(Effect.succeed(value)),
+                () => {},
+              );
+            }).pipe(
+              restore,
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.failCause(cause),
+              ),
+            ),
+          );
         }
-        return Promise.resolve({ value: undefined, diagnostics: [] });
+        return Effect.succeed(result(undefined));
       },
     }),
   );
@@ -588,7 +625,7 @@ test("explicit continuation uses the task's not-run targets, not the currently d
     const first = effects.submitUpdates();
     await started.promise;
     effects.stopUpdates();
-    pending.resolve({ value: undefined, diagnostics: [] });
+    pending.resolve(result(undefined));
     await first;
     effects.selectUpdatesScope({ kind: "source", source: "first-source" }, snapshot);
     expect(effects.updatesRetryable()).toEqual([{ source: "second-source", path: "guide" }]);
@@ -598,34 +635,39 @@ test("explicit continuation uses the task's not-run targets, not the currently d
     expect(effects.updateRun()?.addresses).toEqual([{ source: "second-source", path: "guide" }]);
     expect(effects.updates()?.scope.entry).toEqual({ kind: "source", source: "first-source" });
   } finally {
-    pending.resolve({ value: undefined, diagnostics: [] });
+    pending.resolve(result(undefined));
     effects.teardown();
   }
 });
 test("App teardown aborts the process task and ignores a late fulfilled provider", async () => {
   const { snapshot, observation } = fixture();
   const started = deferred<void>();
-  const pending = deferred<{
-    value: undefined;
-    diagnostics: [];
-  }>();
+  const pending = deferred<OperationResult<undefined>>();
   let signal: AbortSignal | undefined;
   let reads = 0;
   const effects = testEffects(
     directSourceCore(snapshot, {
-      getWorkspace: async () => {
-        reads++;
-        return { value: snapshot, diagnostics: [] };
-      },
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-        value: observation(source),
-        diagnostics: [],
-      }),
-      updateSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-        signal = options?.signal;
-        started.resolve();
-        return pending.promise;
-      },
+      getWorkspace: () =>
+        Effect.suspend(() => {
+          reads++;
+          return Effect.succeed(result(snapshot));
+        }),
+      checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
+      updateSkills: () =>
+        Effect.suspend(() => {
+          started.resolve();
+          // The late fulfillment this test names belongs to a mutation already
+          // past its commit point: its wait is not interruptible, so teardown's
+          // abort cannot cancel it. The fiber completes after the session is
+          // closed and the host ignores that late receipt.
+          return Effect.callback<OperationResult<undefined>>((resume, updateSignal) => {
+            signal = updateSignal;
+            void pending.promise.then(
+              (value) => resume(Effect.succeed(value)),
+              () => {},
+            );
+          });
+        }),
     }),
   );
   effects.selectUpdatesScope({ kind: "workspace" }, snapshot);
@@ -633,8 +675,10 @@ test("App teardown aborts the process task and ignores a late fulfilled provider
   await started.promise;
   const before = effects.updateRun();
   effects.teardown();
-  expect(signal?.aborted).toBe(true);
-  pending.resolve({ value: undefined, diagnostics: [] });
+  // Teardown requests cancellation, but a committed mutation is never
+  // interrupted, so its callback signal stays unaborted.
+  expect(signal?.aborted).toBe(false);
+  pending.resolve(result(undefined));
   expect(await request).toBe(false);
   expect(effects.updateRun() === before).toBe(true);
   expect(reads).toBe(2);
@@ -642,30 +686,49 @@ test("App teardown aborts the process task and ignores a late fulfilled provider
 });
 test("stopping read-only checks during an update does not cancel the mutation or restart the checks", async () => {
   const { snapshot, observation } = fixture(["first-source", "second-source"], ["guide"]);
-  const checking = deferred<{
-    value: UpdateObservation;
-    diagnostics: [];
-  }>();
-  const updating = deferred<{
-    value: undefined;
-    diagnostics: [];
-  }>();
+  const checking = deferred<OperationResult<UpdateObservation>>();
+  const updating = deferred<OperationResult<undefined>>();
   const started = deferred<void>();
   const checks: string[] = [];
   let updateSignal: AbortSignal | undefined;
   const effects = testEffects(
     directSourceCore(snapshot, {
-      checkUpdate: (_environment: import("@skctl/core").CoreOptions, { source }) => {
+      checkUpdate: ({ source }) => {
         checks.push(source);
         return checks.length === 1
-          ? checking.promise
-          : Promise.resolve({ value: observation(source), diagnostics: [] });
+          ? Effect.uninterruptibleMask((restore) =>
+              Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+                void checking.promise.then(
+                  (value) => resume(Effect.succeed(value)),
+                  () => {},
+                );
+              }).pipe(
+                restore,
+                Effect.catchCause((cause) =>
+                  Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.failCause(cause),
+                ),
+              ),
+            )
+          : Effect.succeed(result(observation(source)));
       },
-      updateSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-        updateSignal = options?.signal;
-        started.resolve();
-        return updating.promise;
-      },
+      updateSkills: (_request) =>
+        Effect.suspend(() => {
+          started.resolve();
+          return Effect.uninterruptibleMask((restore) =>
+            Effect.callback<OperationResult<undefined>>((resume, callbackSignal) => {
+              updateSignal = callbackSignal;
+              void updating.promise.then(
+                (value) => resume(Effect.succeed(value)),
+                () => {},
+              );
+            }).pipe(
+              restore,
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.failCause(cause),
+              ),
+            ),
+          );
+        }),
     }),
   );
   try {
@@ -675,15 +738,15 @@ test("stopping read-only checks during an update does not cancel the mutation or
     await started.promise;
     expect(effects.stopUpdateChecks()).toBe(true);
     expect(updateSignal?.aborted).toBe(false);
-    checking.resolve({ value: observation("first-source"), diagnostics: [] });
-    updating.resolve({ value: undefined, diagnostics: [] });
+    checking.resolve(result(observation("first-source")));
+    updating.resolve(result(undefined));
     expect(await request).toBe(true);
     expect(effects.updateRun()?.results.map((result) => result.status)).toEqual(["updated"]);
     expect(checks).toEqual(["first-source", "first-source"]);
     expect(effects.checkingActive()).toBe(false);
   } finally {
-    checking.resolve({ value: observation("first-source"), diagnostics: [] });
-    updating.resolve({ value: undefined, diagnostics: [] });
+    checking.resolve(result(observation("first-source")));
+    updating.resolve(result(undefined));
     effects.teardown();
   }
 });

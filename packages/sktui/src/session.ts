@@ -1,7 +1,8 @@
 import type * as api from "@skctl/core";
-import { SkctlError } from "@skctl/core";
+import { ConfigConflict } from "@skctl/core";
 import { createSignal } from "solid-js";
-import * as v from "valibot";
+import { Effect, Exit, Schema } from "effect";
+import { CoreFailure, type CoreBoundary, type CoreServices } from "./core-runtime";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -116,25 +117,33 @@ export type IdentityApplyOutcome =
   | { readonly status: "stale"; readonly diagnostic: api.Diagnostic }
   | { readonly status: "uncertain"; readonly diagnostic: api.Diagnostic };
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const cancelled = (error: unknown) => error instanceof SkctlError && error.code === "CANCELLED";
+const cancelled = (error: unknown) => error instanceof CoreFailure && error.code === "CANCELLED";
 const diagnostic = (error: unknown): api.Diagnostic => ({
-  code: error instanceof SkctlError ? error.code : "INTERNAL",
+  code: error instanceof CoreFailure ? error.code : "INTERNAL",
   severity: "warning",
   message: message(error),
 });
 const addressKey = (address: UpdateAddress) => `${address.source}\0${address.path}`;
 const AUTO_CHECK_INTERVAL = 8 * 60 * 60 * 1000;
-const scheduleSchema = v.record(
-  v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/)),
-  v.pipe(v.number(), v.finite(), v.minValue(0)),
+const scheduleSchema = Schema.Record(
+  Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
 );
+
+/** Host directory identity for the schedule key hash; not a Core environment cache. */
+export interface TuiWorkspaceIdentity {
+  readonly cwd: string;
+  readonly project?: string;
+  readonly userConfigPath?: string;
+}
 
 /** App lifetime owns background checks and update tasks; routes retain only UI drafts. */
 export function createTuiSession(
   core: TuiCore,
   operation: OperationState,
   projection: ProjectionOutcomes,
-  environment: api.CoreOptions = { cwd: process.cwd() },
+  boundary: CoreBoundary,
+  identity: TuiWorkspaceIdentity = { cwd: process.cwd() },
 ) {
   let closed = false;
   let sequence = 0;
@@ -190,9 +199,9 @@ export function createTuiSession(
     return createHash("sha256")
       .update(
         JSON.stringify([
-          environment.cwd,
-          environment.project,
-          environment.userConfigPath,
+          identity.cwd,
+          identity.project,
+          identity.userConfigPath,
           source,
           binding?.kind,
           binding?.origin,
@@ -210,8 +219,11 @@ export function createTuiSession(
         if ((await lstat(schedulePath)).isSymbolicLink())
           throw new Error("Schedule file is a symlink");
         const entries: unknown = JSON.parse(await readFile(schedulePath, "utf8"));
-        if (!v.is(scheduleSchema, entries)) return;
-        for (const [key, value] of Object.entries(entries))
+        const decoded = Schema.decodeUnknownExit(scheduleSchema, { onExcessProperty: "error" })(
+          entries,
+        );
+        if (!Exit.isSuccess(decoded)) return;
+        for (const [key, value] of Object.entries(decoded.value))
           if (value <= Date.now() && !lastCheck.has(key)) lastCheck.set(key, value);
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT") && !closed)
@@ -274,9 +286,8 @@ export function createTuiSession(
           Date.now() - checkedAt < AUTO_CHECK_INTERVAL;
         if (request.mode === "auto" && recent) {
           observation = (
-            await core.checkUpdate(
-              environment,
-              { source: request.source, observation: "retained" },
+            await boundary.runCore(
+              core.checkUpdate({ source: request.source, observation: "retained" }),
               { signal },
             )
           ).value;
@@ -295,7 +306,7 @@ export function createTuiSession(
           lastCheck.set(scheduleIdentity, Date.now());
           saveSchedule();
           observation = (
-            await core.checkUpdate(environment, { source: request.source }, { signal })
+            await boundary.runCore(core.checkUpdate({ source: request.source }), { signal })
           ).value;
           if (closed || current.ignored) continue;
         }
@@ -428,7 +439,7 @@ export function createTuiSession(
     refreshController = controller;
     projection.loading();
     try {
-      const result = await core.getWorkspace(environment, { signal: controller.signal });
+      const result = await boundary.runCore(core.getWorkspace(), { signal: controller.signal });
       if (closed || refreshController !== controller) return undefined;
       applyProjection(result.value);
       return result;
@@ -474,10 +485,11 @@ export function createTuiSession(
       if (kind === "execute" && !closed) resumeChecks();
     }
   };
-  const execute = (
+  /** A completion past the commit point survives as a real receipt even under interruption. */
+  const execute = <A, E extends api.CoreDomainError, R extends CoreServices>(
     title: string,
     semanticOwner: ProjectionOwner,
-    body: (signal: AbortSignal) => Promise<unknown>,
+    mutation: Effect.Effect<A, E, R>,
     completed = `${title} complete`,
     consumeReview?: () => void,
   ) =>
@@ -485,7 +497,7 @@ export function createTuiSession(
       "execute",
       false,
       async ({ id, signal, active }) => {
-        await body(signal);
+        await boundary.runMutation(mutation, { signal });
         if (!active()) return false;
         const refreshed = await refresh();
         if (active()) {
@@ -496,10 +508,10 @@ export function createTuiSession(
       },
       { title, semanticOwner },
     );
-  const applyIdentity = (
+  const applyIdentity = <A, E extends api.CoreDomainError, R extends CoreServices>(
     title: string,
     semanticOwner: ProjectionOwner,
-    body: (signal: AbortSignal) => Promise<unknown>,
+    mutation: Effect.Effect<A, E, R>,
     consume: () => void,
     completed: string,
     reviewed = true,
@@ -509,12 +521,12 @@ export function createTuiSession(
       { status: "blocked" },
       async ({ id, signal, active }) => {
         try {
-          await body(signal);
+          await boundary.runMutation(mutation, { signal });
         } catch (error) {
           consume();
           const problem = diagnostic(error);
           if (active()) operation.settle(id, problem.message, problem);
-          return reviewed && error instanceof SkctlError && error.code === "CONFIG_CONFLICT"
+          return reviewed && error instanceof CoreFailure && error.code === "CONFIG_CONFLICT"
             ? { status: "stale", diagnostic: problem }
             : { status: "uncertain", diagnostic: problem };
         }
@@ -640,7 +652,7 @@ export function createTuiSession(
         let observation: api.UpdateObservation;
         let issue: UpdateIssue | undefined;
         try {
-          const snapshot = (await core.getWorkspace(environment, { signal })).value;
+          const snapshot = (await boundary.runCore(core.getWorkspace(), { signal })).value;
           if (closed || signal.aborted) break;
           const guard = updateSubmission(scope, targets, snapshot);
           if ("reason" in guard) {
@@ -661,14 +673,15 @@ export function createTuiSession(
               ? group.observation
               : undefined;
           if (reviewed) {
-            const baseline = (await core.getUpdateBaseline(environment, { source }, { signal }))
-              .value;
+            const baseline = (
+              await boundary.runCore(core.getUpdateBaseline({ source }), { signal })
+            ).value;
             if (closed || signal.aborted) break;
             if (baseline !== reviewed.baseline) reviewed = undefined;
           }
           if (!reviewed) state.setStatus(source, "checking");
           observation =
-            reviewed ?? (await core.checkUpdate(environment, { source }, { signal })).value;
+            reviewed ?? (await boundary.runCore(core.checkUpdate({ source }), { signal })).value;
           if (closed || signal.aborted) break;
           if (observation.source !== source) throw new Error("Check returned a different Source");
           if (observation.refreshError) {
@@ -683,7 +696,7 @@ export function createTuiSession(
             throw new Error(observation.refreshError);
           }
           state.observe(observation, observation.observedAt ?? Date.now());
-          const fresh = (await core.getWorkspace(environment, { signal })).value;
+          const fresh = (await boundary.runCore(core.getWorkspace(), { signal })).value;
           if (closed || signal.aborted) break;
           const checked = updateSubmission(scope, targets, fresh);
           if ("reason" in checked) {
@@ -744,14 +757,13 @@ export function createTuiSession(
         patchRun({ phase: "updating", source });
         state.setStatus(source, "updating");
         try {
-          await core.updateSkills(
-            environment,
-            {
+          await boundary.runMutation(
+            core.updateSkills({
               source,
               paths: paths.map((address) => address.path),
               ...(observation.kind === "local" ? {} : { exactRevision: observation.exactRevision }),
               expectedBaseline: observation.baseline,
-            },
+            }),
             { signal },
           );
           if (closed) return false;
@@ -760,7 +772,7 @@ export function createTuiSession(
           state.setResult(source, "succeeded");
           if (signal.aborted) break;
           try {
-            const snapshot = (await core.getWorkspace(environment, { signal })).value;
+            const snapshot = (await boundary.runCore(core.getWorkspace(), { signal })).value;
             if (closed) return false;
             state.reconcileCurrentScope(buildUpdateScope(snapshot, scope.entry));
             applyProjection(snapshot);
@@ -774,7 +786,7 @@ export function createTuiSession(
         } catch (error) {
           if (closed) return false;
           const notApplied =
-            error instanceof SkctlError &&
+            error instanceof CoreFailure &&
             error.diagnostics.find((item) => {
               const subject = item.subject;
               return (
@@ -835,13 +847,12 @@ export function createTuiSession(
     return withForeground("preview", undefined, async ({ id, signal, active }) => {
       liveReview = undefined;
       operation.clearProblem();
-      const { value: impact } = await core.previewSourceRemoval(
-        environment,
-        {
+      const { value: impact } = await boundary.runCore(
+        core.previewSourceRemoval({
           source: stable.source,
           level: stable.owner.level,
           expectedOwner: stable.owner,
-        },
+        }),
         { signal },
       );
       if (!active()) return undefined;
@@ -853,7 +864,7 @@ export function createTuiSession(
         impact.owner.file !== stable.owner.file ||
         impact.owner.pointer !== stable.owner.pointer
       )
-        throw new SkctlError(
+        throw new CoreFailure(
           "TRANSACTION_CONFLICT",
           "Source removal preview no longer matches the selected declaration",
         );
@@ -866,16 +877,11 @@ export function createTuiSession(
     return execute(
       "Removing Source",
       { kind: "source", id: reviewed.intent.source },
-      (signal) =>
-        core.removeSource(
-          environment,
-          {
-            source: reviewed.intent.source,
-            level: reviewed.intent.owner.level,
-            expectedOwner: reviewed.intent.owner,
-          },
-          { signal },
-        ),
+      core.removeSource({
+        source: reviewed.intent.source,
+        level: reviewed.intent.owner.level,
+        expectedOwner: reviewed.intent.owner,
+      }),
       "Source removed",
       () => {
         liveReview = undefined;
@@ -888,14 +894,12 @@ export function createTuiSession(
       "observe",
       undefined,
       async ({ id, signal, active }) => {
-        const result = await core.discoverSkills(
-          environment,
-          { source: stable.source },
-          { signal },
-        );
+        const result = await boundary.runCore(core.discoverSkills({ source: stable.source }), {
+          signal,
+        });
         if (!active()) return undefined;
         if (result.value.source !== stable.source)
-          throw new SkctlError(
+          throw new CoreFailure(
             "TRANSACTION_CONFLICT",
             "Observed Source no longer matches the selected Source",
           );
@@ -917,16 +921,11 @@ export function createTuiSession(
     return execute(
       "Installing Skills",
       { kind: "source", id: reviewed.intent.source },
-      (signal) =>
-        core.installSkills(
-          environment,
-          {
-            source: reviewed.observation.source,
-            paths: [...paths],
-            exactRevision: reviewed.observation.exactRevision,
-          },
-          { signal },
-        ),
+      core.installSkills({
+        source: reviewed.observation.source,
+        paths: [...paths],
+        exactRevision: reviewed.observation.exactRevision,
+      }),
       `Installed ${paths.length} ${paths.length === 1 ? "Skill" : "Skills"} from ${reviewed.observation.source}`,
       () => {
         liveDiscovery = undefined;
@@ -953,7 +952,10 @@ export function createTuiSession(
     ) {
       operation.report(
         diagnostic(
-          new SkctlError("INVALID_ARGUMENT", "Replacement Skill path must be Source-root-relative"),
+          new CoreFailure(
+            "INVALID_ARGUMENT",
+            "Replacement Skill path must be Source-root-relative",
+          ),
         ),
       );
       return Promise.resolve(undefined);
@@ -962,9 +964,8 @@ export function createTuiSession(
     return withForeground("preview", undefined, async ({ id, signal, active }) => {
       liveInstalledReview = undefined;
       if (stable.kind === "uninstall") {
-        const { value: impact } = await core.previewUninstall(
-          environment,
-          { source: stable.address.source, paths: [stable.address.path] },
+        const { value: impact } = await boundary.runCore(
+          core.previewUninstall({ source: stable.address.source, paths: [stable.address.path] }),
           { signal },
         );
         if (!active()) return undefined;
@@ -973,15 +974,18 @@ export function createTuiSession(
           impact.installed.length !== 1 ||
           addressKey(impact.installed[0]!) !== addressKey(stable.address)
         )
-          throw new SkctlError(
+          throw new CoreFailure(
             "TRANSACTION_CONFLICT",
             "Uninstall preview no longer matches the selected structural address",
           );
         liveInstalledReview = { kind: "uninstall", id, address: stable.address, impact };
       } else {
-        const { value: impact } = await core.previewRebind(
-          environment,
-          { ...stable.address, owner: stable.owner, ownerPath: stable.ownerPath },
+        const { value: impact } = await boundary.runCore(
+          core.previewRebind({
+            ...stable.address,
+            owner: stable.owner,
+            ownerPath: stable.ownerPath,
+          }),
           { signal },
         );
         if (!active()) return undefined;
@@ -991,7 +995,7 @@ export function createTuiSession(
           impact.owner !== stable.owner ||
           impact.ownerPath !== stable.ownerPath
         )
-          throw new SkctlError(
+          throw new CoreFailure(
             "TRANSACTION_CONFLICT",
             "Rebind preview no longer matches the selected structural address",
           );
@@ -1013,17 +1017,12 @@ export function createTuiSession(
     return applyIdentity(
       "Rebinding Skill",
       { kind: "installed-skill", address: reviewed.address },
-      (signal) =>
-        core.rebindSkill(
-          environment,
-          {
-            ...reviewed.address,
-            owner: reviewed.owner,
-            ownerPath: reviewed.ownerPath,
-            reviewedImpact: reviewed.impact,
-          },
-          { signal },
-        ),
+      core.rebindSkill({
+        ...reviewed.address,
+        owner: reviewed.owner,
+        ownerPath: reviewed.ownerPath,
+        reviewedImpact: reviewed.impact,
+      }),
       () => {
         if (liveInstalledReview === reviewed) liveInstalledReview = undefined;
       },
@@ -1037,12 +1036,7 @@ export function createTuiSession(
     return execute(
       "Uninstalling Skill",
       { kind: "installed-skill", address: reviewed.address },
-      (signal) =>
-        core.uninstallSkills(
-          environment,
-          { source: reviewed.address.source, paths: [reviewed.address.path] },
-          { signal },
-        ),
+      core.uninstallSkills({ source: reviewed.address.source, paths: [reviewed.address.path] }),
       "Skill uninstalled",
       () => {
         liveInstalledReview = undefined;
@@ -1058,7 +1052,7 @@ export function createTuiSession(
       undefined,
       async ({ id, signal, active }) => {
         liveCollection = undefined;
-        const result = await previewCollection(core, stable, id, signal, environment);
+        const result = await boundary.runCore(previewCollection(core, stable, id), { signal });
         if (!active()) return undefined;
         liveCollection = result;
         return result;
@@ -1085,78 +1079,63 @@ export function createTuiSession(
             kind: "collection",
             id: intent.kind === "collection-import" ? intent.into : intent.collection,
           };
-    return execute(
-      "Updating Collection",
-      semanticOwner,
-      async (signal) => {
-        if (reviewed.kind === "collection-create") {
-          const { kind: _, ...request } = reviewed;
-          await core.createCollection(environment, request, { signal });
-        } else
-          switch (reviewed.kind) {
-            case "add-to-collection": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.addMember(environment, request, { signal });
-              break;
-            }
-            case "membership-removal": {
-              const { intent, impact } = reviewed;
-              const level =
-                intent.level ??
-                intent.expectedOwner?.level ??
-                (impact.decision.kind === "direct" ? impact.decision.owner.level : undefined);
-              if (!level)
-                throw new SkctlError("CONFIG_CONFLICT", "Membership owner is no longer available");
-              const { kind: _, ...request } = intent;
-              await core.removeMember(environment, { ...request, level }, { signal });
-              break;
-            }
-            case "membership-batch": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.editMembers(
-                environment,
-                { ...request, reviewedAffected: reviewed.impact.affected },
-                { signal },
-              );
-              break;
-            }
-            case "collection-import": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.importMembers(environment, request, { signal });
-              break;
-            }
-            case "reference-add": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.addReference(environment, request, { signal });
-              break;
-            }
-            case "reference-remove": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.removeReference(environment, request, { signal });
-              break;
-            }
-            case "link-change": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.setLink(environment, request, { signal });
-              break;
-            }
-            case "collection-use": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.setUse(environment, request, { signal });
-              break;
-            }
-            case "collection-removal": {
-              const { kind: _, ...request } = reviewed.intent;
-              await core.removeCollection(environment, request, { signal });
-              break;
-            }
-          }
-      },
-      "Collection updated",
-      () => {
-        liveCollection = undefined;
-      },
-    );
+    const mutation = (() => {
+      if (reviewed.kind === "collection-create") {
+        const { kind: _, ...request } = reviewed;
+        return core.createCollection(request);
+      }
+      switch (reviewed.kind) {
+        case "add-to-collection": {
+          const { kind: _, ...request } = reviewed.intent;
+          return core.addMember(request);
+        }
+        case "membership-removal": {
+          const { intent, impact } = reviewed;
+          const level =
+            intent.level ??
+            intent.expectedOwner?.level ??
+            (impact.decision.kind === "direct" ? impact.decision.owner.level : undefined);
+          if (!level)
+            return Effect.fail(
+              new ConfigConflict({ message: "Membership owner is no longer available" }),
+            );
+          const { kind: _, ...request } = intent;
+          return core.removeMember({ ...request, level });
+        }
+        case "membership-batch": {
+          const { kind: _, ...request } = reviewed.intent;
+          return core.editMembers({ ...request, reviewedAffected: reviewed.impact.affected });
+        }
+        case "collection-import": {
+          const { kind: _, ...request } = reviewed.intent;
+          return core.importMembers(request);
+        }
+        case "reference-add": {
+          const { kind: _, ...request } = reviewed.intent;
+          return core.addReference(request);
+        }
+        case "reference-remove": {
+          const { kind: _, ...request } = reviewed.intent;
+          return core.removeReference(request);
+        }
+        case "link-change": {
+          const { kind: _, ...request } = reviewed.intent;
+          return core.setLink(request);
+        }
+        case "collection-use": {
+          const { kind: _, ...request } = reviewed.intent;
+          // Core alone revalidates the review evidence against a fresh capture.
+          return core.setUse({ ...request, reviewedImpact: reviewed.impact });
+        }
+        case "collection-removal": {
+          const { kind: _, ...request } = reviewed.intent;
+          return core.removeCollection(request);
+        }
+      }
+    })();
+    return execute("Updating Collection", semanticOwner, mutation, "Collection updated", () => {
+      liveCollection = undefined;
+    });
   };
   const applyCollectionRename = (reviewed: CollectionReview): Promise<IdentityApplyOutcome> => {
     if (
@@ -1168,16 +1147,11 @@ export function createTuiSession(
     return applyIdentity(
       "Renaming Collection",
       { kind: "collection", id: reviewed.intent.collection },
-      (signal) =>
-        core.renameCollection(
-          environment,
-          {
-            collection: reviewed.intent.collection,
-            target: reviewed.intent.target,
-            reviewedImpact: reviewed.impact,
-          },
-          { signal },
-        ),
+      core.renameCollection({
+        collection: reviewed.intent.collection,
+        target: reviewed.intent.target,
+        reviewedImpact: reviewed.impact,
+      }),
       () => {
         if (liveCollection === reviewed) liveCollection = undefined;
       },
@@ -1202,7 +1176,7 @@ export function createTuiSession(
       execute(
         "Saving Collection content",
         { kind: "collection", id: request.collection },
-        (signal) => core.setCollectionContent(environment, request, { signal }),
+        core.setCollectionContent(request),
       ),
     selectUpdatesScope,
     restoreUpdatesScope: (state: UpdatesState, snapshot?: api.WorkspaceView) => {
@@ -1313,7 +1287,7 @@ export function createTuiSession(
         "observe",
         undefined,
         async ({ signal, active }) => {
-          const result = await core.observeConfigSource(environment, { id }, { signal });
+          const result = await boundary.runCore(core.observeConfigSource({ id }), { signal });
           return active() ? result.value : undefined;
         },
         undefined,
@@ -1336,55 +1310,53 @@ export function createTuiSession(
           if (request.kind === "adopt") {
             const exactRevision = request.observation.exactRevision;
             if (!exactRevision)
-              throw new SkctlError(
+              throw new CoreFailure(
                 "INVALID_ARGUMENT",
                 "Config Source observation lacks an exact revision",
               );
-            result = await core.previewConfigAdoption(
-              environment,
-              { id: request.id, exactRevision, observation: request.observation },
+            result = await boundary.runCore(
+              core.previewConfigAdoption({
+                id: request.id,
+                exactRevision,
+                observation: request.observation,
+              }),
               { signal },
             );
           } else
             result =
               request.kind === "forget"
-                ? await core.previewConfigForget(environment, { id: request.id }, { signal })
-                : await core.previewConfigRemoval(environment, { id: request.id }, { signal });
+                ? await boundary.runCore(core.previewConfigForget({ id: request.id }), { signal })
+                : await boundary.runCore(core.previewConfigRemoval({ id: request.id }), { signal });
           return active() ? result.value : undefined;
         },
         undefined,
         false,
       ),
     adoptConfig: (id: string, exactRevision: string, observation: api.ConfigSourceObservation) =>
-      execute("Adopting Config Source", { kind: "config-source", id }, (signal) =>
-        core.adoptConfigSource(environment, { id, exactRevision, observation }, { signal }),
+      execute(
+        "Adopting Config Source",
+        { kind: "config-source", id },
+        core.adoptConfigSource({ id, exactRevision, observation }),
       ),
     forgetConfig: (id: string) =>
-      execute("Forgetting Config Source", { kind: "config-source", id }, (signal) =>
-        core.forgetConfig(environment, { id }, { signal }),
-      ),
+      execute("Forgetting Config Source", { kind: "config-source", id }, core.forgetConfig({ id })),
     removeConfig: (id: string) =>
-      execute("Removing Config Source", { kind: "config-source", id }, (signal) =>
-        core.removeConfig(environment, { id }, { signal }),
-      ),
+      execute("Removing Config Source", { kind: "config-source", id }, core.removeConfig({ id })),
     registerSource: (
       registration: { readonly kind: "source" | "config-source" } & api.RegisterSourceRequest,
-    ) =>
-      execute(
-        registration.kind === "source" ? "Registering Source" : "Registering Config Source",
-        { kind: registration.kind === "source" ? "source" : "config-source", id: registration.id },
-        (signal) => {
-          const { kind, ...request } = registration;
-          return kind === "source"
-            ? core.registerSource(environment, request, { signal })
-            : core.registerConfigSource(environment, request, { signal });
-        },
-      ),
+    ) => {
+      const { kind, ...request } = registration;
+      return execute(
+        kind === "source" ? "Registering Source" : "Registering Config Source",
+        { kind: kind === "source" ? "source" : "config-source", id: registration.id },
+        kind === "source" ? core.registerSource(request) : core.registerConfigSource(request),
+      );
+    },
     registerReplacementSource: (request: api.RegisterSourceRequest) =>
       applyIdentity(
         "Registering replacement Source",
         { kind: "source", id: request.id },
-        (signal) => core.registerSource(environment, request, { signal }),
+        core.registerSource(request),
         () => {},
         "Replacement Source registered",
         false,

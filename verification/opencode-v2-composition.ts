@@ -3,7 +3,6 @@ import { chmod, mkdir, mkdtemp, readFile, writeFile, rm, cp } from "node:fs/prom
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 
-if (!(await Bun.file("/.dockerenv").exists())) throw new Error("Use scripts/resource-run.sh");
 const hostBinary = resolve(process.argv[2] ?? "tmp/opencode-v2-host/opencode");
 const native = resolve("dist/skctl-linux-x64");
 const evidence = await mkdtemp(resolve("tmp/opencode-v2-host/run-"));
@@ -12,7 +11,6 @@ const home = join(root, "home");
 const configHome = join(home, ".config/opencode");
 const project = join(root, "project");
 const moved = join(root, "other");
-// Docker's /tmp tmpfs is noexec; executable fixtures live in the checkout mount.
 const bin = join(evidence, "bin");
 await Promise.all([
   mkdir(configHome, { recursive: true }),

@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 import {
   BoxRenderable,
   MarkdownRenderable,
@@ -40,11 +42,13 @@ async function mount(width = 120, height = 40) {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment, { address }) => {
-            loads.push(address.path);
-            return address.path === "reference" ? readerSecondContent : content;
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              loads.push(address.path);
+              return Effect.succeed(address.path === "reference" ? readerSecondContent : content);
+            }),
         })}
         exit={() => {}}
       />
@@ -90,7 +94,7 @@ test("Installed inventory keeps names primary, exposes problems in Details, and 
     })),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -126,6 +130,7 @@ test.each([120, 79])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore({
             ...base,
             installedSkills: [
@@ -337,9 +342,14 @@ test("Source workspace returns from Reader to the exact installed Skill and Sour
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment, { address }) =>
-            address.path === readerSecondAddress.path ? readerSecondContent : readerContent,
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() =>
+              Effect.succeed(
+                address.path === readerSecondAddress.path ? readerSecondContent : readerContent,
+              ),
+            ),
         })}
         exit={() => {}}
       />
@@ -389,7 +399,13 @@ test.each([120, 80])(
   "empty Source opens its detail surface and restores its browser at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(workspaceProjection())}
+          exit={() => {}}
+        />
+      ),
       { width, height: 40 },
     );
     try {

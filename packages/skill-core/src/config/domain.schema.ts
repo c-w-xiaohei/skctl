@@ -1,39 +1,40 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import { configDeclarationOwnerSchema as owner } from "./schema";
 import { skillAddressSchema, sourceBindingSchema } from "../source/schema";
 import { sourceBindingViewSchema } from "../source/domain.schema";
 import { impactBlockerSchema } from "../collection/domain.schema";
 
-const collections = v.pipe(v.array(v.object({ id: v.string(), owner })), v.readonly());
-export const configSourceViewSchema = v.object({
-  id: v.string(),
+const collections = Schema.Array(Schema.Struct({ id: Schema.String, owner }));
+export const configSourceViewSchema = Schema.Struct({
+  id: Schema.String,
   owner,
   binding: sourceBindingSchema,
-  adoption: v.variant("status", [
-    v.object({ status: v.literal("live") }),
-    v.object({ status: v.literal("not-adopted") }),
-    v.object({ status: v.literal("adopted"), commit: v.string() }),
+  adoption: Schema.Union([
+    Schema.Struct({ status: Schema.Literal("live") }),
+    Schema.Struct({ status: Schema.Literal("not-adopted") }),
+    Schema.Struct({ status: Schema.Literal("adopted"), commit: Schema.String }),
   ]),
-  contributed: v.object({
-    sources: v.pipe(v.array(sourceBindingViewSchema), v.readonly()),
+  contributed: Schema.Struct({
+    sources: Schema.Array(sourceBindingViewSchema),
     collections,
   }),
 });
-export const configSourceContributionImpactSchema = v.object({
-  sources: v.pipe(
-    v.array(
-      v.object({
-        id: v.string(),
-        owner,
-        binding: v.pick(sourceBindingViewSchema, ["kind", "origin", "root", "ref"]),
-      }),
-    ),
-    v.readonly(),
+const contributionBinding = sourceBindingViewSchema.mapFields((fields) => {
+  const { kind, origin, root, ref } = fields;
+  return { kind, origin, root, ref };
+});
+export const configSourceContributionImpactSchema = Schema.Struct({
+  sources: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      owner,
+      binding: contributionBinding,
+    }),
   ),
   collections,
 });
-const sources = configSourceContributionImpactSchema.entries.sources;
-export const configSourceDeltaImpactSchema = v.object({
+const sources = configSourceContributionImpactSchema.fields.sources;
+export const configSourceDeltaImpactSchema = Schema.Struct({
   addedSources: sources,
   changedSources: sources,
   removedSources: sources,
@@ -41,29 +42,36 @@ export const configSourceDeltaImpactSchema = v.object({
   changedCollections: collections,
   removedCollections: collections,
 });
-export const configSourceImpactSchema = v.object({
-  kind: v.picklist(["config-source-adopt", "config-source-forget", "config-source-removal"]),
-  id: v.string(),
+export const configSourceImpactSchema = Schema.Struct({
+  kind: Schema.Literals(["config-source-adopt", "config-source-forget", "config-source-removal"]),
+  id: Schema.String,
   owner,
   binding: sourceBindingSchema,
-  currentAppliedCommit: v.optional(v.string()),
-  exactRevision: v.optional(v.string()),
-  declarationRetained: v.boolean(),
+  currentAppliedCommit: Schema.optionalKey(Schema.String),
+  exactRevision: Schema.optionalKey(Schema.String),
+  declarationRetained: Schema.Boolean,
   contributions: configSourceContributionImpactSchema,
   delta: configSourceDeltaImpactSchema,
-  affectedInstalled: v.pipe(v.array(skillAddressSchema), v.readonly()),
-  disappearingSelectors: v.pipe(v.array(v.string()), v.readonly()),
-  blockers: v.pipe(v.array(impactBlockerSchema), v.readonly()),
-  allowed: v.boolean(),
+  affectedInstalled: Schema.Array(skillAddressSchema),
+  disappearingSelectors: Schema.Array(Schema.String),
+  blockers: Schema.Array(impactBlockerSchema),
+  allowed: Schema.Boolean,
 });
-export const configSourceObservationSchema = v.object({
-  id: v.string(),
-  kind: sourceBindingViewSchema.entries.kind,
-  exactRevision: v.optional(v.string()),
+export const configSourceObservationSchema = Schema.Struct({
+  id: Schema.String,
+  kind: sourceBindingViewSchema.fields.kind,
+  exactRevision: Schema.optionalKey(Schema.String),
   contributions: configSourceContributionImpactSchema,
 });
-export const adoptConfigRequestSchema = v.object({
-  id: v.string(),
-  exactRevision: v.string(),
-  observation: v.optional(configSourceObservationSchema),
+export const adoptConfigRequestSchema = Schema.Struct({
+  id: Schema.String,
+  exactRevision: Schema.String,
+  observation: Schema.optional(configSourceObservationSchema),
 });
+
+export type ConfigSourceView = typeof configSourceViewSchema.Type;
+export type ConfigSourceContributionImpact = typeof configSourceContributionImpactSchema.Type;
+export type ConfigSourceDeltaImpact = typeof configSourceDeltaImpactSchema.Type;
+export type ConfigSourceImpact = typeof configSourceImpactSchema.Type;
+export type ConfigSourceObservation = typeof configSourceObservationSchema.Type;
+export type AdoptConfigRequest = typeof adoptConfigRequestSchema.Type;

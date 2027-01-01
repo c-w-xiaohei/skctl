@@ -11,13 +11,16 @@ import { createCommandRegistry } from "../src/commands";
 import { enterLive, focusLive } from "./reader-test-controls";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerProjection } from "./installed-reader.fixture";
 import { openMainPage } from "./main-page-controls";
 import { openSettingsCategory } from "./settings-test-controls";
 
 test("Settings exposes user preferences outside declaration Scope", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 100, height: 24 },
   );
   try {
@@ -68,9 +71,10 @@ test("Interface displays a saved width loaded after the form mounts", async () =
 test("Interface saves a previewed width and Cancel restores the saved preference", async () => {
   const directory = await mkdtemp(join(tmpdir(), "sktui-interface-"));
   const file = join(directory, "preferences.json");
+  let preferences!: ReturnType<typeof createPreferences>;
   const setup = await testRender(
     () => {
-      const preferences = createPreferences(file);
+      preferences = createPreferences(file);
       const commands = createCommandRegistry(() => []);
       return (
         <InterfaceSettings
@@ -97,7 +101,19 @@ test("Interface saves a previewed width and Cancel restores the saved preference
     await setup.flush();
     expect(setup.captureCharFrame()).toContain("52");
     await enterLive(setup, "interface-save");
-    await setup.waitFor(async () => Bun.file(file).exists());
+    // The persisted write is external IO that never schedules a render. The
+    // settled state that matters is not the file alone: while saving() holds,
+    // the action controls stay disabled and refuse focus, so the wait covers
+    // the full save completion — file written, saved value applied, saving
+    // released — before the Reset/Cancel journey continues. Wait for the real
+    // completion: Bun.sleep yields the event loop so the write actually
+    // progresses, and the loop runs until the condition truly holds — never a
+    // frame or iteration budget. A save that never completes is bounded by
+    // the test's own timeout.
+    while (
+      !((await Bun.file(file).exists()) && preferences.saved() === 52 && !preferences.saving())
+    )
+      await Bun.sleep(5);
     expect(JSON.parse(await readFile(file, "utf8")).browserWidthColumns).toBe(52);
     await enterLive(setup, "interface-reset");
     await enterLive(setup, "interface-cancel");
@@ -114,7 +130,9 @@ test("App Interface reaches Save by Tab and persists the preview without changin
   const previous = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = directory;
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 100, height: 24 },
   );
   try {

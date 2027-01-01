@@ -1,15 +1,18 @@
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerContent, readerProjection } from "./installed-reader.fixture";
 import { enterLive, openAllInstalledSkills, parsedEnter } from "./reader-test-controls";
 test("RENDER native Raw Reader exposes mouse-dragged selected text through the renderer", async () => {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />

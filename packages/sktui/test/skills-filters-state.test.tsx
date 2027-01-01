@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { InputRenderable, Renderable, SelectRenderable, type BaseRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import type { WorkspaceView } from "@skctl/core";
 import { skillAddressKey } from "@skctl/core";
 import type { TuiCore } from "../src/session";
@@ -10,11 +11,13 @@ import { directSourceCore } from "./direct-source.fixture";
 import {
   enterInstalledAddress,
   enterLive,
+  focusLive,
   openInstallation,
   openAllInstalledSkills,
   selectedReaderTab,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerContent, readerProjection } from "./installed-reader.fixture";
 type Setup = Awaited<ReturnType<typeof testRender>>;
 function projection(): WorkspaceView {
@@ -82,6 +85,15 @@ function projection(): WorkspaceView {
       },
     ],
   };
+}
+function visibleChain(target: BaseRenderable | null | undefined): boolean {
+  let visible = !!target;
+  let node = target;
+  while (node) {
+    visible &&= node.visible;
+    node = node.parent;
+  }
+  return visible;
 }
 async function key(setup: Setup, name: string, shift = false) {
   if (name === "ENTER") setup.mockInput.pressEnter();
@@ -159,7 +171,7 @@ async function query(setup: Setup, value: string) {
 }
 test("STATE-012 RENDER Skills compose query and dimensions, clear one physically, then clear all", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -190,7 +202,7 @@ test("STATE-012 RENDER Skills compose query and dimensions, clear one physically
 });
 test("STATE-012 RENDER Skills toolbar discloses the active filter count", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -227,14 +239,13 @@ test("STATE-004 RENDER empty filtering clears action context and destination ret
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => {
-            loads.push(address.path);
-            return readerContent;
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              loads.push(address.path);
+              return Effect.succeed(readerContent);
+            }),
         })}
         exit={() => {}}
       />
@@ -309,45 +320,49 @@ const refreshedProblemsTest = async () => {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(current, {
-          getWorkspace: async () => ({ value: current, diagnostics: [] }),
-          getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-          checkUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            checkedSources.push(request.source);
-            return {
-              value: {
-                source: request.source,
-                kind: "github",
-                changed: [{ path: "guide", name: "guide", description: "Refresh guide" }],
-                added: [],
-                removed: [],
-                unchanged: [],
-                baseline: "baseline:test",
-                exactRevision: "a".repeat(40),
-              },
-              diagnostics: [],
-            };
-          },
-          updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            updates.push(request);
-            current = refreshed;
-            return { value: undefined, diagnostics: [] };
-          },
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => {
-            loads.push(address.path);
-            return address.path === "reference"
-              ? {
-                  ...readerContent,
-                  address,
-                  name: "reference",
-                  rawText: "---\ntitle: Reference\n---\n# Reference\n",
-                  markdownText: "# Reference\n",
-                }
-              : readerContent;
-          },
+          getWorkspace: () =>
+            Effect.suspend(() => Effect.succeed({ value: current, diagnostics: [] })),
+          getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+          checkUpdate: (request) =>
+            Effect.suspend(() => {
+              checkedSources.push(request.source);
+              return Effect.succeed({
+                value: {
+                  source: request.source,
+                  kind: "github" as const,
+                  changed: [{ path: "guide", name: "guide", description: "Refresh guide" }],
+                  added: [],
+                  removed: [],
+                  unchanged: [],
+                  baseline: "baseline:test",
+                  exactRevision: "a".repeat(40),
+                },
+                diagnostics: [],
+              });
+            }),
+          updateSkills: (request) =>
+            Effect.suspend(() => {
+              updates.push(request);
+              current = refreshed;
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              loads.push(address.path);
+              return Effect.succeed(
+                address.path === "reference"
+                  ? {
+                      ...readerContent,
+                      address,
+                      name: "reference",
+                      rawText: "---\ntitle: Reference\n---\n# Reference\n",
+                      markdownText: "# Reference\n",
+                    }
+                  : readerContent,
+              );
+            }),
         })}
         exit={() => {}}
       />
@@ -410,7 +425,7 @@ const refreshedProblemsTest = async () => {
 };
 test("STATE-005 RENDER resize retains filters and never leaves unmounted clear focus", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -469,47 +484,53 @@ test("STATE-012 RENDER local filtering makes no workspace, provider, or manageme
     remove: 0,
   };
   const core: TuiCore = directSourceCore(projection(), {
-    getWorkspace: async () => {
-      calls.workspace++;
-      return { value: projection(), diagnostics: [] };
-    },
-    discoverSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      calls.discover++;
-      return {
-        value: { source: request.source, kind: "github", candidates: [] },
-        diagnostics: [],
-      };
-    },
-    removeSource: async () => {
-      calls.remove++;
-      return { value: undefined, diagnostics: [] };
-    },
-    getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      calls.checkUpdate++;
-      return {
-        value: {
-          source: request.source,
-          kind: "github",
-          changed: [],
-          added: [],
-          removed: [],
-          unchanged: [],
-          baseline: "baseline:test",
-        },
-        diagnostics: [],
-      };
-    },
-    installSkills: async () => {
-      calls.install++;
-      return { value: [], diagnostics: [] };
-    },
-    updateSkills: async () => {
-      calls.update++;
-      return { value: undefined, diagnostics: [] };
-    },
+    getWorkspace: () =>
+      Effect.suspend(() => {
+        calls.workspace++;
+        return Effect.succeed({ value: projection(), diagnostics: [] });
+      }),
+    discoverSkills: (request) =>
+      Effect.suspend(() => {
+        calls.discover++;
+        return Effect.succeed({
+          value: { source: request.source, kind: "github" as const, candidates: [] },
+          diagnostics: [],
+        });
+      }),
+    removeSource: () =>
+      Effect.suspend(() => {
+        calls.remove++;
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
+    getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+    checkUpdate: (request) =>
+      Effect.suspend(() => {
+        calls.checkUpdate++;
+        return Effect.succeed({
+          value: {
+            source: request.source,
+            kind: "github" as const,
+            changed: [],
+            added: [],
+            removed: [],
+            unchanged: [],
+            baseline: "baseline:test",
+          },
+          diagnostics: [],
+        });
+      }),
+    installSkills: () =>
+      Effect.suspend(() => {
+        calls.install++;
+        return Effect.succeed({ value: [], diagnostics: [] });
+      }),
+    updateSkills: () =>
+      Effect.suspend(() => {
+        calls.update++;
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -531,4 +552,34 @@ test(
   "STATE-012 RENDER refreshed Problems membership reselects the visible Skill and its Reader actions",
   refreshedProblemsTest,
 );
+test("STATE-005 RENDER resize into narrow with an open detail Reader keeps the focused Skills query input, its value, and the list", async () => {
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
+    { width: 120, height: 40 },
+  );
+  try {
+    await setup.renderOnce();
+    // Opening a Skill moves the narrow level to detail; widening keeps that
+    // level, so narrowing again is where the search journey must win it back.
+    await focusAllInstalledSkills(setup);
+    await enterInstalledAddress(setup, { source: "team-main", path: "guide" });
+    await focusLive(setup, "skills-query");
+    await type(setup, "ref");
+    const input = () =>
+      setup.renderer.root.findDescendantById("skills-query") as InputRenderable | undefined;
+    await setup.waitFor(() => input()?.value === "ref");
+    setup.resize(79, 30);
+    await setup.flush();
+    const resized = input();
+    expect(visibleChain(resized)).toBe(true);
+    expect(visibleChain(setup.renderer.root.findDescendantById("installed-skill-browser"))).toBe(
+      true,
+    );
+    expect(setup.captureCharFrame()).toContain("1 of 3");
+    expect(setup.renderer.currentFocusedRenderable?.id).toBe("skills-query");
+    expect(resized?.value).toBe("ref");
+  } finally {
+    setup.renderer.destroy();
+  }
+});
 import { appliedSkillsFilters, clearSkillsFilters, setSkillsFilter } from "./reader-test-controls";

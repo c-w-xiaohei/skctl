@@ -16,6 +16,8 @@ import {
 import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 const selectedTreeRow = (setup: Awaited<ReturnType<typeof testRender>>, key: string) => {
   const row = setup.renderer.root.findDescendantById(
     `collection-browser-row-${encodeURIComponent(key)}`,
@@ -158,10 +160,12 @@ function denseProjection(): WorkspaceView {
 async function mount(width: number, height: number) {
   const projection = denseProjection();
   const core = directSourceCore(projection);
-  core.addMember = async () => {
-    throw new Error("The navigator layout must not mutate configuration");
-  };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+  core.addMember = () =>
+    Effect.die(new Error("The navigator layout must not mutate configuration"));
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+    width,
+    height,
+  });
   await openMainPage(setup, "collections");
   await setup.waitFor(
     () =>

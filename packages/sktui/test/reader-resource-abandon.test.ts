@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ConfigInvalid } from "@skctl/core";
 import { installedContent, pendingReader } from "./reader-owner.fixture";
 
 const alpha = { source: "main", path: "alpha" };
@@ -53,7 +54,7 @@ test("tab change rejects a deferred resource failure without overwriting the new
   const completion = owner.read(alpha, "notes.md");
   owner.abandonResource();
   owner.patch({ tab: "skill", installationOpen: true });
-  reads[0]!.reject(new Error("late failure"));
+  reads[0]!.reject(new ConfigInvalid({ message: "late failure" }));
   expect(await completion).toBeUndefined();
   expect(owner.current()).toMatchObject({
     tab: "skill",
@@ -86,22 +87,58 @@ test("only the newly allocated resource epoch can settle after abandonment", asy
   owner.dispose();
 });
 
+test.each(["resources", "resource"] as const)(
+  "a replacement %s request from another address retires the replaced address's lane",
+  async (request) => {
+    const { owner, lists, reads } = pendingReader();
+    owner.select(alpha);
+    const replaced = request === "resources" ? owner.list(alpha) : owner.read(alpha, "a.md");
+    owner.select(beta);
+    const current = owner.list(beta);
+    const alphaIndex = 0;
+    const betaIndex = request === "resources" ? 1 : 0;
+    const alphaCall = request === "resources" ? lists[alphaIndex]! : reads[alphaIndex]!;
+    expect(alphaCall.signal?.aborted).toBe(true);
+    expect(owner.cached(alpha)).toMatchObject({
+      resourceLoading: false,
+      resourceLevel: "list",
+    });
+    expect(owner.cached(alpha)?.error).toBeUndefined();
+    expect(owner.cached(beta)).toMatchObject({ resourceLoading: true });
+    expect(owner.current()?.resourceLoading).toBe(true);
+    expect(await replaced).toBeUndefined();
+    owner.select(alpha);
+    const reloaded = owner.list(alpha);
+    const reloadedIndex = request === "resources" ? 2 : 1;
+    expect(owner.current()?.resourceLoading).toBe(true);
+    lists[reloadedIndex]!.resolve([{ path: "reloaded.md", kind: "file" }]);
+    await reloaded;
+    expect(owner.current()).toMatchObject({
+      resourceLoading: false,
+      resources: [{ path: "reloaded.md", kind: "file" }],
+    });
+    lists[betaIndex]!.resolve([{ path: "beta.md", kind: "file" }]);
+    await current;
+    owner.dispose();
+  },
+);
+
 test("abandonment changes only the active address and preserves a cached resource", async () => {
   const { owner, reads } = pendingReader();
+  owner.select(beta);
+  const betaRequest = owner.read(beta, "b.txt");
+  reads[0]!.resolve({ kind: "text", path: "b.txt", format: "text", text: "cached beta" });
+  await betaRequest;
   owner.select(alpha);
   const alphaRequest = owner.read(alpha, "a.txt");
   owner.select(beta);
-  const betaRequest = owner.read(beta, "b.txt");
-  reads[1]!.resolve({ kind: "text", path: "b.txt", format: "text", text: "cached beta" });
-  await betaRequest;
   const alphaBefore = owner.cached(alpha);
   const cached = owner.current()?.resource;
   owner.abandonResource();
   expect(owner.cached(alpha)).toBe(alphaBefore);
   expect(owner.current()?.resource).toBe(cached);
   expect(owner.current()).toMatchObject({ selectedResource: "b.txt", resourceLevel: "list" });
-  // The old transport ignores abort; its address still owns the current epoch.
-  reads[0]!.resolve({ kind: "text", path: "a.txt", format: "text", text: "current alpha" });
+  reads[1]!.resolve({ kind: "text", path: "a.txt", format: "text", text: "current alpha" });
   await alphaRequest;
   expect(owner.current()).toMatchObject({ address: beta, resourceLevel: "list" });
   expect(owner.cached(alpha)?.resource).toMatchObject({ text: "current alpha" });

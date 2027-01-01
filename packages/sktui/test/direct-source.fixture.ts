@@ -1,4 +1,12 @@
-import type { WorkspaceView, OperationResult } from "@skctl/core";
+import { onTestFinished } from "bun:test";
+import { Effect } from "effect";
+import type {
+  ConfigSourceImpact,
+  CoreEnvironment,
+  OperationResult,
+  UpdateObservation,
+  WorkspaceView,
+} from "@skctl/core";
 import type { TuiCore } from "../src/session";
 import type { testRender } from "@opentui/solid";
 import { CodeRenderable, SelectRenderable, type BaseRenderable } from "@opentui/core";
@@ -9,6 +17,7 @@ import { createWorkspaceState } from "../src/workspace/state";
 import { createCollectionsState } from "../src/collections/state";
 import { createConfigState } from "../src/config/state";
 import { focusLive, parsedEnter } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 export function testProjection() {
   const operation = createOperationState();
   const projection = createProjection(operation, {
@@ -18,9 +27,18 @@ export function testProjection() {
   });
   return { projection, operation };
 }
-export function testEffects(core: TuiCore, environment?: import("@skctl/core").CoreOptions) {
+export function testEffects(core: TuiCore, environment?: CoreEnvironment) {
   const { projection, operation } = testProjection();
-  return { ...createTuiSession(core, operation, projection.outcomes, environment), operation };
+  const host = testCoreRuntime(environment);
+  const session = createTuiSession(
+    core,
+    operation,
+    projection.outcomes,
+    host.boundary,
+    host.environment,
+  );
+  onTestFinished(() => host.onSessionTeardown(Promise.try(session.teardown)));
+  return { ...session, operation };
 }
 export const directOwner = {
   level: "project" as const,
@@ -127,6 +145,7 @@ export function workspaceProjection(
       sources,
       collections: [],
       use: [],
+      useEntries: { collections: [], skills: [] },
       managed: false,
       collectionsView: [],
       agent: {
@@ -141,22 +160,50 @@ export function workspaceProjection(
     diagnostics: [],
   };
 }
-const result = <T>(value: T): OperationResult<T> => ({
-  value,
-  diagnostics: [],
-});
+const result = <T>(value: T): Effect.Effect<OperationResult<T>> =>
+  Effect.succeed({ value, diagnostics: [] });
+const applied = () => result(undefined);
+const changed = () => result({ level: directOwner.level, file: directOwner.file, changed: true });
+const useChanged = () =>
+  result({
+    level: directOwner.level,
+    file: directOwner.file,
+    changed: true,
+    use: { before: [], after: [] },
+  });
+
+function configImpact(kind: ConfigSourceImpact["kind"], id: string, exactRevision?: string) {
+  return result<ConfigSourceImpact>({
+    kind,
+    id,
+    owner: configSourceOwner,
+    binding: { kind: "github", origin: "https://github.com/team/config", root: "", ref: "main" },
+    ...(exactRevision === undefined ? {} : { exactRevision }),
+    declarationRetained: kind !== "config-source-removal",
+    contributions: { sources: [], collections: [] },
+    delta: {
+      addedSources: [],
+      changedSources: [],
+      removedSources: [],
+      addedCollections: [],
+      changedCollections: [],
+      removedCollections: [],
+    },
+    affectedInstalled: [],
+    disappearingSelectors: [],
+    blockers: [],
+    allowed: true,
+  });
+}
+
 export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCore> = {}): TuiCore {
   return {
-    setCollectionContent: async () =>
-      result({ level: "project", file: directOwner.file, changed: true }),
-    inspectCollection: async () => {
-      throw new Error("Unexpected inspection");
-    },
-    getWorkspace: () => Promise.resolve(result(projection)),
-    registerSource: async () => result({ level: "project", file: directOwner.file, changed: true }),
-    discoverSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) =>
-      result({ source, kind: "github", candidates: [] }),
-    previewSourceRemoval: async (_environment: import("@skctl/core").CoreOptions, { source }) =>
+    setCollectionContent: changed,
+    inspectCollection: () => Effect.die(new Error("Unexpected inspection")),
+    getWorkspace: () => result(projection),
+    registerSource: changed,
+    discoverSkills: ({ source }) => result({ source, kind: "github", candidates: [] }),
+    previewSourceRemoval: ({ source }) =>
       result({
         kind: "source-removal",
         source,
@@ -166,23 +213,25 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         blockers: [],
         allowed: true,
       }),
-    removeSource: async () => result(undefined),
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => ({
-      address,
-      name: address.path,
-      description: "",
-      rawText: `# ${address.path}`,
-      markdownText: `# ${address.path}`,
-    }),
-    listInstalledResources: async () => [],
-    readInstalledResource: async (_environment: import("@skctl/core").CoreOptions, { path }) => ({
-      kind: "not-text",
-      path,
-      reason: "unsupported",
-      metadata: { path, kind: "file" },
-    }),
-    installSkills: async () => result([]),
-    previewUninstall: async (_environment: import("@skctl/core").CoreOptions, { source, paths }) =>
+    removeSource: applied,
+    loadInstalledSkill: ({ address }) =>
+      Effect.succeed({
+        address,
+        name: address.path,
+        description: "",
+        rawText: `# ${address.path}`,
+        markdownText: `# ${address.path}`,
+      }),
+    listInstalledResources: () => Effect.succeed([]),
+    readInstalledResource: ({ path }) =>
+      Effect.succeed({
+        kind: "not-text",
+        path,
+        reason: "unsupported",
+        metadata: { path, kind: "file" },
+      }),
+    installSkills: () => result([]),
+    previewUninstall: ({ source, paths }) =>
       result({
         kind: "uninstall",
         installed: paths.map((path) => ({ source, path })),
@@ -192,11 +241,8 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         blockers: [],
         allowed: true,
       }),
-    uninstallSkills: async () => result(undefined),
-    previewRebind: async (
-      _environment: import("@skctl/core").CoreOptions,
-      { source, path, owner, ownerPath },
-    ) =>
+    uninstallSkills: applied,
+    previewRebind: ({ source, path, owner, ownerPath }) =>
       result({
         kind: "rebind",
         address: { source, path },
@@ -210,9 +256,9 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         blockers: [],
         allowed: true,
       }),
-    rebindSkill: async () => result(undefined),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) =>
-      result({
+    rebindSkill: applied,
+    checkUpdate: ({ source }) =>
+      result<UpdateObservation>({
         source,
         kind: "github",
         baseline: `baseline:${source}`,
@@ -221,109 +267,27 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         removed: [],
         unchanged: [],
       }),
-    getUpdateBaseline: async (_environment: import("@skctl/core").CoreOptions, { source }) =>
-      result(`baseline:${source}`),
-    previewUpdate: async () => {
-      throw new Error("Unexpected update preview");
-    },
-    updateSkills: async () => result(undefined),
-    registerConfigSource: async () =>
+    getUpdateBaseline: ({ source }) => result(`baseline:${source}`),
+    previewUpdate: () => Effect.die(new Error("Unexpected update preview")),
+    updateSkills: applied,
+    registerConfigSource: () =>
       result({ level: "global", file: configSourceOwner.file, changed: true }),
-    observeConfigSource: async (_environment: import("@skctl/core").CoreOptions, { id }) =>
+    observeConfigSource: ({ id }) =>
       result({
         id,
         kind: "github",
         exactRevision: "a".repeat(40),
         contributions: { sources: [], collections: [] },
       }),
-    previewConfigAdoption: async (
-      _environment: import("@skctl/core").CoreOptions,
-      { id, exactRevision },
-    ) =>
-      result({
-        kind: "config-source-adopt",
-        id,
-        owner: configSourceOwner,
-        binding: {
-          kind: "github",
-          origin: "https://github.com/team/config",
-          root: "",
-          ref: "main",
-        },
-        exactRevision,
-        declarationRetained: true,
-        contributions: { sources: [], collections: [] },
-        delta: {
-          addedSources: [],
-          changedSources: [],
-          removedSources: [],
-          addedCollections: [],
-          changedCollections: [],
-          removedCollections: [],
-        },
-        affectedInstalled: [],
-        disappearingSelectors: [],
-        blockers: [],
-        allowed: true,
-      }),
-    adoptConfigSource: async () => result(undefined),
-    previewConfigForget: async (_environment: import("@skctl/core").CoreOptions, { id }) =>
-      result({
-        kind: "config-source-forget",
-        id,
-        owner: configSourceOwner,
-        binding: {
-          kind: "github",
-          origin: "https://github.com/team/config",
-          root: "",
-          ref: "main",
-        },
-        declarationRetained: true,
-        contributions: { sources: [], collections: [] },
-        delta: {
-          addedSources: [],
-          changedSources: [],
-          removedSources: [],
-          addedCollections: [],
-          changedCollections: [],
-          removedCollections: [],
-        },
-        affectedInstalled: [],
-        disappearingSelectors: [],
-        blockers: [],
-        allowed: true,
-      }),
-    forgetConfig: async () => result(undefined),
-    previewConfigRemoval: async (_environment: import("@skctl/core").CoreOptions, { id }) =>
-      result({
-        kind: "config-source-removal",
-        id,
-        owner: configSourceOwner,
-        binding: {
-          kind: "github",
-          origin: "https://github.com/team/config",
-          root: "",
-          ref: "main",
-        },
-        declarationRetained: false,
-        contributions: { sources: [], collections: [] },
-        delta: {
-          addedSources: [],
-          changedSources: [],
-          removedSources: [],
-          addedCollections: [],
-          changedCollections: [],
-          removedCollections: [],
-        },
-        affectedInstalled: [],
-        disappearingSelectors: [],
-        blockers: [],
-        allowed: true,
-      }),
-    removeConfig: async () => result(undefined),
-    createCollection: async () =>
-      result({ level: "project", file: directOwner.file, changed: true }),
-    previewCollectionRename: async (_environment, request) =>
+    previewConfigAdoption: ({ id, exactRevision }) =>
+      configImpact("config-source-adopt", id, exactRevision),
+    adoptConfigSource: applied,
+    previewConfigForget: ({ id }) => configImpact("config-source-forget", id),
+    forgetConfig: applied,
+    previewConfigRemoval: ({ id }) => configImpact("config-source-removal", id),
+    removeConfig: applied,
+    createCollection: changed,
+    previewCollectionRename: (request) =>
       result({
         kind: "collection-rename",
         ...request,
@@ -336,18 +300,16 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         blockers: [],
         allowed: true,
       }),
-    renameCollection: async (_environment, request) => result(request.reviewedImpact),
-    removeCollection: async () =>
-      result({ level: "project", file: directOwner.file, changed: true }),
-    addMember: async () => result({ level: "project", file: directOwner.file, changed: true }),
-    removeMember: async () => result({ level: "project", file: directOwner.file, changed: true }),
-    editMembers: async () => result({ level: "project", file: directOwner.file, changed: true }),
-    importMembers: async () => result({ level: "project", file: directOwner.file, changed: true }),
-    addReference: async () => result({ level: "project", file: directOwner.file, changed: true }),
-    removeReference: async () =>
-      result({ level: "project", file: directOwner.file, changed: true }),
-    setLink: async () => result({ level: "project", file: directOwner.file, changed: true }),
-    previewAddToCollection: async (_environment: import("@skctl/core").CoreOptions, request) =>
+    renameCollection: (request) => result(request.reviewedImpact),
+    removeCollection: changed,
+    addMember: changed,
+    removeMember: changed,
+    editMembers: changed,
+    importMembers: changed,
+    addReference: changed,
+    removeReference: changed,
+    setLink: changed,
+    previewAddToCollection: (request) =>
       result({
         kind: "add-to-collection",
         collection: request.collection,
@@ -358,7 +320,7 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         blockers: [],
         allowed: true,
       }),
-    previewMembershipRemoval: async (_environment: import("@skctl/core").CoreOptions, request) =>
+    previewMembershipRemoval: (request) =>
       result({
         kind: "membership-removal",
         collection: request.collection,
@@ -378,7 +340,7 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         linkActions: [],
         allowed: true,
       }),
-    previewMembershipBatch: async (_environment: import("@skctl/core").CoreOptions, request) =>
+    previewMembershipBatch: (request) =>
       result({
         kind: "membership-batch",
         collection: request.collection,
@@ -390,7 +352,7 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         effectful: true,
         allowed: true,
       }),
-    previewImport: async (_environment: import("@skctl/core").CoreOptions, request) =>
+    previewImport: (request) =>
       result({
         kind: "collection-import",
         source: request.from,
@@ -401,7 +363,7 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         conflicts: [],
         allowed: true,
       }),
-    previewAddReference: async (_environment: import("@skctl/core").CoreOptions, request) =>
+    previewAddReference: (request) =>
       result({
         kind: "reference",
         collection: request.collection,
@@ -412,7 +374,7 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         decision: { kind: "direct", owner: directOwner },
         allowed: true,
       }),
-    previewRemoveReference: async (_environment: import("@skctl/core").CoreOptions, request) =>
+    previewRemoveReference: (request) =>
       result({
         kind: "reference",
         collection: request.collection,
@@ -423,7 +385,7 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         decision: { kind: "direct", owner: directOwner },
         allowed: true,
       }),
-    previewLinkChange: async (_environment: import("@skctl/core").CoreOptions, request) =>
+    previewLinkChange: (request) =>
       result({
         kind: "link-change",
         collection: request.collection,
@@ -436,41 +398,29 @@ export function directSourceCore(projection: WorkspaceView, hooks: Partial<TuiCo
         blockers: [],
         allowed: true,
       }),
-    previewCollectionRemoval: async () =>
-      result({
+    previewCollectionRemoval: ({ collection, level }) => {
+      const owner = { level, file: directOwner.file, pointer: `/collections/${collection}` };
+      return result({
         kind: "collection-removal",
-        owner: directOwner,
-        decision: { kind: "direct", owner: directOwner },
+        owner,
+        decision: { kind: "direct", owner },
         repository: { derived: false, producers: [] },
         disappearingSelectors: [],
         retainedSelectors: [],
         blockers: [],
         allowed: true,
-      }),
-    setUse: async () =>
-      result({
-        level: "project",
-        file: directOwner.file,
-        changed: true,
-        use: { before: [], after: [] },
-      }),
-    addUse: async () =>
-      result({
-        level: "project",
-        file: directOwner.file,
-        changed: true,
-        use: { before: [], after: [] },
-      }),
-    removeUse: async () =>
-      result({
-        level: "project",
-        file: directOwner.file,
-        changed: true,
-        use: { before: [], after: [] },
-      }),
-    previewCollectionUse: async (_environment: import("@skctl/core").CoreOptions, request) =>
+      });
+    },
+    setUse: useChanged,
+    addUse: useChanged,
+    removeUse: useChanged,
+    previewCollectionUse: (request) =>
       result({
         kind: "collection-use",
+        scope: "captured-workspace",
+        limitation:
+          "Only the captured workspace is inspected; other projects and external consumers are not rewritten.",
+        baseline: "fixture-baseline",
         owner: directOwner,
         oldCollections: [],
         newCollections: request.collections,

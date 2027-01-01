@@ -2,13 +2,12 @@
   "$comment": "Only the user/global file may contain network. Runtime selects the schema by owner scope; the editor root accepts any document form. Custom proxy URL validation is represented by its format annotation.",
   "$defs": {
     "localConfig": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
-        "$schema": { "const": "https://skctl.dev/schema.json" },
+        "$schema": { "enum": ["https://skctl.dev/schema.json"], "type": "string" },
         "agents": {
           "additionalProperties": false,
-          "properties": { "opencode": { "const": "managed" } },
+          "properties": { "opencode": { "enum": ["managed"], "type": "string" } },
           "required": ["opencode"],
           "type": "object"
         },
@@ -26,7 +25,6 @@
                   "required": ["source", "path"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               },
               "references": {
@@ -39,23 +37,20 @@
                   "required": ["collection", "description"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               }
             },
-            "required": [],
             "type": "object"
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "configSources": {
           "additionalProperties": {
-            "oneOf": [
+            "anyOf": [
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "local" },
+                  "kind": { "enum": ["local"], "type": "string" },
                   "path": { "type": "string" },
                   "root": { "type": "string" }
                 },
@@ -65,7 +60,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "git" },
+                  "kind": { "enum": ["git"], "type": "string" },
                   "origin": { "type": "string" },
                   "ref": { "type": "string" },
                   "root": { "type": "string" }
@@ -76,7 +71,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "github" },
+                  "kind": { "enum": ["github"], "type": "string" },
                   "origin": { "type": "string" },
                   "owner": { "type": "string" },
                   "ref": { "type": "string" },
@@ -88,16 +83,15 @@
               }
             ]
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "sources": {
           "additionalProperties": {
-            "oneOf": [
+            "anyOf": [
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "local" },
+                  "kind": { "enum": ["local"], "type": "string" },
                   "path": { "type": "string" },
                   "root": { "type": "string" }
                 },
@@ -107,7 +101,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "git" },
+                  "kind": { "enum": ["git"], "type": "string" },
                   "origin": { "type": "string" },
                   "ref": { "type": "string" },
                   "root": { "type": "string" }
@@ -118,7 +112,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "github" },
+                  "kind": { "enum": ["github"], "type": "string" },
                   "origin": { "type": "string" },
                   "owner": { "type": "string" },
                   "ref": { "type": "string" },
@@ -130,22 +124,19 @@
               }
             ]
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "use": { "items": { "type": "string" }, "type": "array" }
       },
-      "required": [],
       "type": "object"
     },
     "projectConfig": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
-        "$schema": { "const": "https://skctl.dev/schema.json" },
+        "$schema": { "enum": ["https://skctl.dev/schema.json"], "type": "string" },
         "agents": {
           "additionalProperties": false,
-          "properties": { "opencode": { "const": "managed" } },
+          "properties": { "opencode": { "enum": ["managed"], "type": "string" } },
           "required": ["opencode"],
           "type": "object"
         },
@@ -163,7 +154,6 @@
                   "required": ["source", "path"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               },
               "references": {
@@ -176,23 +166,20 @@
                   "required": ["collection", "description"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               }
             },
-            "required": [],
             "type": "object"
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "configSources": {
           "additionalProperties": {
-            "oneOf": [
+            "anyOf": [
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "local" },
+                  "kind": { "enum": ["local"], "type": "string" },
                   "path": { "type": "string" },
                   "root": { "type": "string" }
                 },
@@ -202,7 +189,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "git" },
+                  "kind": { "enum": ["git"], "type": "string" },
                   "origin": { "type": "string" },
                   "ref": { "type": "string" },
                   "root": { "type": "string" }
@@ -213,7 +200,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "github" },
+                  "kind": { "enum": ["github"], "type": "string" },
                   "origin": { "type": "string" },
                   "owner": { "type": "string" },
                   "ref": { "type": "string" },
@@ -225,16 +212,15 @@
               }
             ]
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "sources": {
           "additionalProperties": {
-            "oneOf": [
+            "anyOf": [
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "local" },
+                  "kind": { "enum": ["local"], "type": "string" },
                   "path": { "type": "string" },
                   "root": { "type": "string" }
                 },
@@ -244,7 +230,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "git" },
+                  "kind": { "enum": ["git"], "type": "string" },
                   "origin": { "type": "string" },
                   "ref": { "type": "string" },
                   "root": { "type": "string" }
@@ -255,7 +241,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "github" },
+                  "kind": { "enum": ["github"], "type": "string" },
                   "origin": { "type": "string" },
                   "owner": { "type": "string" },
                   "ref": { "type": "string" },
@@ -267,16 +253,13 @@
               }
             ]
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "use": { "items": { "type": "string" }, "type": "array" }
       },
-      "required": [],
       "type": "object"
     },
     "reusableConfig": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "collections": {
@@ -293,7 +276,6 @@
                   "required": ["source", "path"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               },
               "references": {
@@ -306,23 +288,20 @@
                   "required": ["collection", "description"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               }
             },
-            "required": [],
             "type": "object"
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "sources": {
           "additionalProperties": {
-            "oneOf": [
+            "anyOf": [
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "local" },
+                  "kind": { "enum": ["local"], "type": "string" },
                   "path": { "type": "string" },
                   "root": { "type": "string" }
                 },
@@ -332,7 +311,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "git" },
+                  "kind": { "enum": ["git"], "type": "string" },
                   "origin": { "type": "string" },
                   "ref": { "type": "string" },
                   "root": { "type": "string" }
@@ -343,7 +322,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "github" },
+                  "kind": { "enum": ["github"], "type": "string" },
                   "origin": { "type": "string" },
                   "owner": { "type": "string" },
                   "ref": { "type": "string" },
@@ -355,21 +334,18 @@
               }
             ]
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         }
       },
-      "required": [],
       "type": "object"
     },
     "userConfig": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
-        "$schema": { "const": "https://skctl.dev/schema.json" },
+        "$schema": { "enum": ["https://skctl.dev/schema.json"], "type": "string" },
         "agents": {
           "additionalProperties": false,
-          "properties": { "opencode": { "const": "managed" } },
+          "properties": { "opencode": { "enum": ["managed"], "type": "string" } },
           "required": ["opencode"],
           "type": "object"
         },
@@ -387,7 +363,6 @@
                   "required": ["source", "path"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               },
               "references": {
@@ -400,23 +375,20 @@
                   "required": ["collection", "description"],
                   "type": "object"
                 },
-                "propertyNames": { "type": "string" },
                 "type": "object"
               }
             },
-            "required": [],
             "type": "object"
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "configSources": {
           "additionalProperties": {
-            "oneOf": [
+            "anyOf": [
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "local" },
+                  "kind": { "enum": ["local"], "type": "string" },
                   "path": { "type": "string" },
                   "root": { "type": "string" }
                 },
@@ -426,7 +398,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "git" },
+                  "kind": { "enum": ["git"], "type": "string" },
                   "origin": { "type": "string" },
                   "ref": { "type": "string" },
                   "root": { "type": "string" }
@@ -437,7 +409,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "github" },
+                  "kind": { "enum": ["github"], "type": "string" },
                   "origin": { "type": "string" },
                   "owner": { "type": "string" },
                   "ref": { "type": "string" },
@@ -449,7 +421,6 @@
               }
             ]
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "network": {
@@ -457,16 +428,15 @@
           "properties": {
             "proxy": { "format": "http-proxy-url", "minLength": 1, "type": "string" }
           },
-          "required": [],
           "type": "object"
         },
         "sources": {
           "additionalProperties": {
-            "oneOf": [
+            "anyOf": [
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "local" },
+                  "kind": { "enum": ["local"], "type": "string" },
                   "path": { "type": "string" },
                   "root": { "type": "string" }
                 },
@@ -476,7 +446,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "git" },
+                  "kind": { "enum": ["git"], "type": "string" },
                   "origin": { "type": "string" },
                   "ref": { "type": "string" },
                   "root": { "type": "string" }
@@ -487,7 +457,7 @@
               {
                 "additionalProperties": false,
                 "properties": {
-                  "kind": { "const": "github" },
+                  "kind": { "enum": ["github"], "type": "string" },
                   "origin": { "type": "string" },
                   "owner": { "type": "string" },
                   "ref": { "type": "string" },
@@ -499,12 +469,10 @@
               }
             ]
           },
-          "propertyNames": { "type": "string" },
           "type": "object"
         },
         "use": { "items": { "type": "string" }, "type": "array" }
       },
-      "required": [],
       "type": "object"
     }
   },

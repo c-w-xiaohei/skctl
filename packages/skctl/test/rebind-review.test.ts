@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type * as core from "@skctl/core";
+import { Effect } from "effect";
 import * as api from "@skctl/core";
+import { coreLayer, rebindImpactSchema } from "@skctl/core";
 import { parse } from "jsonc-parser";
 import { runMain } from "../src/main";
 
-const impact: core.RebindImpact = {
+const impact: typeof rebindImpactSchema.Type = {
   kind: "rebind",
   scope: "captured-workspace",
   limitation: "Other projects and external consumers are not inspected or rewritten.",
@@ -41,14 +42,16 @@ test("rebind preview saves the complete impact and apply uses only the saved rev
   const options = {
     cwd: root,
     api: {
-      previewRebind: async (_environment: core.CoreOptions, request: core.RebindRequest) => {
-        calls.push(["preview", request]);
-        return { value: impact, diagnostics: [] };
-      },
-      rebindSkill: async (_environment: core.CoreOptions, request: core.ReviewedRebindRequest) => {
-        calls.push(["apply", request]);
-        return { value: undefined, diagnostics: [] };
-      },
+      previewRebind: (request: unknown) =>
+        Effect.sync(() => {
+          calls.push(["preview", request]);
+          return { value: impact, diagnostics: [] };
+        }) as never,
+      rebindSkill: (request: unknown) =>
+        Effect.sync(() => {
+          calls.push(["apply", request]);
+          return { value: undefined, diagnostics: [] };
+        }) as never,
     },
     stdout: { write: (value: string) => output.push(value) },
     stderr: { write: (value: string) => errors.push(value) },
@@ -117,19 +120,35 @@ test("saved CLI review repairs actual memberships and rejects stale evidence", a
     const content = "---\nname: guide\ndescription: Guide\n---\nBody\n";
     await writeFile(join(skills, "guide", "SKILL.md"), content);
     for (const id of ["first", "next"])
-      await api.registerSource(environment, {
-        level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(environment, { source: "first", paths: ["guide"] });
-    await api.createCollection(environment, { level: "project", collection: "daily" });
-    await api.addMember(environment, {
-      level: "project",
-      collection: "daily",
-      name: "alias",
-      address: { source: "first", path: "guide" },
-    });
+      await Effect.runPromise(
+        api
+          .registerSource({
+            level: "project",
+            id,
+            binding: { kind: "local", path: skills, root: "" },
+          })
+          .pipe(Effect.provide(coreLayer(environment))),
+      );
+    await Effect.runPromise(
+      api
+        .installSkills({ source: "first", paths: ["guide"] })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
+    await Effect.runPromise(
+      api
+        .createCollection({ level: "project", collection: "daily" })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
+    await Effect.runPromise(
+      api
+        .addMember({
+          level: "project",
+          collection: "daily",
+          name: "alias",
+          address: { source: "first", path: "guide" },
+        })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
     expect(await runMain(["rebind", "preview", "first", "guide", "next", "--json"], options)).toBe(
       0,
     );
@@ -148,12 +167,16 @@ test("saved CLI review repairs actual memberships and rejects stale evidence", a
     );
     errors = "";
     await writeFile(join(root, "review.json"), review);
-    await api.addMember(environment, {
-      level: "project",
-      collection: "daily",
-      name: "second",
-      address: { source: "first", path: "guide" },
-    });
+    await Effect.runPromise(
+      api
+        .addMember({
+          level: "project",
+          collection: "daily",
+          name: "second",
+          address: { source: "first", path: "guide" },
+        })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
     const before = await Promise.all([project, state].map((file) => readFile(file, "utf8")));
     output = "";
     expect(await runMain(["rebind", "apply", "review.json"], options)).toBe(2);
@@ -173,7 +196,10 @@ test("saved CLI review repairs actual memberships and rejects stale evidence", a
       alias: { source: "next", path: "guide" },
       second: { source: "next", path: "guide" },
     });
-    expect((await api.getWorkspace(environment)).value.installedSkills[0]!.address).toEqual({
+    expect(
+      (await Effect.runPromise(api.getWorkspace().pipe(Effect.provide(coreLayer(environment)))))
+        .value.installedSkills[0]!.address,
+    ).toEqual({
       source: "next",
       path: "guide",
     });
@@ -191,10 +217,11 @@ test("rebind rejects malformed reviews and the legacy immediate mutation", async
   const options = {
     cwd: root,
     api: {
-      rebindSkill: async (_environment: core.CoreOptions, request: core.ReviewedRebindRequest) => {
-        calls.push(request);
-        return { value: undefined, diagnostics: [] };
-      },
+      rebindSkill: (request: unknown) =>
+        Effect.sync(() => {
+          calls.push(request);
+          return { value: undefined, diagnostics: [] };
+        }) as never,
     },
     stdout: { write() {} },
     stderr: { write() {} },
@@ -241,19 +268,35 @@ test("same-address rebind reports no membership repairs while retaining installe
     await mkdir(join(skills, "guide"), { recursive: true });
     const content = "---\nname: guide\ndescription: Guide\n---\nBody\n";
     await writeFile(join(skills, "guide", "SKILL.md"), content);
-    await api.registerSource(environment, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: skills, root: "" },
-    });
-    await api.installSkills(environment, { source: "first", paths: ["guide"] });
-    await api.createCollection(environment, { level: "project", collection: "daily" });
-    await api.addMember(environment, {
-      level: "project",
-      collection: "daily",
-      name: "guide",
-      address: { source: "first", path: "guide" },
-    });
+    await Effect.runPromise(
+      api
+        .registerSource({
+          level: "project",
+          id: "first",
+          binding: { kind: "local", path: skills, root: "" },
+        })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
+    await Effect.runPromise(
+      api
+        .installSkills({ source: "first", paths: ["guide"] })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
+    await Effect.runPromise(
+      api
+        .createCollection({ level: "project", collection: "daily" })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
+    await Effect.runPromise(
+      api
+        .addMember({
+          level: "project",
+          collection: "daily",
+          name: "guide",
+          address: { source: "first", path: "guide" },
+        })
+        .pipe(Effect.provide(coreLayer(environment))),
+    );
     expect(await runMain(["rebind", "preview", "first", "guide", "first", "--json"], options)).toBe(
       0,
     );
@@ -268,7 +311,10 @@ test("same-address rebind reports no membership repairs while retaining installe
     expect(output).toMatch(/0\s+direct memberships/iu);
     expect(output).toMatch(/(?:same|unchanged)/iu);
     expect(await readFile(project, "utf8")).toBe(config);
-    expect((await api.getWorkspace(environment)).value.installedSkills[0]!.address).toEqual({
+    expect(
+      (await Effect.runPromise(api.getWorkspace().pipe(Effect.provide(coreLayer(environment)))))
+        .value.installedSkills[0]!.address,
+    ).toEqual({
       source: "first",
       path: "guide",
     });

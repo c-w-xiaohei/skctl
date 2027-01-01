@@ -4,11 +4,13 @@ import { type Renderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { TabsTabRenderable } from "@tuiparts/core/tabs";
 import { createSignal } from "solid-js";
+import { Effect } from "effect";
 import { SectionTabs } from "../src/components/section-tabs";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { enterLive, focusLive, parsedEnter } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 async function click(
   setup: Awaited<ReturnType<typeof testRender>>,
   target: Renderable,
@@ -75,14 +77,17 @@ test.each(["global", "project", "local"] as const)(
   async (level) => {
     const core = directSourceCore(collectionsSourcesProjection());
     let writes = 0;
-    core.addMember = async () => {
+    core.addMember = () => {
       writes++;
-      throw new Error("Tab selection must not write");
+      return Effect.die(new Error("Tab selection must not write"));
     };
-    const setup = await testRender(() => <App core={core} exit={() => {}} />, {
-      width: 144,
-      height: 40,
-    });
+    const setup = await testRender(
+      () => <App {...testCoreRuntime()} core={core} exit={() => {}} />,
+      {
+        width: 144,
+        height: 40,
+      },
+    );
     try {
       await setup.flush();
       await enterLive(setup, "shell-section-tab-settings");

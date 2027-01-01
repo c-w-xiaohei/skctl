@@ -1,8 +1,11 @@
 import type { Command } from "commander";
-import { SkctlError } from "@skctl/core";
-import type { CommandContext } from "../command-context";
+import { Effect } from "effect";
+import { InvalidArgument } from "@skctl/core";
+import { humanFailure, type CommandContext } from "../command-context";
 import { formatChange, formatObservation, scope, scopeOptions, sourceBinding } from "./shared";
-export function sourceCommand(parent: Command, { api, environment, stdout }: CommandContext) {
+
+export function sourceCommand(parent: Command, context: CommandContext) {
+  const { api, execute, stdout } = context;
   const source = parent
     .command("source")
     .description("Register discovery boundaries and inspect their candidate Skill Roots.");
@@ -17,42 +20,61 @@ export function sourceCommand(parent: Command, { api, environment, stdout }: Com
     )
     .option("--ref <ref>", "Required tracked ref for remote git and github Sources.")
     .action(async (kind, id, origin, flags, action) => {
-      if (kind !== "local" && kind !== "git" && kind !== "github")
-        throw new SkctlError("INVALID_ARGUMENT", "Source kind must be local, git, or github");
-      if (kind !== "local" && flags.ref === undefined)
-        throw new SkctlError("INVALID_ARGUMENT", "Remote Source requires --ref");
-      const { value } = await api.registerSource(environment(action), {
-        level: scope(flags)!,
-        id,
-        binding: sourceBinding(kind, origin, flags),
+      const program = Effect.gen(function* () {
+        if (kind !== "local" && kind !== "git" && kind !== "github")
+          return yield* new InvalidArgument({
+            message: "Source kind must be local, git, or github",
+          });
+        if (kind !== "local" && flags.ref === undefined)
+          return yield* new InvalidArgument({ message: "Remote Source requires --ref" });
+        const { value } = yield* api.registerSource({
+          level: scope(flags)!,
+          id,
+          binding: sourceBinding(kind, origin, flags),
+        });
+        yield* Effect.sync(
+          () => void stdout.write(formatChange(value, `Registered source "${id}"`)),
+        );
       });
-      stdout.write(formatChange(value, `Registered source "${id}"`));
+      await execute(action, humanFailure, program);
     });
   scopeOptions(source.command("remove <id>"), false)
     .description("Remove a directly declared Source at one scope when it owns no installed Skills.")
     .action(async (id, flags, action) => {
       const selectedScope = scope(flags, null);
-      await api.removeSource(environment(action), { source: id, level: selectedScope });
-      stdout.write(
-        `Removed source "${id}"${selectedScope ? ` from ${selectedScope} scope` : ""}.\n`,
-      );
+      const program = Effect.gen(function* () {
+        yield* api.removeSource({ source: id, level: selectedScope });
+        yield* Effect.sync(
+          () =>
+            void stdout.write(
+              `Removed source "${id}"${selectedScope ? ` from ${selectedScope} scope` : ""}.\n`,
+            ),
+        );
+      });
+      await execute(action, humanFailure, program);
     });
   source
     .command("discover <id>")
     .description("Observe candidate Skill Roots at the tracked revision without installing them.")
     .option("--json")
     .action(async (id, flags, action) => {
-      const { value } = await api.discoverSkills(environment(action), { source: id });
-      stdout.write(
-        formatObservation(value, !!flags.json, [
-          ...(value.exactRevision ? [`revision ${value.exactRevision}`] : []),
-          `source ${value.source}`,
-          `kind ${value.kind}`,
-          ...value.candidates.map(
-            (candidate) =>
-              `candidate ${candidate.path}\t${candidate.name}\t${candidate.description}`,
-          ),
-        ]),
-      );
+      const program = Effect.gen(function* () {
+        const { value } = yield* api.discoverSkills({ source: id });
+        yield* Effect.sync(
+          () =>
+            void stdout.write(
+              formatObservation(value, !!flags.json, [
+                ...(value.exactRevision ? [`revision ${value.exactRevision}`] : []),
+                `source ${value.source}`,
+                `kind ${value.kind}`,
+                ...value.candidates.map(
+                  (candidate) =>
+                    `candidate ${candidate.path}\t${candidate.name}\t${candidate.description}`,
+                ),
+              ]),
+            ),
+        );
+      });
+      await execute(action, humanFailure, program);
     });
 }

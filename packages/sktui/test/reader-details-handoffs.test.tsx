@@ -7,6 +7,7 @@ import {
   TextRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import type { ConfigLevel, WorkspaceView, OperationResult } from "@skctl/core";
 import { directSourceCore } from "./direct-source.fixture";
@@ -23,6 +24,7 @@ import {
   parsedEscape,
   selectedReaderTab,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 const address = { source: "team-main", path: "guide" };
 const projectOwner = {
   level: "project" as const,
@@ -77,6 +79,7 @@ function projection(): WorkspaceView {
       sources: [source],
       collections: ["engineering", "contributed", "derived"],
       use: [],
+      useEntries: { collections: [], skills: [] },
       managed: false,
       collectionsView: [
         {
@@ -208,41 +211,48 @@ function membershipConfiguration<L extends ConfigLevel>(
 > {
   return {
     ...base,
-    previewMembershipBatch: async (_environment, request) => {
-      previews.push(request);
-      return result({
-        kind: "membership-batch" as const,
-        collection: request.collection,
-        decision: { kind: "direct" as const, owner },
-        additions: request.additions,
-        removals: request.removals,
-        affected: [],
-        blockers: [],
-        effectful: true,
-        allowed: true,
-      });
-    },
-    previewAddToCollection: async (_environment, request) => {
-      previews.push(request);
-      return result({
-        kind: "add-to-collection" as const,
-        collection: request.collection,
-        address: request.address,
-        decision: { kind: "direct" as const, owner },
-        intent: {
-          owner,
-          stableEntryName: request.name,
-          address: request.address,
-        },
-        existing: [],
-        blockers: [],
-        allowed: true,
-      });
-    },
-    editMembers: (_environment, request) => {
-      changes.push({ method: "editMembers", request });
-      return writing.promise;
-    },
+    previewMembershipBatch: (request) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed(
+          result({
+            kind: "membership-batch" as const,
+            collection: request.collection,
+            decision: { kind: "direct" as const, owner },
+            additions: request.additions,
+            removals: request.removals,
+            affected: [],
+            blockers: [],
+            effectful: true,
+            allowed: true,
+          }),
+        );
+      }),
+    previewAddToCollection: (request) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed(
+          result({
+            kind: "add-to-collection" as const,
+            collection: request.collection,
+            address: request.address,
+            decision: { kind: "direct" as const, owner },
+            intent: {
+              owner,
+              stableEntryName: request.name,
+              address: request.address,
+            },
+            existing: [],
+            blockers: [],
+            allowed: true,
+          }),
+        );
+      }),
+    editMembers: (request) =>
+      Effect.suspend(() => {
+        changes.push({ method: "editMembers", request });
+        return Effect.promise(() => writing.promise);
+      }),
   };
 }
 function contributedProjection(): WorkspaceView {
@@ -471,6 +481,7 @@ test.each([120, 43])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore({
             ...snapshot,
             installedSkills: [...snapshot.installedSkills, other],
@@ -541,7 +552,7 @@ async function returnToReaderDetails(
 }
 test("Details Add to collection previews Core-authorized membership and commits the first direct owner once", async () => {
   const changes: unknown[] = [];
-  const previews: Parameters<TuiCore["previewMembershipBatch"]>[1][] = [];
+  const previews: Parameters<TuiCore["previewMembershipBatch"]>[0][] = [];
   const writing = deferred<
     OperationResult<{
       readonly level: "global";
@@ -552,10 +563,10 @@ test("Details Add to collection previews Core-authorized membership and commits 
   const base = directSourceCore(projection());
   const core = {
     ...base,
-    getWorkspace: async () => result(projection()),
+    getWorkspace: () => Effect.succeed(result(projection())),
     ...membershipConfiguration(base, globalOwner, changes, previews, writing),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -612,7 +623,7 @@ test("Details Add to collection previews Core-authorized membership and commits 
 });
 test("Details Add to collection previews and commits the second same-ID direct owner", async () => {
   const changes: unknown[] = [];
-  const previews: Parameters<TuiCore["previewMembershipBatch"]>[1][] = [];
+  const previews: Parameters<TuiCore["previewMembershipBatch"]>[0][] = [];
   const writing = deferred<
     OperationResult<{
       readonly level: "project";
@@ -623,10 +634,10 @@ test("Details Add to collection previews and commits the second same-ID direct o
   const base = directSourceCore(projection());
   const core = {
     ...base,
-    getWorkspace: async () => result(projection()),
+    getWorkspace: () => Effect.succeed(result(projection())),
     ...membershipConfiguration(base, projectOwner, changes, previews, writing),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -678,7 +689,7 @@ test("Details Add to collection previews and commits the second same-ID direct o
 });
 test("Details Add to collection owner cancellation leaves membership unchanged and restores its originating action focus", async () => {
   const changes: unknown[] = [];
-  const previews: Parameters<TuiCore["previewMembershipBatch"]>[1][] = [];
+  const previews: Parameters<TuiCore["previewMembershipBatch"]>[0][] = [];
   const writing = deferred<
     OperationResult<{
       readonly level: "global";
@@ -691,7 +702,7 @@ test("Details Add to collection owner cancellation leaves membership unchanged a
     ...base,
     collections: membershipConfiguration(base, globalOwner, changes, previews, writing),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -730,6 +741,7 @@ test("Details offers creation when the installed Skill has no Collection destina
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...noChoices,
           configs: noChoices.configs.map((config) => ({
@@ -741,6 +753,7 @@ test("Details offers creation when the installed Skill has no Collection destina
             sources: noChoices.effective.sources,
             collections: [],
             use: [],
+            useEntries: { collections: [], skills: [] },
             managed: false,
             agent: noChoices.effective.agent,
             collectionsView: [],
@@ -766,7 +779,7 @@ test("Details offers creation when the installed Skill has no Collection destina
 });
 test("Details direct Config relationship mounts its exact declaration owner", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -796,7 +809,7 @@ test.each([
   "Details direct Source keeps its exact selection and Reader/browser return at %ix%i",
   async (width, height) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(projection())} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
       { width, height },
     );
     try {
@@ -828,7 +841,13 @@ test.each([
 );
 test("Details contributed Config Source relationship mounts exact provenance", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(contributedProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(contributedProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -861,7 +880,13 @@ test("Details contributed Config Source relationship mounts exact provenance", a
 });
 test("Details discloses the Local Config Source contributed declaration file", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(localContributedProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(localContributedProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -896,7 +921,7 @@ test("Details discloses the Local Config Source contributed declaration file", a
 test("Details only offers direct Collection owners and restores Details focus after a direct Config handoff", async () => {
   const contributed = contributedProjection();
   const setup = await testRender(
-    () => <App core={directSourceCore(contributed)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(contributed)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -929,7 +954,13 @@ test("Details only offers direct Collection owners and restores Details focus af
 });
 test("Details Collection relation routes to its owning contributed Config Source and returns", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(contributedAgentProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(contributedAgentProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -990,7 +1021,13 @@ test("Details Collection relation routes to its owning contributed Config Source
 });
 test("Details contributed Source relationship focuses the mounted Source surface with the exact Source ID", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(contributedProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(contributedProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {

@@ -6,10 +6,13 @@ import { openMainPage } from "./main-page-controls";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { enterLive, focusLive } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("entering a Source with installed Skills opens its workspace and acquisition action", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 24 },
   );
   try {

@@ -1,57 +1,49 @@
-import { resolve } from "node:path";
-import { join } from "node:path";
-import * as v from "valibot";
-import {
-  SkctlError,
-  type CoreOptions,
-  type OperationOptions,
-  type OperationResult,
-} from "../shared";
+import { resolve, join } from "node:path";
+import { Effect, Schema } from "effect";
 import { validateSkillPaths } from "../source/service";
-import { StateCoordinator } from "../storage/state";
+import { State } from "../storage/state";
 import {
-  capturedWorkspace,
+  assertDisclosureSettingsCoherent,
+  captureWorkspaceEvidence,
   migrateLegacyInstalled,
-  readWorkspaceUnlocked,
 } from "../workspace/capture";
 import { resolveEffectiveCollections } from "../collection/resolve";
-import { edit, parseDocument } from "../config/document";
-import { identityDocuments, identityLimitation, sameReview } from "../config/identity";
-import { reviewedRebindRequestSchema } from "./domain.schema";
-import type { RebindImpact, RebindRequest, ReviewedRebindRequest } from "./types";
+import {
+  edit,
+  parseDocument,
+  rejectDuplicates,
+  validateAgentDocumentFinal,
+  validateAgentDocumentText,
+} from "../config/document";
+import { identityLimitation, sameReview } from "../config/identity";
+import { ConfigConflict, ConfigInvalid } from "../config/errors";
+import { InvalidArgument } from "../errors";
+import { configInputs } from "../config/inputs";
+import { WorkspaceEnv } from "../runtime/environment";
+import { SkillNotFound, RebindUnprovable } from "./errors";
+import {
+  reviewedRebindRequestSchema,
+  type RebindImpact,
+  type RebindRequest,
+  type ReviewedRebindRequest,
+} from "./domain.schema";
 
-async function capture(
-  options: CoreOptions,
-  request: RebindRequest,
-  coordinator: StateCoordinator,
-  operation?: OperationOptions,
-) {
-  if (operation?.signal?.aborted) throw new SkctlError("CANCELLED", "Rebind cancelled");
+/** An incomplete configuration is a hard failure here rather than a baseline downgrade. */
+const capture = Effect.fnUntraced(function* (request: RebindRequest) {
   const path = request.ownerPath ?? request.path;
-  validateSkillPaths([path]);
-  const workspace = await readWorkspaceUnlocked(
-    { ...options, signal: operation?.signal },
-    coordinator,
-  );
-  if (workspace.value.effective.status !== "complete")
-    throw new SkctlError("CONFIG_INVALID", "Configuration is incomplete");
-  const captured = capturedWorkspace(workspace.value)!;
-  const { documents, baseline, readSet } = await identityDocuments(
-    workspace.value,
-    captured.state,
-    coordinator.root,
-  );
-  const rechecked = await readWorkspaceUnlocked(
-    { ...options, signal: operation?.signal },
-    coordinator,
-  );
-  if (!sameReview(workspace.value, rechecked.value))
-    throw new SkctlError("CONFIG_CONFLICT", "Workspace changed during capture");
-  const installed = await migrateLegacyInstalled(options, coordinator, captured.state);
+  yield* validateSkillPaths([path]);
+  const { workspace, evidence } = yield* captureWorkspaceEvidence();
+  // Unreadable settings would be skipped by the repair, stranding their registrations.
+  yield* assertDisclosureSettingsCoherent(workspace.capture);
+  if (workspace.view.effective.status !== "complete")
+    return yield* new ConfigInvalid({ message: "Configuration is incomplete" });
+  const captured = workspace.capture;
+  const { documents, baseline, readSet, agentDocuments } = evidence;
+  const installed = yield* migrateLegacyInstalled(captured.state);
   const item = installed.find(
     (item) => item.source === request.source && item.path === request.path,
   );
-  if (!item) throw new SkctlError("SKILL_NOT_FOUND", "Installed Skill not found");
+  if (!item) return yield* new SkillNotFound({ message: "Installed Skill not found" });
   const owner = captured.sources.get(request.owner),
     previous = captured.sources.get(request.source);
   const identity =
@@ -74,7 +66,7 @@ async function capture(
         ? "proven"
         : "distinct";
   const directMemberships: RebindImpact["directMemberships"][number][] = [];
-  for (const collection of workspace.value.effective.collectionsView)
+  for (const collection of workspace.view.effective.collectionsView)
     for (const member of collection.members)
       if (member.address.source === request.source && member.address.path === request.path)
         for (const origin of member.paths)
@@ -106,6 +98,7 @@ async function capture(
     root,
     documents,
     readSet,
+    agentDocuments,
     impact: {
       kind: "rebind" as const,
       scope: "captured-workspace" as const,
@@ -137,103 +130,134 @@ async function capture(
       allowed: proof === "proven" && !blockers.length,
     },
   };
-}
+});
 
-export async function previewRebind(
-  options: CoreOptions,
-  request: RebindRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<RebindImpact>> {
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const value = await capture(options, request, coordinator, operation);
-    return { value: value.impact, diagnostics: value.workspace.diagnostics };
-  });
-}
+export const previewRebind = Effect.fnUntraced(function* (request: RebindRequest) {
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const value = yield* capture(request);
+      return { value: value.impact, diagnostics: value.workspace.diagnostics };
+    }),
+  );
+});
 
-export async function rebindSkill(
-  options: CoreOptions,
-  request: ReviewedRebindRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<void>> {
-  if (!v.is(reviewedRebindRequestSchema, request))
-    throw new SkctlError("INVALID_ARGUMENT", "Reviewed rebind impact is required");
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const current = await capture(options, request, coordinator, operation);
-    if (!sameReview(request.reviewedImpact, current.impact))
-      throw new SkctlError("CONFIG_CONFLICT", "Rebind impact changed after review");
-    if (current.impact.proof === "unprovable")
-      throw new SkctlError("REBIND_UNPROVABLE", "Cannot prove the Installed Skill identity");
-    if (!current.impact.allowed)
-      throw new SkctlError("CONFIG_CONFLICT", "Rebind changes the Installed Skill identity");
-    const owner = current.owner!;
-    if (
-      current.installed.some(
-        (item) => item !== current.item && item.source === owner.id && item.path === current.path,
+export const rebindSkill = Effect.fnUntraced(function* (request: ReviewedRebindRequest) {
+  if (!Schema.is(reviewedRebindRequestSchema)(request))
+    return yield* new InvalidArgument({ message: "Reviewed rebind impact is required" });
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const current = yield* capture(request);
+      if (!sameReview(request.reviewedImpact, current.impact))
+        return yield* new ConfigConflict({ message: "Rebind impact changed after review" });
+      if (current.impact.proof === "unprovable")
+        return yield* new RebindUnprovable({
+          message: "Cannot prove the Installed Skill identity",
+        });
+      if (!current.impact.allowed)
+        return yield* new ConfigConflict({
+          message: "Rebind changes the Installed Skill identity",
+        });
+      const owner = current.owner!;
+      if (
+        current.installed.some(
+          (item) => item !== current.item && item.source === owner.id && item.path === current.path,
+        )
       )
-    )
-      throw new SkctlError("CONFIG_CONFLICT", "Rebind destination is already installed");
-    const installed = current.installed.map((item) =>
-      item === current.item
-        ? {
-            ...item,
-            source: owner.id,
-            path: current.path,
-            bindingDigest: owner.bindingDigest,
-            identityEvidence: {
-              status: "known" as const,
-              canonicalOrigin: owner.origin,
-              originRelativeSkillRoot: current.root!,
-            },
-          }
-        : item,
-    );
-    const targets = current.documents.map((doc) => {
-      let next = doc.text;
-      for (const membership of current.impact.directMemberships.filter(
-        (item) => item.owner.file === doc.file,
-      )) {
-        next = edit(
-          next,
-          ["collections", membership.collection, "members", membership.name, "source"],
-          request.owner,
+        return yield* new ConfigConflict({ message: "Rebind destination is already installed" });
+      const installed = current.installed.map((item) =>
+        item === current.item
+          ? {
+              ...item,
+              source: owner.id,
+              path: current.path,
+              bindingDigest: owner.bindingDigest,
+              identityEvidence: {
+                status: "known" as const,
+                canonicalOrigin: owner.origin,
+                originRelativeSkillRoot: current.root!,
+              },
+            }
+          : item,
+      );
+      const targets = yield* Effect.all(
+        current.documents.map((doc) =>
+          Effect.gen(function* () {
+            let next = doc.text;
+            for (const membership of current.impact.directMemberships.filter(
+              (item) => item.owner.file === doc.file,
+            )) {
+              next = edit(
+                next,
+                ["collections", membership.collection, "members", membership.name, "source"],
+                request.owner,
+              );
+              next = edit(
+                next,
+                ["collections", membership.collection, "members", membership.name, "path"],
+                current.path,
+              );
+            }
+            return {
+              target: doc.file,
+              bytes: next,
+              value: yield* parseDocument(next, doc.file, doc.level),
+              changed: next !== doc.text,
+            };
+          }),
+        ),
+      );
+      // Only the two address fields are edited — the alias key, disclose,
+      // description and every unrelated entry stay byte for byte.
+      const agentTargets: { target: string; bytes: string }[] = [];
+      for (const agent of current.agentDocuments ?? []) {
+        // The value is parsed from this document's own text, so surgery can
+        // never be computed from a different read.
+        const value = yield* validateAgentDocumentText(agent.text, agent.file);
+        if (!value.skills) continue;
+        const matches = Object.entries(value.skills).filter(
+          ([, entry]) => entry.source === request.source && entry.path === request.path,
         );
-        next = edit(
-          next,
-          ["collections", membership.collection, "members", membership.name, "path"],
-          current.path,
-        );
+        if (!matches.length) continue;
+        yield* rejectDuplicates(agent.text, agent.file);
+        let next = agent.text;
+        for (const [alias] of matches) {
+          next = edit(next, ["skills", alias, "source"], owner.id);
+          next = edit(next, ["skills", alias, "path"], current.path);
+        }
+        yield* validateAgentDocumentFinal(next, agent.file);
+        agentTargets.push({ target: agent.file, bytes: next });
       }
-      return {
-        target: doc.file,
-        bytes: next,
-        value: parseDocument(next, doc.file, doc.level),
-        changed: next !== doc.text,
+      const env = yield* WorkspaceEnv;
+      yield* resolveEffectiveCollections({
+        workspace: current.workspace.view,
+        capture: current.captured,
+        state: { installed, configs: current.captured.state.configs },
+        inputs: configInputs(
+          env,
+          current.workspace.view.project.resolution === "global-only"
+            ? undefined
+            : current.workspace.view.project.root,
+        ),
+        override: targets.map(({ target, value }) => ({ file: target, value })),
+      });
+      const stateContents = {
+        version: 4,
+        generation: current.captured.state.generation + 1,
+        installed,
+        configs: current.captured.state.configs,
       };
-    });
-    await resolveEffectiveCollections(
-      options,
-      current.workspace.value,
-      { installed, configs: current.captured.state.configs },
-      coordinator,
-      targets.map(({ target, value }) => ({ file: target, value })),
-    );
-    if (operation?.signal?.aborted) throw new SkctlError("CANCELLED", "Rebind cancelled");
-    const state = {
-      version: 4,
-      generation: current.captured.state.generation + 1,
-      installed,
-      configs: current.captured.state.configs,
-    };
-    await coordinator.publish(
-      [
-        ...targets.filter((item) => item.changed).map(({ target, bytes }) => ({ target, bytes })),
-        { target: join(coordinator.root, "state.json"), bytes: `${JSON.stringify(state)}\n` },
-      ],
-      current.captured.state.generation,
-      current.readSet,
-    );
-    return { value: undefined, diagnostics: current.workspace.diagnostics };
-  });
-}
+      yield* state.publish(
+        [
+          ...targets.filter((item) => item.changed).map(({ target, bytes }) => ({ target, bytes })),
+          ...agentTargets,
+          { target: join(state.root, "state.json"), bytes: `${JSON.stringify(stateContents)}\n` },
+        ],
+        current.captured.state.generation,
+        current.readSet,
+      );
+      return { value: undefined, diagnostics: current.workspace.diagnostics };
+    }),
+  );
+});

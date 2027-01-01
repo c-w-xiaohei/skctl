@@ -6,6 +6,7 @@ import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEscape } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 function textIn(node: Renderable): string {
   return [
@@ -67,7 +68,9 @@ function exposureProjection(): WorkspaceView {
 
 test("RENDER Current Exposure restores its native path, offset, and browser focus after Collection route return", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(exposureProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(exposureProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 24 },
   );
   try {

@@ -16,6 +16,7 @@ import { skillAddressKey, type ReaderState } from "../src/types";
 import { readerContent, readerProjection, readerSecondContent } from "./installed-reader.fixture";
 import { enterLive, parsedEscape } from "./reader-test-controls";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreBoundary } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
@@ -31,7 +32,7 @@ async function mountReader(width = 90, height = 13, maintenance: ActionRecord[] 
   };
   const setup = await testRender(
     () => {
-      const owner = createReaderOwner(directSourceCore(projection));
+      const owner = createReaderOwner(directSourceCore(projection), testCoreBoundary());
       for (const content of [readerSecondContent, readerContent]) {
         owner.select(content.address);
         owner.patch({ text: content.markdownText, rawText: content.rawText });

@@ -1,5 +1,16 @@
 import { Option, type Command } from "commander";
-import { SkctlError, type ConfigWriteResult } from "@skctl/core";
+import { InvalidArgument } from "@skctl/core";
+import type { ConfigWriteResult } from "@skctl/core";
+
+/** Filesystem outcomes of a user-named path are expected input errors, not defects:
+ *  report the operation and target path plus the bare syscall reason, never host internals. */
+export const filesystemFailure = (operation: string, file: string) => (error: unknown) => {
+  const code =
+    typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+      ? error.code
+      : "filesystem failure";
+  return new InvalidArgument({ message: `${operation} ${file}: ${code}` });
+};
 
 export function formatChange(result: ConfigWriteResult, message = "Updated configuration") {
   const at = `at ${result.level} level in ${result.file}`;
@@ -12,7 +23,7 @@ export function formatObservation(value: unknown, json: boolean, lines: readonly
 
 export function revision(value: string) {
   if (/^[a-f0-9]{40}$/u.test(value)) return value;
-  throw new SkctlError("INVALID_ARGUMENT", "Revision must be an exact 40-hex commit");
+  throw new InvalidArgument({ message: "Revision must be an exact 40-hex commit" });
 }
 
 export function sourceBinding(

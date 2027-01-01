@@ -5,6 +5,7 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { openAllInstalledSkills, parsedEscape } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test.each([120, 60])(
   "filter stays contextual and applies exact Source with visible counts at %i columns",
@@ -23,7 +24,7 @@ test.each([120, 60])(
       ],
     };
     const setup = await testRender(
-      () => <App core={directSourceCore(projection)} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
       { width, height: width === 60 ? 16 : 30 },
     );
     const click = async (id: string, row = 0) => {
@@ -90,7 +91,9 @@ test.each([120, 60])(
 
 test("minimum terminal keeps clear and close inside the popover even with a long query", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 13 },
   );
   try {

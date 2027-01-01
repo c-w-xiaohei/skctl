@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { setConfigReadHookForTest } from "../../src/config/document";
 import { StateCoordinator } from "../../src/storage/state";
 import { exposureHierarchy } from "../../../sktui/src/collections/state";
+import { Effect } from "effect";
+import { failure, run, runExit } from "../effect-kit";
 test("PROJ-001 resolves an exact nearest Config project root", async () => {
   const root = await mkdtemp(join(tmpdir(), "skctl-projection-root-"));
   const nested = join(root, "nested", "child");
@@ -14,7 +16,7 @@ test("PROJ-001 resolves an exact nearest Config project root", async () => {
     process.env.SKCTL_STATE_DIR = state;
     await mkdir(nested, { recursive: true });
     await writeFile(join(root, "skctl.jsonc"), "{}\n");
-    const projection = (await api.getWorkspace({ cwd: nested })).value;
+    const projection = (await run(api.getWorkspace(), { cwd: nested })).value;
     expect(projection.project).toEqual({ root, resolution: "nearest-config" });
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -28,7 +30,7 @@ test("PROJ-002 reports missing Global Project and Local Config files with empty 
   try {
     process.env.SKCTL_STATE_DIR = state;
     await writeFile(join(root, "skctl.jsonc"), "{}\n");
-    const projection = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+    const projection = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global })).value;
     expect(
       projection.configs.map(({ level, file, direct }) => [level, file.status, direct]),
     ).toEqual([
@@ -65,7 +67,7 @@ test("PROJ-003/021 contains an invalid sibling while retaining valid direct fact
       '{ "sources": { "local": { "kind": "local", "path": "./skills", "root": "" } } }',
     );
     await writeFile(join(root, "skctl.local.jsonc"), "{ invalid");
-    const projection = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+    const projection = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global })).value;
     expect(projection.configs.map((view) => view.level)).toEqual(["global", "project", "local"]);
     expect(projection.configs[0]!.file.status).toBe("missing");
     expect(projection.configs[1]!.direct.sources[0]!.ref.owner.level).toBe("project");
@@ -91,7 +93,7 @@ test("PROJ invalid Config reports its exact file, pointer, and validation cause 
       project,
       JSON.stringify({ sources: { source: { kind: "local", path: 42, root: "" } } }),
     );
-    const workspace = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+    const workspace = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global })).value;
     const invalid = workspace.configs.find((config) => config.level === "project")!;
     expect(invalid.file).toMatchObject({
       status: "invalid",
@@ -120,7 +122,7 @@ test("PROJ invalid qualified Collection IDs stay contained as invalid Config dia
       project,
       JSON.stringify({ collections: { "not valid": {} }, use: ["not valid"] }),
     );
-    const workspace = (await api.getWorkspace({ cwd: root })).value;
+    const workspace = (await run(api.getWorkspace(), { cwd: root })).value;
     const invalid = workspace.configs.find((config) => config.level === "project")!;
     expect(invalid.file).toMatchObject({ status: "invalid", file: project });
     expect(invalid.file.problem).toMatchObject({
@@ -210,7 +212,8 @@ test("PROJ contains invalid Source and Config Source bindings without discarding
       ],
     ] as const) {
       await writeFile(project, JSON.stringify(declaration));
-      const workspace = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+      const workspace = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global }))
+        .value;
       const invalid = workspace.configs.find((config) => config.level === "project")!;
       expect(invalid.file).toMatchObject({
         status: "invalid",
@@ -248,7 +251,7 @@ test("PROJ attributes invalid local reusable Config bytes to its host Config Sou
       project,
       JSON.stringify({ configSources: { shared: { kind: "local", path: "./module", root: "" } } }),
     );
-    const workspace = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+    const workspace = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global })).value;
     const invalid = workspace.configs.find((config) => config.level === "project")!;
     expect(invalid.file).toMatchObject({
       status: "invalid",
@@ -289,11 +292,11 @@ test("PROJ-012/013/014/015/018 reports complete effective projection, Installed 
         use: ["exposed"],
       }),
     );
-    await api.installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["review"] },
-    );
-    const projection = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+    await run(api.installSkills({ source: "source", paths: ["review"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
+    const projection = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global })).value;
     expect(projection.effective).toMatchObject({
       status: "complete",
       agent: {
@@ -355,12 +358,12 @@ test("PROJ-015 projects selector-local member paths and Collection Use owners", 
       }),
     );
     await writeFile(local, JSON.stringify({ use: ["base"] }));
-    await api.installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["review"] },
-    );
+    await run(api.installSkills({ source: "source", paths: ["review"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
     const core = { cwd: root, userConfigPath: global };
-    const projection = (await api.getWorkspace(core)).value;
+    const projection = (await run(api.getWorkspace(), core)).value;
     const installed = projection.installedSkills[0]!;
     expect(installed.selectorViews).toEqual({
       status: "complete",
@@ -408,12 +411,12 @@ test("PROJ-015 projects selector-local member paths and Collection Use owners", 
     });
     expect(installed.primary).toBe("alpha:review");
     expect(installed.aliases).toEqual(["base:review"]);
-    const browsed = (await api.browseCatalog(core, { collection: "alpha" })).value;
+    const browsed = (await run(api.browseCatalog({ collection: "alpha" }), core)).value;
     expect(browsed).toMatchObject({ status: "available" });
     if (browsed.status === "available")
       expect(browsed.items).toEqual([expect.objectContaining({ selector: "alpha:review" })]);
     await writeFile(local, "{ invalid");
-    expect((await api.getWorkspace(core)).value.installedSkills[0]!.selectorViews).toEqual({
+    expect((await run(api.getWorkspace(), core)).value.installedSkills[0]!.selectorViews).toEqual({
       status: "unavailable",
     });
   } finally {
@@ -444,12 +447,12 @@ test("PROJ Reference-reachable Collections contribute management selectors witho
         use: ["root"],
       }),
     );
-    await api.installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["review"] },
-    );
+    await run(api.installSkills({ source: "source", paths: ["review"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
     const core = { cwd: root, userConfigPath: global };
-    const projection = (await api.getWorkspace(core)).value;
+    const projection = (await run(api.getWorkspace(), core)).value;
     const installed = projection.installedSkills[0]!;
     expect(installed.selectorViews).toEqual({
       status: "complete",
@@ -478,14 +481,14 @@ test("PROJ Reference-reachable Collections contribute management selectors witho
       status: "complete",
       agent: { catalog: [{ selector: "child:ready", aliases: [] }] },
     });
-    expect((await api.browseCatalog(core, {})).value).toMatchObject({
+    expect((await run(api.browseCatalog({}), core)).value).toMatchObject({
       scope: { kind: "root" },
       items: [{ kind: "collection", id: "root" }],
     });
-    expect((await api.browseCatalog(core, { collection: "root" })).value).toMatchObject({
+    expect((await run(api.browseCatalog({ collection: "root" }), core)).value).toMatchObject({
       items: [{ kind: "collection", id: "child" }],
     });
-    expect((await api.browseCatalog(core, { collection: "child" })).value).toMatchObject({
+    expect((await run(api.browseCatalog({ collection: "child" }), core)).value).toMatchObject({
       items: [{ kind: "skill", selector: "child:ready" }],
     });
   } finally {
@@ -523,11 +526,11 @@ test("PROJ Reference paths deduplicate linked selectors and Current Exposure fac
         use: ["root"],
       }),
     );
-    await api.installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["review"] },
-    );
-    const projection = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+    await run(api.installSkills({ source: "source", paths: ["review"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
+    const projection = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global })).value;
     const installed = projection.installedSkills[0]!;
     expect(installed.selectorViews).toMatchObject({
       status: "complete",
@@ -607,10 +610,10 @@ test("PROJ-016/017 excludes a drifted Local owner from Agent disclosure and sele
       }),
     );
     process.env.SKCTL_STATE_DIR = state;
-    await api.installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["review"] },
-    );
+    await run(api.installSkills({ source: "source", paths: ["review"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
     await writeFile(
       join(root, "skctl.jsonc"),
       JSON.stringify({
@@ -620,18 +623,18 @@ test("PROJ-016/017 excludes a drifted Local owner from Agent disclosure and sele
       }),
     );
     const core = { cwd: root, userConfigPath: global };
-    const workspace = (await api.getWorkspace(core)).value;
+    const workspace = (await run(api.getWorkspace(), core)).value;
     expect(workspace.installedSkills[0]).toMatchObject({ owner: { health: "drifted" } });
     expect(workspace.installedSkills[0]!.source).toBeUndefined();
-    expect((await api.browseCatalog(core, { collection: "team" })).value).toMatchObject({
+    expect((await run(api.browseCatalog({ collection: "team" }), core)).value).toMatchObject({
       status: "available",
       items: [],
     });
-    await expect(api.loadSkill(core, { selector: "team:review" })).rejects.toMatchObject({
+    expect(failure(await runExit(api.loadSkill({ selector: "team:review" }), core))).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(
-      (await api.loadInstalledSkill(core, { address: { source: "source", path: "review" } }))
+      (await run(api.loadInstalledSkill({ address: { source: "source", path: "review" } }), core))
         .markdownText,
     ).toContain("body");
     await writeFile(
@@ -641,16 +644,16 @@ test("PROJ-016/017 excludes a drifted Local owner from Agent disclosure and sele
         use: ["team"],
       }),
     );
-    expect((await api.getWorkspace(core)).value.installedSkills[0]).toMatchObject({
+    expect((await run(api.getWorkspace(), core)).value.installedSkills[0]).toMatchObject({
       owner: { health: "missing" },
     });
-    expect((await api.browseCatalog(core, { collection: "team" })).value).toMatchObject({
+    expect((await run(api.browseCatalog({ collection: "team" }), core)).value).toMatchObject({
       status: "available",
       items: [],
     });
-    await expect(
-      api.readResource(core, { selector: "team:review", path: "SKILL.md" }),
-    ).rejects.toMatchObject({
+    expect(
+      failure(await runExit(api.readResource({ selector: "team:review", path: "SKILL.md" }), core)),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
   } finally {
@@ -684,7 +687,7 @@ test("PROJ-019 sorts direct and contributed projection groups deterministically"
         configSources: { shared: { kind: "local", path: "./reusable", root: "" } },
       }),
     );
-    const project = (await api.getWorkspace({ cwd: root })).value.configs[1]!;
+    const project = (await run(api.getWorkspace(), { cwd: root })).value.configs[1]!;
     expect(project.direct.sources.map((source) => source.id)).toEqual(["alpha", "zebra"]);
     expect(project.contributed.sources.map((source) => source.id)).toEqual([
       "shared/alpha",
@@ -729,7 +732,7 @@ test("PROJ-019 attributes nested Config Source contributions by exact owner and 
       }),
     );
     const core = { cwd: root };
-    const project = (await api.getWorkspace(core)).value.configs.find(
+    const project = (await run(api.getWorkspace(), core)).value.configs.find(
       (config) => config.level === "project",
     )!;
     expect(
@@ -757,7 +760,9 @@ test("PROJ-019 attributes nested Config Source contributions by exact owner and 
         collections: { "team/inner": {} },
       }),
     );
-    await expect(api.getWorkspace(core)).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(failure(await runExit(api.getWorkspace(), core))).toMatchObject({
+      code: "CONFIG_CONFLICT",
+    });
     await writeFile(
       nestedConfig,
       JSON.stringify({
@@ -765,7 +770,7 @@ test("PROJ-019 attributes nested Config Source contributions by exact owner and 
         collections: { inner: {} },
       }),
     );
-    await expect(api.getWorkspace(core)).rejects.toMatchObject({
+    expect(failure(await runExit(api.getWorkspace(), core))).toMatchObject({
       code: "CONFIG_CONFLICT",
       message: "Collection is declared more than once: shared/team/inner",
     });
@@ -805,14 +810,16 @@ test("PROJ-020 captures every concrete Config and private state exactly once und
       JSON.stringify({ sources: { shared: { kind: "local", path: "./skills", root: "" } } }),
     );
     const coordinator = new StateCoordinator(state),
-      digest = await coordinator.publishConfig(applied);
-    await coordinator.write(
-      { installed: [], configs: { remote: { commit: "a".repeat(40), digest } } },
-      0,
+      digest = await Effect.runPromise(coordinator.publishConfig(applied));
+    await Effect.runPromise(
+      coordinator.write(
+        { installed: [], configs: { remote: { commit: "a".repeat(40), digest } } },
+        0,
+      ),
     );
     stateReads = 0;
     setConfigReadHookForTest((path) => configReads.set(path, (configReads.get(path) ?? 0) + 1));
-    await api.getWorkspace({
+    await run(api.getWorkspace(), {
       cwd: root,
       userConfigPath: global,
       sourceTransport: () => {
@@ -857,20 +864,24 @@ test("PROJ-005 projects adopted Remote Config Source commit and contributions wi
       }),
     );
     const coordinator = new StateCoordinator(state);
-    const digest = await coordinator.publishConfig(
-      Buffer.from(
-        JSON.stringify({
-          sources: { shared: { kind: "local", path: "./skills", root: "" } },
-          collections: { reviews: {} },
-        }),
+    const digest = await Effect.runPromise(
+      coordinator.publishConfig(
+        Buffer.from(
+          JSON.stringify({
+            sources: { shared: { kind: "local", path: "./skills", root: "" } },
+            collections: { reviews: {} },
+          }),
+        ),
       ),
     );
-    await coordinator.write(
-      { installed: [], configs: { remote: { commit: "b".repeat(40), digest } } },
-      0,
+    await Effect.runPromise(
+      coordinator.write(
+        { installed: [], configs: { remote: { commit: "b".repeat(40), digest } } },
+        0,
+      ),
     );
     const config = (
-      await api.getWorkspace({
+      await run(api.getWorkspace(), {
         cwd: root,
         sourceTransport: () => {
           throw new Error("workspace projection must not acquire a provider");
@@ -921,7 +932,8 @@ test("PROJ-004/006 preserves Config Source host and reusable declaration owners 
           configSources: { shared: { kind: "local", path: "./reusable", root: "" } },
         }),
       );
-      const projection = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+      const projection = (await run(api.getWorkspace(), { cwd: root, userConfigPath: global }))
+        .value;
       const config = projection.configs.find((config) => config.level === level)!;
       expect(config.contributed.sources).toEqual([
         expect.objectContaining({

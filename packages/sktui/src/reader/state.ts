@@ -1,6 +1,7 @@
-import { SkctlError, type Diagnostic } from "@skctl/core";
+import type { Diagnostic } from "@skctl/core";
 import { createSignal, untrack } from "solid-js";
 import { skillAddressKey, type ReaderState } from "../types";
+import { CoreFailure, type CoreBoundary } from "../core-runtime";
 
 export type ReaderAddress = { readonly source: string; readonly path: string };
 type ReaderContent = Pick<
@@ -21,9 +22,9 @@ const initialReader = (address: ReaderAddress): ReaderState => ({
   detailsScroll: 0,
   resources: [],
 });
-const cancelled = (error: unknown) => error instanceof SkctlError && error.code === "CANCELLED";
+const cancelled = (error: unknown) => error instanceof CoreFailure && error.code === "CANCELLED";
 const diagnostic = (error: unknown): Diagnostic => ({
-  code: error instanceof SkctlError ? error.code : "INTERNAL",
+  code: error instanceof CoreFailure ? error.code : "INTERNAL",
   severity: "warning",
   message: error instanceof Error ? error.message : "Operation failed",
 });
@@ -31,8 +32,8 @@ const diagnostic = (error: unknown): Diagnostic => ({
 /** App-owned installed payloads and two independent read transports; no navigation policy. */
 export function createReaderOwner(
   content: ReaderContent,
+  boundary: CoreBoundary,
   onAcceptedFailure: () => void = () => {},
-  environment: import("@skctl/core").CoreOptions = { cwd: process.cwd() },
 ) {
   const [snapshot, setSnapshot] = createSignal<ReaderCache>({ cache: {}, epochs: {} });
   const state = () => untrack(snapshot);
@@ -48,7 +49,13 @@ export function createReaderOwner(
         readonly epoch: number;
       }
     | undefined;
-  let resourceController: AbortController | undefined;
+  let resourceRequest:
+    | {
+        readonly controller: AbortController;
+        readonly address: ReaderAddress;
+        readonly epoch: number;
+      }
+    | undefined;
   const laneKey = (address: ReaderAddress, lane: Lane) => `${skillAddressKey(address)}:${lane}`;
   const write = (key: string, value: Partial<ReaderState>, epochs = state().epochs) => {
     const previous = state();
@@ -115,11 +122,9 @@ export function createReaderOwner(
     contentRequest = request;
     const active = () => !closed && contentRequest === request && !controller.signal.aborted;
     try {
-      const value = await content.loadInstalledSkill(
-        environment,
-        { address },
-        { signal: controller.signal },
-      );
+      const value = await boundary.runCore(content.loadInstalledSkill({ address }), {
+        signal: controller.signal,
+      });
       if (!active()) return undefined;
       accept(address, "content", epoch, {
         text: value.markdownText,
@@ -138,7 +143,7 @@ export function createReaderOwner(
       if (contentRequest === request) contentRequest = undefined;
     }
   };
-  // List/body share a transport and address epoch, but stale promises still return Core results.
+  // List/body share one transport lane; a new request cancels the previous one.
   const resource = async <T>(
     address: ReaderAddress,
     initial: Partial<ReaderState>,
@@ -146,14 +151,24 @@ export function createReaderOwner(
     settled: (value: T) => Partial<ReaderState>,
   ) => {
     if (closed) return undefined;
-    resourceController?.abort();
+    const replaced = resourceRequest;
+    if (replaced) {
+      // A replaced cross-address request gets no settlement, so retire its lane before aborting.
+      if (skillAddressKey(replaced.address) !== skillAddressKey(address))
+        accept(replaced.address, "resource", replaced.epoch, {
+          resourceLevel: "list",
+          resourceLoading: false,
+        });
+      replaced.controller.abort();
+    }
     const controller = new AbortController();
-    resourceController = controller;
     const epoch = start(address, "resource", {
       ...initial,
       resourceLoading: true,
       error: undefined,
     });
+    const request = { controller, address, epoch };
+    resourceRequest = request;
     try {
       const value = await read(controller.signal);
       if (!closed) {
@@ -168,7 +183,7 @@ export function createReaderOwner(
       if (!closed && !cancelled(error)) failure(address, "resource", epoch, diagnostic(error));
       return undefined;
     } finally {
-      if (resourceController === controller) resourceController = undefined;
+      if (resourceRequest === request) resourceRequest = undefined;
     }
   };
   return {
@@ -269,14 +284,14 @@ export function createReaderOwner(
       resource(
         address,
         { resourceLevel: "list" },
-        (signal) => content.listInstalledResources(environment, { address }, { signal }),
+        (signal) => boundary.runCore(content.listInstalledResources({ address }), { signal }),
         (resources) => ({ resources, resourcesLoaded: true }),
       ),
     read: (address: ReaderAddress, path: string) =>
       resource(
         address,
         { selectedResource: path, resource: undefined, resourceLevel: "content" },
-        (signal) => content.readInstalledResource(environment, { address, path }, { signal }),
+        (signal) => boundary.runCore(content.readInstalledResource({ address, path }), { signal }),
         (value) => ({ selectedResource: value.path, resource: value, resourceLevel: "content" }),
       ),
     cancelContent,
@@ -284,7 +299,7 @@ export function createReaderOwner(
       if (closed) return;
       closed = true;
       cancelContent();
-      resourceController?.abort();
+      resourceRequest?.controller.abort();
     },
   };
 }

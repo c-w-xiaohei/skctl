@@ -29,11 +29,12 @@ test("CLI-002 process agent browse writes an agent-ready root catalog", async ()
       join(configHome, "skctl", "config.jsonc"),
       JSON.stringify({ agents: { opencode: "managed" } }),
     );
+    // The setup runs through the CLI host entrypoint, like every other consumer.
     const setup = Bun.spawn({
       cmd: [
         process.execPath,
         "--eval",
-        `import { installSkills } from ${JSON.stringify(join(import.meta.dir, "../../src/installed/install.ts"))}; await installSkills({cwd:${JSON.stringify(root)}},{source:"source", paths:["review"]});`,
+        `import { runMain } from ${JSON.stringify(join(import.meta.dir, "../../../skctl/src/main.ts"))}; const code = await runMain(["install", "source", "review"], { cwd: ${JSON.stringify(root)} }); if (code) process.exit(code);`,
       ],
       stdout: "pipe",
       stderr: "pipe",

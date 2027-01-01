@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { failure, run, runExit } from "../effect-kit";
 async function git(cwd: string, ...args: string[]) {
   const child = Bun.spawn({ cmd: ["git", ...args], cwd, stdout: "pipe", stderr: "pipe" });
   const output = await new Response(child.stdout).text();
@@ -42,21 +43,27 @@ async function fixture() {
     userConfigPath: join(root, "user.jsonc"),
     sourceTransport: () => bare,
   };
-  await api.registerSource(core, {
-    level: "project",
-    id: "team",
-    binding: {
-      kind: "git",
-      origin: "https://example.test/preview.git",
-      root: "skills",
-      ref: "main",
-    },
-  });
-  await api.installSkills(core, {
-    source: "team",
-    paths: ["review"],
-    exactRevision: await git(work, "rev-parse", "HEAD"),
-  });
+  await run(
+    api.registerSource({
+      level: "project",
+      id: "team",
+      binding: {
+        kind: "git",
+        origin: "https://example.test/preview.git",
+        root: "skills",
+        ref: "main",
+      },
+    }),
+    core,
+  );
+  await run(
+    api.installSkills({
+      source: "team",
+      paths: ["review"],
+      exactRevision: await git(work, "rev-parse", "HEAD"),
+    }),
+    core,
+  );
   const commit = async () => {
     await git(work, "add", "-A");
     await git(work, "commit", "-m", "change");
@@ -90,7 +97,7 @@ test("preview compares installed bytes to the checked commit, covers every chang
     await writeFile(join(f.skill, "image.bin"), Buffer.from([0, 1, 3]));
     await chmod(join(f.skill, "mode.sh"), 0o755);
     await f.commit();
-    const checked = (await api.checkUpdate(f.core, { source: "team" })).value;
+    const checked = (await run(api.checkUpdate({ source: "team" }), f.core)).value;
     const config = await readFile(join(f.root, "skctl.jsonc"));
     const state = await readFile(join(f.root, "state", "state.json"));
     await writeFile(
@@ -99,12 +106,15 @@ test("preview compares installed bytes to the checked commit, covers every chang
     );
     await f.commit();
     const preview = (
-      await api.previewUpdate(f.core, {
-        source: "team",
-        path: "review",
-        exactRevision: checked.exactRevision,
-        expectedBaseline: checked.baseline!,
-      })
+      await run(
+        api.previewUpdate({
+          source: "team",
+          path: "review",
+          exactRevision: checked.exactRevision,
+          expectedBaseline: checked.baseline!,
+        }),
+        f.core,
+      )
     ).value;
     expect(preview.status).toBe("ready");
     if (preview.status !== "ready") throw new Error("Expected remote comparison");
@@ -139,23 +149,31 @@ test("preview compares installed bytes to the checked commit, covers every chang
     expect(await readFile(join(f.root, "skctl.jsonc"))).toEqual(config);
     expect(await readFile(join(f.root, "state", "state.json"))).toEqual(state);
     expect(
-      (await api.loadInstalledSkill(f.core, { address: { source: "team", path: "review" } }))
+      (await run(api.loadInstalledSkill({ address: { source: "team", path: "review" } }), f.core))
         .rawText,
     ).toContain("Old instructions");
-    await api.updateSkills(f.core, {
-      source: "team",
-      paths: ["review"],
-      exactRevision: checked.exactRevision,
-      expectedBaseline: checked.baseline,
-    });
-    await expect(
-      api.previewUpdate(f.core, {
+    await run(
+      api.updateSkills({
         source: "team",
-        path: "review",
+        paths: ["review"],
         exactRevision: checked.exactRevision,
-        expectedBaseline: checked.baseline!,
+        expectedBaseline: checked.baseline,
       }),
-    ).rejects.toMatchObject({ code: "TRANSACTION_CONFLICT" });
+      f.core,
+    );
+    expect(
+      failure(
+        await runExit(
+          api.previewUpdate({
+            source: "team",
+            path: "review",
+            exactRevision: checked.exactRevision,
+            expectedBaseline: checked.baseline!,
+          }),
+          f.core,
+        ),
+      ),
+    ).toMatchObject({ code: "TRANSACTION_CONFLICT" });
   } finally {
     await f.dispose();
   }
@@ -165,14 +183,17 @@ test("preview of a removed Root shows deleted installed files, never a fabricate
   try {
     await rm(f.skill, { recursive: true });
     await f.commit();
-    const checked = (await api.checkUpdate(f.core, { source: "team" })).value;
+    const checked = (await run(api.checkUpdate({ source: "team" }), f.core)).value;
     const preview = (
-      await api.previewUpdate(f.core, {
-        source: "team",
-        path: "review",
-        exactRevision: checked.exactRevision,
-        expectedBaseline: checked.baseline!,
-      })
+      await run(
+        api.previewUpdate({
+          source: "team",
+          path: "review",
+          exactRevision: checked.exactRevision,
+          expectedBaseline: checked.baseline!,
+        }),
+        f.core,
+      )
     ).value;
     expect(preview).toMatchObject({ status: "ready", removed: true });
     if (preview.status === "ready")
@@ -184,25 +205,25 @@ test("preview of a removed Root shows deleted installed files, never a fabricate
 test("preview rejects stale baselines, missing exact commits, unsafe addresses and cancellation", async () => {
   const f = await fixture();
   try {
-    const checked = (await api.checkUpdate(f.core, { source: "team" })).value;
+    const checked = (await run(api.checkUpdate({ source: "team" }), f.core)).value;
     const request = {
       source: "team",
       path: "review",
       exactRevision: checked.exactRevision,
       expectedBaseline: checked.baseline!,
     };
-    await expect(
-      api.previewUpdate(f.core, { ...request, expectedBaseline: "stale" }),
-    ).rejects.toMatchObject({ code: "TRANSACTION_CONFLICT" });
-    await expect(
-      api.previewUpdate(f.core, { ...request, exactRevision: undefined }),
-    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
-    await expect(
-      api.previewUpdate(f.core, { ...request, path: "../review" }),
-    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
-    await expect(
-      api.previewUpdate(f.core, request, { signal: AbortSignal.abort() }),
-    ).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(
+      failure(await runExit(api.previewUpdate({ ...request, expectedBaseline: "stale" }), f.core)),
+    ).toMatchObject({ code: "TRANSACTION_CONFLICT" });
+    expect(
+      failure(await runExit(api.previewUpdate({ ...request, exactRevision: undefined }), f.core)),
+    ).toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(
+      failure(await runExit(api.previewUpdate({ ...request, path: "../review" }), f.core)),
+    ).toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(
+      failure(await runExit(api.previewUpdate(request), f.core, AbortSignal.abort())),
+    ).toMatchObject({ code: "CANCELLED" });
   } finally {
     await f.dispose();
   }
@@ -210,22 +231,28 @@ test("preview rejects stale baselines, missing exact commits, unsafe addresses a
 test("local live content is explicitly unavailable rather than compared with itself", async () => {
   const f = await fixture();
   try {
-    await api.registerSource(f.core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./work", root: "skills" },
-    });
-    await api.installSkills(f.core, { source: "local", paths: ["review"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./work", root: "skills" },
+      }),
+      f.core,
+    );
+    await run(api.installSkills({ source: "local", paths: ["review"] }), f.core);
     await writeFile(join(f.skill, "removed.txt"), "Changed in place\n");
-    const checked = (await api.checkUpdate(f.core, { source: "local" })).value;
+    const checked = (await run(api.checkUpdate({ source: "local" }), f.core)).value;
     const state = await readFile(join(f.root, "state", "state.json"));
     expect(
       (
-        await api.previewUpdate(f.core, {
-          source: "local",
-          path: "review",
-          expectedBaseline: checked.baseline!,
-        })
+        await run(
+          api.previewUpdate({
+            source: "local",
+            path: "review",
+            expectedBaseline: checked.baseline!,
+          }),
+          f.core,
+        )
       ).value,
     ).toEqual({
       address: { source: "local", path: "review" },
@@ -244,14 +271,17 @@ test("large and aggregate-limited files remain listed without acquiring unbounde
     for (let i = 0; i < 5; i++)
       await writeFile(join(f.skill, `text-${i}.txt`), "x".repeat(1048576));
     await f.commit();
-    const checked = (await api.checkUpdate(f.core, { source: "team" })).value;
+    const checked = (await run(api.checkUpdate({ source: "team" }), f.core)).value;
     const result = (
-      await api.previewUpdate(f.core, {
-        source: "team",
-        path: "review",
-        exactRevision: checked.exactRevision,
-        expectedBaseline: checked.baseline!,
-      })
+      await run(
+        api.previewUpdate({
+          source: "team",
+          path: "review",
+          exactRevision: checked.exactRevision,
+          expectedBaseline: checked.baseline!,
+        }),
+        f.core,
+      )
     ).value;
     if (result.status !== "ready") throw new Error("Expected remote preview");
     expect(result.files).toHaveLength(6);

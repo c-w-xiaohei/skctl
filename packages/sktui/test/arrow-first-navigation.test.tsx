@@ -33,6 +33,10 @@ import {
   parsedEnter as rawParsedEnter,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { Effect } from "effect";
+import type { OperationResult } from "@skctl/core";
+import { testCoreRuntime } from "./test-core-runtime";
+const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
 async function parsedArrow(
   setup: Awaited<ReturnType<typeof testRender>>,
   direction: "up" | "down" | "left" | "right",
@@ -59,14 +63,18 @@ test("arrow-first browser selection reads directly, cycles Reader views, and ret
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            loads.push(request.address.path);
-            return request.address.path === readerSecondAddress.path
-              ? readerSecondContent
-              : readerContent;
-          },
-          listInstalledResources: async () => readerResources,
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              loads.push(request.address.path);
+              return Effect.succeed(
+                request.address.path === readerSecondAddress.path
+                  ? readerSecondContent
+                  : readerContent,
+              );
+            }),
+          listInstalledResources: () => Effect.succeed(readerResources),
         })}
         exit={() => {}}
       />
@@ -132,28 +140,30 @@ test("update workbench arrows preserve selection and Escape leaves without apply
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-          checkUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            observations.push(request);
-            return {
-              value: {
-                source: request.source,
-                kind: "github",
-                exactRevision: "arrow-review",
-                changed: [{ path: "guide", name: "guide", description: "Changed guide" }],
-                added: [],
-                removed: [],
-                unchanged: [],
-                baseline: "baseline:test",
-              },
-              diagnostics: [],
-            };
-          },
-          updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            updates.push(request);
-            return { value: undefined, diagnostics: [] };
-          },
+          getUpdateBaseline: () => Effect.succeed(result("baseline:test")),
+          checkUpdate: (request) =>
+            Effect.suspend(() => {
+              observations.push(request);
+              return Effect.succeed(
+                result({
+                  source: request.source,
+                  kind: "github" as const,
+                  exactRevision: "arrow-review",
+                  changed: [{ path: "guide", name: "guide", description: "Changed guide" }],
+                  added: [],
+                  removed: [],
+                  unchanged: [],
+                  baseline: "baseline:test",
+                }),
+              );
+            }),
+          updateSkills: (request) =>
+            Effect.suspend(() => {
+              updates.push(request);
+              return Effect.succeed(result(undefined));
+            }),
         })}
         exit={() => {}}
       />

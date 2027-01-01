@@ -1,59 +1,101 @@
-import * as v from "valibot";
-import { configDeclarationOwnerSchema } from "../config/schema";
+import { Schema } from "effect";
+import { configDeclarationOwnerSchema, discloseLevelSchema } from "../config/schema";
 import { diagnosticSchema } from "../shared";
 import { discoveredSkillCandidateSchema } from "../source/domain.schema";
 import { collectionSchema } from "../collection/schema";
 
-export const catalogSkillSchema = v.object({
-  ...v.omit(discoveredSkillCandidateSchema, ["path"]).entries,
-  selector: v.string(),
+const candidateWithoutPath = discoveredSkillCandidateSchema.mapFields((fields) => {
+  const { name, description } = fields;
+  return { name, description };
 });
-export const managedAgentViewSchema = v.object({
-  status: v.picklist(["available", "unavailable"]),
-  integration: v.pipe(v.array(configDeclarationOwnerSchema), v.readonly()),
-  use: v.pipe(v.array(configDeclarationOwnerSchema), v.readonly()),
-  reasons: v.pipe(v.array(diagnosticSchema), v.readonly()),
-  catalog: v.pipe(
-    v.array(
-      v.object({
-        ...catalogSkillSchema.entries,
-        aliases: v.pipe(v.array(v.string()), v.readonly()),
-      }),
-    ),
-    v.readonly(),
+export const catalogSkillSchema = Schema.Struct({
+  ...candidateWithoutPath.fields,
+  selector: Schema.String,
+});
+export const managedAgentViewSchema = Schema.Struct({
+  status: Schema.Literals(["available", "unavailable"]),
+  integration: Schema.Array(configDeclarationOwnerSchema),
+  use: Schema.Array(configDeclarationOwnerSchema),
+  reasons: Schema.Array(diagnosticSchema),
+  catalog: Schema.Array(
+    Schema.Struct({
+      ...catalogSkillSchema.fields,
+      aliases: Schema.Array(Schema.String),
+    }),
   ),
 });
-export const browseCatalogRequestSchema = v.object({ collection: v.optional(v.string()) });
-export const agentCatalogItemSchema = v.variant("kind", [
-  v.object({
-    kind: v.literal("collection"),
-    id: v.string(),
-    name: v.string(),
-    description: v.optional(v.string()),
+export const browseCatalogRequestSchema = Schema.Struct({
+  collection: Schema.optional(Schema.String),
+});
+/** Entries without a body request carry no disclosure key at all, so a workspace with no body settings renders byte-identically to the legacy catalog. */
+export const entryDisclosureSchema = Schema.Struct({
+  requested: discloseLevelSchema,
+  effective: discloseLevelSchema,
+  reason: Schema.optionalKey(Schema.Literals(["requested", "unconfirmed", "changed", "unsafe"])),
+  body: Schema.optionalKey(Schema.String),
+});
+export const agentCatalogItemSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("collection"),
+    id: Schema.String,
+    name: Schema.String,
+    description: Schema.optionalKey(Schema.String),
+    disclosure: Schema.optionalKey(entryDisclosureSchema),
   }),
-  v.object({ ...catalogSkillSchema.entries, kind: v.literal("skill") }),
+  Schema.Struct({
+    ...catalogSkillSchema.fields,
+    kind: Schema.Literal("skill"),
+    disclosure: Schema.optionalKey(entryDisclosureSchema),
+  }),
 ]);
-export const agentBrowseProjectionSchema = v.variant("status", [
-  v.object({
-    status: v.literal("available"),
-    scope: v.variant("kind", [
-      v.object({ kind: v.literal("root") }),
-      v.object({
-        kind: v.literal("collection"),
-        id: v.string(),
-        instructions: collectionSchema.entries.instructions,
+export const agentBrowseProjectionSchema = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("available"),
+    scope: Schema.Union([
+      Schema.Struct({ kind: Schema.Literal("root") }),
+      Schema.Struct({
+        kind: Schema.Literal("collection"),
+        id: Schema.String,
+        instructions: collectionSchema.fields.instructions,
       }),
     ]),
-    items: v.pipe(v.array(agentCatalogItemSchema), v.readonly()),
+    items: Schema.Array(agentCatalogItemSchema),
   }),
-  v.object({ status: v.literal("unavailable"), reason: v.string() }),
+  Schema.Struct({ status: Schema.Literal("unavailable"), reason: Schema.String }),
 ]);
-export const searchSkillsRequestSchema = v.object({
-  ...browseCatalogRequestSchema.entries,
-  query: v.string(),
-  limit: v.optional(v.number()),
+export const searchSkillsRequestSchema = Schema.Struct({
+  ...browseCatalogRequestSchema.fields,
+  query: Schema.String,
+  limit: Schema.optional(Schema.Number),
+  recursive: Schema.optional(Schema.Boolean),
 });
-export const searchSkillsResultSchema = v.object({
-  truncated: v.boolean(),
-  results: v.pipe(v.array(catalogSkillSchema), v.readonly()),
+export const searchSkillsResultSchema = Schema.Struct({
+  truncated: Schema.Boolean,
+  results: Schema.Array(catalogSkillSchema),
 });
+
+/** One coherent snapshot, never concatenated across reads. Body bytes are deliberately absent: the listing is not an expansion channel. */
+export const effectiveUseRowSchema = Schema.Struct({
+  address: Schema.String,
+  kind: Schema.Literals(["collection", "skill"]),
+  // Unverifiable evidence degrades fail-closed, so unknown would be a fabricable state and does not exist.
+  requested: discloseLevelSchema,
+  effective: Schema.Literals(["description", "body"]),
+  reason: Schema.optionalKey(Schema.String),
+  description: Schema.optionalKey(Schema.String),
+  declared: Schema.Array(configDeclarationOwnerSchema),
+  sources: Schema.Struct({
+    disclose: Schema.NullOr(configDeclarationOwnerSchema),
+    description: Schema.NullOr(configDeclarationOwnerSchema),
+  }),
+});
+
+export type EntryDisclosure = typeof entryDisclosureSchema.Type;
+export type EffectiveUseRow = typeof effectiveUseRowSchema.Type;
+export type CatalogSkill = typeof catalogSkillSchema.Type;
+export type ManagedAgentView = typeof managedAgentViewSchema.Type;
+export type BrowseCatalogRequest = typeof browseCatalogRequestSchema.Type;
+export type AgentCatalogItem = typeof agentCatalogItemSchema.Type;
+export type AgentBrowseProjection = typeof agentBrowseProjectionSchema.Type;
+export type SearchSkillsRequest = typeof searchSkillsRequestSchema.Type;
+export type SearchSkillsResult = typeof searchSkillsResultSchema.Type;

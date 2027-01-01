@@ -4,6 +4,7 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { openAllInstalledSkills, parsedEnter, focusLive } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 async function pressTab(setup: Awaited<ReturnType<typeof testRender>>, shift = false) {
   setup.mockInput.pressTab({ shift });
@@ -14,7 +15,9 @@ async function pressTab(setup: Awaited<ReturnType<typeof testRender>>, shift = f
 
 test("Tab cycles inventory, Reader, shell, search and filter panels", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -37,7 +40,9 @@ test("Tab cycles inventory, Reader, shell, search and filter panels", async () =
 
 test("Shift+Tab leaves Reader tabs and Tab restores the remembered control", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -55,7 +60,9 @@ test("Shift+Tab leaves Reader tabs and Tab restores the remembered control", asy
 
 test("narrow detail does not tab to its hidden Browser pane", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 60, height: 24 },
   );
   try {
@@ -73,7 +80,9 @@ test("narrow detail does not tab to its hidden Browser pane", async () => {
 
 test("Reader toolbar and view tabs are internal to the single Reader panel", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {

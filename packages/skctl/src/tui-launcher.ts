@@ -12,13 +12,19 @@ interface Runtime {
   readonly path: string;
 }
 
-/** Bun.main is virtual in a compiled executable; argv[0] remains "bun". */
+/** A compiled executable mounts embedded modules under /$bunfs/ (B:/~BUN/ on Windows). */
+function isCompiledEntryPath(main: string, windows: boolean): boolean {
+  const normalized = main.replaceAll("\\", "/");
+  if (normalized.includes("/$bunfs/")) return true;
+  return windows && /^[a-z]:\/~bun\//i.test(normalized);
+}
+
 export function installedTuiCandidates(runtime: Runtime): string[] {
   const windows = runtime.platform === "win32";
   const paths = windows ? win32 : { dirname, join, resolve };
   const name = `sktui${windows ? ".exe" : ""}`;
   const candidates: string[] = [];
-  if (runtime.main.replaceAll("\\", "/").includes("/$bunfs/")) {
+  if (isCompiledEntryPath(runtime.main, windows)) {
     const directory = paths.dirname(runtime.execPath);
     const host = windows ? "windows" : runtime.platform;
     candidates.push(

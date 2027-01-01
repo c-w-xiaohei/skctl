@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerAddress, readerContent, readerProjection } from "./installed-reader.fixture";
@@ -11,13 +12,15 @@ import {
   selectedReaderTab,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("Reader has no Find mode and narrow tabs retain keyboard navigation", async () => {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />

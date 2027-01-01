@@ -12,6 +12,7 @@ import {
   parsedEscape,
 } from "./reader-test-controls";
 import { theme } from "../src/ui/theme";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
@@ -67,7 +68,9 @@ function findTopNavigation(setup: Setup) {
 
 test("RENDER outside click closes filter and consumes destination click", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -107,7 +110,9 @@ test("RENDER filter underlay follows the active surface theme token", async () =
   const surface = "#123456";
   theme.override({ colors: { surface } });
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -124,7 +129,9 @@ test("RENDER filter underlay follows the active surface theme token", async () =
 
 test("RENDER outside click on Installed surface closes popup without changing selection", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -148,7 +155,9 @@ test("RENDER outside click on Installed surface closes popup without changing se
 
 test("RENDER query shortcut reaches the Skills filter trigger and Enter opens its modal", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -172,7 +181,9 @@ test("RENDER query shortcut reaches the Skills filter trigger and Enter opens it
 
 test("RENDER plain Tab stays in the open filter after applying a value", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {

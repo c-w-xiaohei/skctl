@@ -19,13 +19,20 @@ test("workspace packages own their actual runtime dependencies", () => {
   expect(tui.name).toBe("@skctl/tui");
   for (const pkg of [core, cli, tui]) expect(pkg.private).toBe(true);
   expect(core.exports).toEqual({ ".": "./src/index.ts" });
-  expect(Object.keys(cli.dependencies).sort()).toEqual(["@skctl/core", "commander"]);
+  expect(Object.keys(cli.dependencies).sort()).toEqual([
+    "@skctl/core",
+    "@skctl/integrations",
+    "commander",
+    "effect",
+  ]);
   expect(cli.dependencies["@skctl/core"]).toBe("workspace:*");
+  expect(cli.dependencies["@skctl/integrations"]).toBe("workspace:*");
   expect(tui.dependencies["@skctl/core"]).toBe("workspace:*");
+  expect(tui.dependencies["@skctl/integrations"]).toBe("workspace:*");
   for (const dependency of ["commander", "solid-js", "@opentui/core", "@opentui/solid"])
     expect(core.dependencies).not.toHaveProperty(dependency);
-  expect(tui.dependencies["@opentui/core"]).toBe("0.5.14");
-  expect(tui.dependencies["@opentui/solid"]).toBe("0.5.14");
+  expect(tui.dependencies["@opentui/core"]).toBe("0.9.19");
+  expect(tui.dependencies["@opentui/solid"]).toBe("0.9.19");
   expect(tui.dependencies["solid-js"]).toBe("1.9.12");
 });
 

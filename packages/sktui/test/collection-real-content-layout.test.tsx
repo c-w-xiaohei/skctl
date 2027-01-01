@@ -9,6 +9,9 @@ import { collectionsSourcesProjection } from "./collections-sources-operate.fixt
 import { openMainPage } from "./main-page-controls";
 import { collectionFilterPathKey } from "../src/collections/collection-filter-tree";
 import { enterLive, parsedEnter, parsedEscape } from "./reader-test-controls";
+import { ProviderUnavailable } from "@skctl/core";
+import { Cause, Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 
 const collectionId = "aaron-marketing-email";
 const skillName = "email-creative-builder";
@@ -82,15 +85,22 @@ test("real Collection copy stays inside the terminal and single ownership stays 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          checkUpdate: async (_environment, _request, context) =>
-            new Promise((_resolve, reject) => {
-              context?.signal?.addEventListener(
-                "abort",
-                () => reject(new Error("Stopped fixture check")),
-                { once: true },
-              );
-            }),
+          // The fixture check never completes and listens only for the operation's
+          // own abort. Interruption reaches the fiber's abort signal, and the legacy
+          // plain-Error rejection's INTERNAL code and original message replace the
+          // interruption so no late failure can publish as a completed read.
+          checkUpdate: () =>
+            Effect.callback<never>((_resume, signal) => {
+              signal.addEventListener("abort", () => {}, { once: true });
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause)
+                  ? Effect.fail(new ProviderUnavailable({ message: "Stopped fixture check" }))
+                  : Effect.failCause(cause),
+              ),
+            ),
         })}
         exit={() => {}}
       />

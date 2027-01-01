@@ -10,11 +10,14 @@ import {
   TextRenderable,
 } from "@opentui/core";
 import { ButtonRenderable } from "@tuiparts/core/button";
-import { SkctlError, type WorkspaceView } from "@skctl/core";
+import { ConfigInvalid, type WorkspaceView, type OperationResult } from "@skctl/core";
+import { Cause, Effect } from "effect";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { App } from "../src/app";
+import type { TuiCore } from "../src/session";
+import { testCoreBoundary, testCoreRuntime } from "./test-core-runtime";
 import { openMainPage } from "./main-page-controls";
 import { UpdatesPage } from "../src/updates/page";
 import { deriveUpdateScope as buildUpdateScope } from "../src/updates/scope";
@@ -27,6 +30,7 @@ import {
   parsedEnter,
   parsedEscape,
 } from "./reader-test-controls";
+const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
 const revision = "d".repeat(40);
 function fixture(count = 3) {
   const base = workspaceProjection({ includeContribution: false });
@@ -60,7 +64,7 @@ async function mount(
   pending: boolean | "other" = false,
   skillScope = false,
   count = 3,
-  updateFailure?: SkctlError,
+  updateFailure?: Effect.Error<ReturnType<TuiCore["updateSkills"]>>,
 ) {
   const cache = await mkdtemp(join(tmpdir(), "quiet-update-app-"));
   const prior = process.env.SKTUI_UPDATE_SCHEDULE_DIR;
@@ -88,89 +92,101 @@ async function mount(
   let updateSignal: AbortSignal | undefined;
   let settle!: () => void;
   const core = directSourceCore(projection, {
-    getUpdateBaseline: async () => ({ value: "checked-baseline", diagnostics: [] }),
-    getWorkspace: async () => ({ value: currentProjection, diagnostics: [] }),
-    discoverSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      acquisitions.push(`discover:${source}`);
-      throw new Error("Browsing installed content must not discover a Source");
-    },
-    installSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      acquisitions.push(`install:${source}`);
-      throw new Error("Browsing installed content must not install a Skill");
-    },
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks.push(source);
-      return {
-        value: {
-          source,
-          kind: "github",
-          exactRevision: revision,
-          baseline: "checked-baseline",
-          changed: projection.installedSkills
-            .filter((skill) => skill.address.source === source)
-            .map((skill) => ({
-              path: skill.address.path,
-              name: skill.name,
-              description: skill.description,
-            })),
-          unchanged: [],
-          removed: [],
-          added: [],
-        },
-        diagnostics: [],
-      };
-    },
-    previewUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      previews.push(request);
-      return {
-        value: {
-          address: { source: request.source, path: request.path },
-          status: "ready",
-          targetRevision: request.exactRevision!,
-          removed: false,
-          files: [
-            {
-              path: "SKILL.md",
-              status: "modified",
-              content: {
-                kind: "text",
-                before: `Installed ${request.path}\n`,
-                after: `Checked ${request.path}\n`,
+    getUpdateBaseline: () => Effect.succeed(result("checked-baseline")),
+    getWorkspace: () => Effect.suspend(() => Effect.succeed(result(currentProjection))),
+    discoverSkills: ({ source }) =>
+      Effect.suspend(() => {
+        acquisitions.push(`discover:${source}`);
+        return Effect.die(new Error("Browsing installed content must not discover a Source"));
+      }),
+    installSkills: ({ source }) =>
+      Effect.suspend(() => {
+        acquisitions.push(`install:${source}`);
+        return Effect.die(new Error("Browsing installed content must not install a Skill"));
+      }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        return Effect.succeed(
+          result({
+            source,
+            kind: "github" as const,
+            exactRevision: revision,
+            baseline: "checked-baseline",
+            changed: projection.installedSkills
+              .filter((skill) => skill.address.source === source)
+              .map((skill) => ({
+                path: skill.address.path,
+                name: skill.name,
+                description: skill.description,
+              })),
+            unchanged: [],
+            removed: [],
+            added: [],
+          }),
+        );
+      }),
+    previewUpdate: (request) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed(
+          result({
+            address: { source: request.source, path: request.path },
+            status: "ready" as const,
+            installedRevision: "c".repeat(40),
+            targetRevision: request.exactRevision!,
+            removed: false,
+            files: [
+              {
+                path: "SKILL.md",
+                status: "modified" as const,
+                content: {
+                  kind: "text" as const,
+                  before: `Installed ${request.path}\n`,
+                  after: `Checked ${request.path}\n`,
+                },
               },
-            },
-          ],
-        },
-        diagnostics: [],
-      };
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request, options) => {
-      updateSignal = options?.signal;
-      calls.push(request);
-      if (updateFailure) throw updateFailure;
-      if (pending && request.source === (pending === "other" ? "other" : "team-main"))
-        await new Promise<void>((resolve) => {
-          settle = resolve;
+            ],
+          }),
+        );
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        calls.push(request);
+        if (updateFailure) return Effect.fail(updateFailure);
+        // Every pending mutation in these scenarios fulfills: it was already past
+        // its commit point when Stop arrived, so the wait is not interruptible
+        // and its callback signal never aborts. Production mutations run this
+        // way on the host's uninterruptible fiber with the commit gate inside.
+        return Effect.callback<OperationResult<undefined>>((resume, callbackSignal) => {
+          updateSignal = callbackSignal;
+          if (pending && request.source === (pending === "other" ? "other" : "team-main")) {
+            settle = () => resume(Effect.succeed(result(undefined)));
+          } else resume(Effect.succeed(result(undefined)));
         });
-      return { value: undefined, diagnostics: [] };
-    },
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => {
-      loaded.push(address);
-      const skill = projection.installedSkills.find(
-        (skill) => skill.address.source === address.source && skill.address.path === address.path,
-      )!;
-      const text = `# ${skill.name}\n\nInstalled body for ${address.source}/${address.path}\n\n${Array.from({ length: 50 }, (_, index) => `Content line ${index}`).join("\n\n")}`;
-      return {
-        address,
-        name: skill.name,
-        description: skill.description,
-        rawText: text,
-        markdownText: text,
-      };
-    },
+      }),
+    loadInstalledSkill: ({ address }) =>
+      Effect.suspend(() => {
+        loaded.push(address);
+        const skill = projection.installedSkills.find(
+          (skill) => skill.address.source === address.source && skill.address.path === address.path,
+        )!;
+        const text = `# ${skill.name}\n\nInstalled body for ${address.source}/${address.path}\n\n${Array.from({ length: 50 }, (_, index) => `Content line ${index}`).join("\n\n")}`;
+        return Effect.succeed({
+          address,
+          name: skill.name,
+          description: skill.description,
+          rawText: text,
+          markdownText: text,
+        });
+      }),
   });
   let setup: Setup | undefined;
   try {
-    setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+    setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+      width,
+      height,
+    });
     await setup.waitFor(
       () =>
         !!setup!.renderer.root.findDescendantById("shell-section-tab-updates") ||
@@ -254,20 +270,28 @@ test.each([
     let checks = 0;
     const projection = fixture();
     const core = directSourceCore(projection, {
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-        checks += 1;
-        signal = options?.signal;
-        await new Promise<void>((_resolve, reject) => {
-          const abort = () => reject(Object.assign(new Error("cancelled"), { code: "CANCELLED" }));
-          if (signal?.aborted) abort();
-          else signal?.addEventListener("abort", abort, { once: true });
-        });
-        throw new Error("This fixture only settles on cancellation");
-      },
+      checkUpdate: () =>
+        Effect.suspend(() => {
+          checks += 1;
+          return Effect.uninterruptibleMask((restore) =>
+            restore(
+              Effect.callback<never>((_resume, updateSignal) => {
+                signal = updateSignal;
+              }),
+            ).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.failCause(cause),
+              ),
+            ),
+          );
+        }),
     });
     let setup: Setup | undefined;
     try {
-      setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+      setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+        width,
+        height,
+      });
       await setup.waitFor(
         () => checks === 1 && !!setup!.renderer.root.findDescendantById("installed-skill-browser"),
       );
@@ -429,10 +453,9 @@ test.each([
 ])(
   "a metadata rejection shows its failing Skill and readable recovery without hiding the table at %ix%i",
   async (width, height) => {
-    const failure = new SkctlError(
-      "INVALID_ARGUMENT",
-      "Invalid SKILL.md at skill-0/SKILL.md: description must be a non-empty string",
-      [
+    const failure = new ConfigInvalid({
+      message: "Invalid SKILL.md at skill-0/SKILL.md: description must be a non-empty string",
+      diagnostics: [
         {
           code: "UPDATE_NOT_APPLIED",
           severity: "warning",
@@ -441,7 +464,7 @@ test.each([
           suggestion: "Fix this Source file, then recheck updates.",
         },
       ],
-    );
+    });
     const mounted = await mount(width, height, false, false, 3, failure);
     try {
       const { setup, calls } = mounted;
@@ -579,7 +602,10 @@ test.each([
       const readingStop = setup.renderer.root.findDescendantById("updates-stop")!;
       expect(readingStop.screenY + readingStop.height).toBeLessThanOrEqual(height - 1);
       await setup.mockInput.typeText("s");
-      await setup.waitFor(() => mounted.signal()?.aborted === true);
+      // The footer reports the stopping phase once the request lands; a
+      // committed mutation's operation signal is never aborted.
+      const footer = setup.renderer.root.findDescendantById("process-status") as TextRenderable;
+      await setup.waitFor(() => footer.plainText.includes("Stopping"));
       mounted.settle();
       await setup.waitFor(() => !setup.renderer.root.findDescendantById("updates-stop"));
       expect(calls).toHaveLength(1);
@@ -782,7 +808,10 @@ test.each([
       expect(stop.screenY + stop.height).toBeLessThanOrEqual(height);
       await capture(setup, `running-${width}x${height}`);
       await setup.mockInput.typeText("s");
-      await setup.waitFor(() => mounted.signal()?.aborted === true);
+      // The footer reports the stopping phase once the request lands; a
+      // committed mutation's operation signal is never aborted.
+      const footer = setup.renderer.root.findDescendantById("process-status") as TextRenderable;
+      await setup.waitFor(() => footer.plainText.includes("Stopping"));
       mounted.settle();
       await setup.waitFor(() => !setup.renderer.root.findDescendantById("updates-stop"));
       expect(calls).toHaveLength(1);
@@ -997,8 +1026,10 @@ test.each([
       expect(mounted.signal()?.aborted).toBe(false);
       await focusLive(setup, "settings-categories");
       await chooseAction(setup, "updates.task.stop");
-      await setup.waitFor(() => mounted.signal()?.aborted === true);
       const status = setup.renderer.root.findDescendantById("process-status") as TextRenderable;
+      // The footer reports the stopping phase once the request lands; a
+      // committed mutation's operation signal is never aborted.
+      await setup.waitFor(() => status.plainText.includes("Stopping"));
       expect(status.plainText).toContain("Stopping");
       await capture(setup, `task-stopping-away-${width}x${height}`);
       mounted.settle();
@@ -1219,6 +1250,7 @@ test("Source scan orders updates before current and unchecked results without co
   const setup = await testRender(
     () => (
       <UpdatesPage
+        boundary={testCoreBoundary()}
         state={state}
         skills={skills}
         onCheck={() => {}}

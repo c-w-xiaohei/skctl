@@ -4,7 +4,9 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateCoordinator } from "../../src/storage/state";
+import { Cause, Effect, Exit } from "effect";
 import * as service from "../../src/source/service";
+import { failure, failureValue, run, runExit } from "../effect-kit";
 let cacheRoot: string;
 beforeEach(async () => {
   cacheRoot = await mkdtemp(join(tmpdir(), "skctl-update-cache-"));
@@ -57,22 +59,28 @@ test("remote update and installed reading accept quoted ampersands; invalid meta
     await git(work, "remote", "add", "origin", bare);
     await git(work, "push", "origin", "HEAD:main");
     const core = { cwd: root, sourceTransport: () => bare };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: {
-        kind: "git",
-        origin: "https://example.test/skills.git",
-        root: "skills",
-        ref: "main",
-      },
-    });
-    const initial = await api.discoverSkills(core, { source: "remote" });
-    await api.installSkills(core, {
-      source: "remote",
-      paths: ["one", "placement"],
-      exactRevision: initial.value.exactRevision,
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: {
+          kind: "git",
+          origin: "https://example.test/skills.git",
+          root: "skills",
+          ref: "main",
+        },
+      }),
+      core,
+    );
+    const initial = await run(api.discoverSkills({ source: "remote" }), core);
+    await run(
+      api.installSkills({
+        source: "remote",
+        paths: ["one", "placement"],
+        exactRevision: initial.value.exactRevision,
+      }),
+      core,
+    );
     const description = "Build a content-suitability & sensitive-topic block list.";
     for (const name of ["one", "placement"])
       await writeFile(
@@ -83,16 +91,22 @@ test("remote update and installed reading accept quoted ampersands; invalid meta
     await git(work, "commit", "-m", "ordinary punctuation");
     await git(work, "push", "origin", "HEAD:main");
     await expireRef();
-    const valid = await api.checkUpdate(core, { source: "remote" });
-    await api.updateSkills(core, {
-      source: "remote",
-      paths: ["one", "placement"],
-      exactRevision: valid.value.exactRevision,
-      expectedBaseline: valid.value.baseline,
-    });
-    const content = await api.loadInstalledSkill(core, {
-      address: { source: "remote", path: "placement" },
-    });
+    const valid = await run(api.checkUpdate({ source: "remote" }), core);
+    await run(
+      api.updateSkills({
+        source: "remote",
+        paths: ["one", "placement"],
+        exactRevision: valid.value.exactRevision,
+        expectedBaseline: valid.value.baseline,
+      }),
+      core,
+    );
+    const content = await run(
+      api.loadInstalledSkill({
+        address: { source: "remote", path: "placement" },
+      }),
+      core,
+    );
     expect(content.description).toBe(description);
     expect(content.markdownText).toBe("# placement\n");
     const before = await Bun.file(join(root, "state", "state.json")).text();
@@ -108,19 +122,24 @@ test("remote update and installed reading accept quoted ampersands; invalid meta
     await git(work, "commit", "-m", "invalid required field");
     await git(work, "push", "origin", "HEAD:main");
     await expireRef();
-    const invalid = await api.checkUpdate(core, { source: "remote" });
+    const invalid = await run(api.checkUpdate({ source: "remote" }), core);
     const publication = spyOn(StateCoordinator.prototype, "write");
     try {
-      await expect(
-        api.updateSkills(core, {
+      const rejected = await runExit(
+        api.updateSkills({
           source: "remote",
           paths: ["one", "placement"],
           exactRevision: invalid.value.exactRevision,
           expectedBaseline: invalid.value.baseline,
         }),
-      ).rejects.toMatchObject({
+        core,
+      );
+      // Diagnostics live on the typed failure; the host projection carries only code and message.
+      expect(failure(rejected)).toMatchObject({
         code: "CONFIG_INVALID",
         message: expect.stringContaining("placement/SKILL.md"),
+      });
+      expect(failureValue(rejected)).toMatchObject({
         diagnostics: [
           expect.objectContaining({
             code: "UPDATE_NOT_APPLIED",
@@ -135,7 +154,7 @@ test("remote update and installed reading accept quoted ampersands; invalid meta
     }
     expect(await Bun.file(join(root, "state", "state.json")).text()).toBe(before);
     expect(
-      (await api.loadInstalledSkill(core, { address: { source: "remote", path: "one" } }))
+      (await run(api.loadInstalledSkill({ address: { source: "remote", path: "one" } }), core))
         .description,
     ).toBe(description);
   } finally {
@@ -159,12 +178,15 @@ test("MGMT-007 classifies Changed New Removed and unchanged while selecting only
       "---\nname: removed\ndescription: Removed\n---\n",
     );
     const core = { cwd: root };
-    await api.registerSource(core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(core, { source: "local", paths: ["review", "removed"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      core,
+    );
+    await run(api.installSkills({ source: "local", paths: ["review", "removed"] }), core);
     await writeFile(
       join(root, "skills", "review", "SKILL.md"),
       "---\nname: renamed\ndescription: Second\n---\n",
@@ -175,7 +197,7 @@ test("MGMT-007 classifies Changed New Removed and unchanged while selecting only
       join(root, "skills", "new", "SKILL.md"),
       "---\nname: new\ndescription: New\n---\n",
     );
-    expect((await api.checkUpdate(core, { source: "local" })).value).toMatchObject({
+    expect((await run(api.checkUpdate({ source: "local" }), core)).value).toMatchObject({
       source: "local",
       kind: "local",
       changed: [{ path: "review", name: "renamed", description: "Second" }],
@@ -183,19 +205,19 @@ test("MGMT-007 classifies Changed New Removed and unchanged while selecting only
       removed: [{ path: "removed", name: "removed", description: "Removed" }],
       unchanged: [],
     });
-    await expect(api.updateSkills(core, { source: "local", paths: ["new"] })).rejects.toMatchObject(
-      {
-        code: "SKILL_NOT_FOUND",
-      },
-    );
-    await expect(
-      api.updateSkills(core, { source: "local", paths: ["removed"] }),
-    ).rejects.toMatchObject({ code: "SKILL_NOT_FOUND" });
-    await api.updateSkills(core, { source: "local", paths: ["review"], remove: ["removed"] });
     expect(
-      (await api.getWorkspace(core)).value.installedSkills.map((item) => item.address.path),
+      failure(await runExit(api.updateSkills({ source: "local", paths: ["new"] }), core)),
+    ).toMatchObject({
+      code: "SKILL_NOT_FOUND",
+    });
+    expect(
+      failure(await runExit(api.updateSkills({ source: "local", paths: ["removed"] }), core)),
+    ).toMatchObject({ code: "SKILL_NOT_FOUND" });
+    await run(api.updateSkills({ source: "local", paths: ["review"], remove: ["removed"] }), core);
+    expect(
+      (await run(api.getWorkspace(), core)).value.installedSkills.map((item) => item.address.path),
     ).toEqual(["review"]);
-    expect((await api.getWorkspace(core)).value.installedSkills).toEqual([
+    expect((await run(api.getWorkspace(), core)).value.installedSkills).toEqual([
       expect.objectContaining({
         address: { source: "local", path: "review" },
         name: "renamed",
@@ -218,33 +240,38 @@ test("MGMT-029 update rejects a Source removed after observation without publish
       "---\nname: review\ndescription: First\n---\n",
     );
     const core = { cwd: root };
-    await api.registerSource(core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(core, { source: "local", paths: ["review"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      core,
+    );
+    await run(api.installSkills({ source: "local", paths: ["review"] }), core);
     const before = await Bun.file(join(root, "state", "state.json")).text();
     await writeFile(
       join(root, "skills", "review", "SKILL.md"),
       "---\nname: review\ndescription: Changed\n---\n",
     );
     const prepare = service.withPreparedSkills;
-    const inspection = spyOn(service, "withPreparedSkills").mockImplementation(async function <T>(
+    const inspection = spyOn(service, "withPreparedSkills").mockImplementation(function <A, E, R>(
       context: service.SourceContext,
       paths: readonly string[],
       revision: string | undefined,
-      operation: (skills: readonly service.PreparedSkill[]) => Promise<T>,
-    ): Promise<T> {
-      return prepare(context, paths, revision, async (skills) => {
-        await writeFile(join(root, "skctl.jsonc"), "{}\n");
-        return operation(skills);
-      });
+      operation: (skills: readonly service.PreparedSkill[]) => Effect.Effect<A, E, R>,
+    ) {
+      return prepare(context, paths, revision, (skills) =>
+        Effect.andThen(
+          Effect.promise(() => writeFile(join(root, "skctl.jsonc"), "{}\n")),
+          operation(skills),
+        ),
+      );
     });
     try {
-      await expect(
-        api.updateSkills(core, { source: "local", paths: ["review"] }),
-      ).rejects.toMatchObject({
+      expect(
+        failure(await runExit(api.updateSkills({ source: "local", paths: ["review"] }), core)),
+      ).toMatchObject({
         code: "CONFIG_CONFLICT",
       });
     } finally {
@@ -269,21 +296,24 @@ test("MGMT-008 selected update is atomic when one root fails validation", async 
     }
     await writeFile(join(root, "skctl.jsonc"), "{}\n");
     const core = { cwd: root };
-    await api.registerSource(core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(core, { source: "local", paths: ["one", "two"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      core,
+    );
+    await run(api.installSkills({ source: "local", paths: ["one", "two"] }), core);
     const before = await Bun.file(join(root, "state", "state.json")).text();
     await writeFile(
       join(root, "skills", "one", "SKILL.md"),
       "---\nname: one\ndescription: Changed\n---\n",
     );
     await writeFile(join(root, "skills", "two", "SKILL.md"), "not frontmatter\n");
-    await expect(
-      api.updateSkills(core, { source: "local", paths: ["one", "two"] }),
-    ).rejects.toMatchObject({
+    expect(
+      failure(await runExit(api.updateSkills({ source: "local", paths: ["one", "two"] }), core)),
+    ).toMatchObject({
       code: "SKILL_NOT_FOUND",
     });
     expect(await Bun.file(join(root, "state", "state.json")).text()).toBe(before);
@@ -319,22 +349,28 @@ test("MGMT-008 reports installed metadata, applies the reviewed revision after r
       sourceTransport: (url: string) =>
         url === "https://example.test/skills.git" ? bare : undefined,
     };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: {
-        kind: "git",
-        origin: "https://example.test/skills.git",
-        root: "skills",
-        ref: "main",
-      },
-    });
-    const initial = await api.discoverSkills(core, { source: "remote" });
-    await api.installSkills(core, {
-      source: "remote",
-      paths: ["alpha", "beta", "removed"],
-      exactRevision: initial.value.exactRevision,
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: {
+          kind: "git",
+          origin: "https://example.test/skills.git",
+          root: "skills",
+          ref: "main",
+        },
+      }),
+      core,
+    );
+    const initial = await run(api.discoverSkills({ source: "remote" }), core);
+    await run(
+      api.installSkills({
+        source: "remote",
+        paths: ["alpha", "beta", "removed"],
+        exactRevision: initial.value.exactRevision,
+      }),
+      core,
+    );
     await writeFile(
       join(work, "skills", "alpha", "SKILL.md"),
       "---\nname: alpha\ndescription: Two\n---\n",
@@ -354,7 +390,7 @@ test("MGMT-008 reports installed metadata, applies the reviewed revision after r
     const second = await git(work, "rev-parse", "HEAD");
     await git(work, "push", "origin", "HEAD:main");
     await expireRef();
-    const update = await api.checkUpdate(core, { source: "remote" });
+    const update = await run(api.checkUpdate({ source: "remote" }), core);
     expect(update.value).toMatchObject({
       source: "remote",
       kind: "git",
@@ -374,11 +410,14 @@ test("MGMT-008 reports installed metadata, applies the reviewed revision after r
     await git(work, "add", ".");
     await git(work, "commit", "-m", "move after observation");
     await git(work, "push", "origin", "HEAD:main");
-    await api.updateSkills(core, {
-      source: "remote",
-      paths: ["alpha", "beta"],
-      exactRevision: update.value.exactRevision,
-    });
+    await run(
+      api.updateSkills({
+        source: "remote",
+        paths: ["alpha", "beta"],
+        exactRevision: update.value.exactRevision,
+      }),
+      core,
+    );
     let state = JSON.parse(await Bun.file(join(root, "state", "state.json")).text());
     expect(
       state.installed
@@ -411,20 +450,31 @@ test("MGMT-008 reports installed metadata, applies the reviewed revision after r
     let publications = 0;
     const publish = StateCoordinator.prototype.publishSnapshot;
     const publication = spyOn(StateCoordinator.prototype, "publishSnapshot").mockImplementation(
-      async function (this: StateCoordinator, ...args) {
-        if (++publications === 2) throw new Error("second Snapshot publication failed");
+      function (this: StateCoordinator, ...args) {
+        // An arbitrary mid-publication error is a defect: HEAD propagated the
+        // same injected Error untyped, and typed IO failures are a separate path.
+        if (++publications === 2)
+          return Effect.die(new Error("second Snapshot publication failed"));
         return publish.apply(this, args);
       },
     );
     await expireRef();
     try {
-      await expect(
-        api.updateSkills(core, {
+      const exactRevision = (await run(api.checkUpdate({ source: "remote" }), core)).value
+        .exactRevision;
+      const exit = await runExit(
+        api.updateSkills({
           source: "remote",
           paths: ["alpha", "beta"],
-          exactRevision: (await api.checkUpdate(core, { source: "remote" })).value.exactRevision,
+          exactRevision,
         }),
-      ).rejects.toThrow("second Snapshot publication failed");
+        core,
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        expect(Cause.hasDies(exit.cause)).toBe(true);
+        expect(Cause.pretty(exit.cause)).toContain("second Snapshot publication failed");
+      }
     } finally {
       publication.mockRestore();
     }
@@ -432,7 +482,7 @@ test("MGMT-008 reports installed metadata, applies the reviewed revision after r
     expect(await readdir(join(root, "state", "snapshots"))).toEqual(
       expect.arrayContaining(snapshots),
     );
-    await api.gc();
+    await run(api.gc(), core);
     const remaining = await readdir(join(root, "state", "snapshots"));
     const referenced = JSON.parse(await Bun.file(join(root, "state", "state.json")).text())
       .installed.map((item: { snapshotId: string }) => item.snapshotId)
@@ -466,17 +516,23 @@ test("MGMT-007 checks exact Git and GitHub revisions using installed metadata on
       await git(work, "push", "origin", "HEAD:main");
       const origin = `https://example.test/${kind}.git`;
       const core = { cwd: root, sourceTransport: () => bare };
-      await api.registerSource(core, {
-        level: "project",
-        id: kind,
-        binding: { kind, origin, root: "skills", ref: "main" },
-      });
-      const initial = await api.discoverSkills(core, { source: kind });
-      await api.installSkills(core, {
-        source: kind,
-        paths: ["review"],
-        exactRevision: initial.value.exactRevision,
-      });
+      await run(
+        api.registerSource({
+          level: "project",
+          id: kind,
+          binding: { kind, origin, root: "skills", ref: "main" },
+        }),
+        core,
+      );
+      const initial = await run(api.discoverSkills({ source: kind }), core);
+      await run(
+        api.installSkills({
+          source: kind,
+          paths: ["review"],
+          exactRevision: initial.value.exactRevision,
+        }),
+        core,
+      );
       await writeFile(
         join(work, "skills", "review", "SKILL.md"),
         "---\nname: renamed\ndescription: Two\n---\n",
@@ -486,7 +542,7 @@ test("MGMT-007 checks exact Git and GitHub revisions using installed metadata on
       const revision = await git(work, "rev-parse", "HEAD");
       await git(work, "push", "origin", "HEAD:main");
       await expireRef();
-      expect((await api.checkUpdate(core, { source: kind })).value).toMatchObject({
+      expect((await run(api.checkUpdate({ source: kind }), core)).value).toMatchObject({
         source: kind,
         kind,
         exactRevision: revision,
@@ -522,22 +578,28 @@ test("MGMT-034 update rejects foreign or duplicate paths, unavailable commits, a
     await git(work, "remote", "add", "origin", bare);
     await git(work, "push", "origin", "HEAD:main");
     const core = { cwd: root, sourceTransport: () => bare };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: {
-        kind: "git",
-        origin: "https://example.test/skills.git",
-        root: "skills",
-        ref: "main",
-      },
-    });
-    const initial = await api.discoverSkills(core, { source: "remote" });
-    await api.installSkills(core, {
-      source: "remote",
-      paths: ["review"],
-      exactRevision: initial.value.exactRevision,
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: {
+          kind: "git",
+          origin: "https://example.test/skills.git",
+          root: "skills",
+          ref: "main",
+        },
+      }),
+      core,
+    );
+    const initial = await run(api.discoverSkills({ source: "remote" }), core);
+    await run(
+      api.installSkills({
+        source: "remote",
+        paths: ["review"],
+        exactRevision: initial.value.exactRevision,
+      }),
+      core,
+    );
     await writeFile(
       join(work, "skills", "review", "SKILL.md"),
       "---\nname: review\ndescription: Two\n---\n",
@@ -546,49 +608,68 @@ test("MGMT-034 update rejects foreign or duplicate paths, unavailable commits, a
     await git(work, "commit", "-m", "two");
     await git(work, "push", "origin", "HEAD:main");
     await expireRef();
-    const observed = await api.checkUpdate(core, { source: "remote" });
+    const observed = await run(api.checkUpdate({ source: "remote" }), core);
     const before = await Bun.file(join(root, "state", "state.json")).text();
     for (const paths of [["foreign"], ["review", "review"]] as readonly (readonly string[])[]) {
-      await expect(
-        api.updateSkills(core, {
-          source: "remote",
-          paths,
-          exactRevision: observed.value.exactRevision,
-        }),
-      ).rejects.toMatchObject({ code: paths.length > 1 ? "INVALID_ARGUMENT" : "SKILL_NOT_FOUND" });
+      expect(
+        failure(
+          await runExit(
+            api.updateSkills({
+              source: "remote",
+              paths,
+              exactRevision: observed.value.exactRevision,
+            }),
+            core,
+          ),
+        ),
+      ).toMatchObject({ code: paths.length > 1 ? "INVALID_ARGUMENT" : "SKILL_NOT_FOUND" });
       expect(await Bun.file(join(root, "state", "state.json")).text()).toBe(before);
     }
-    await expect(
-      api.updateSkills(core, {
-        source: "remote",
-        paths: ["review"],
-        exactRevision: "f".repeat(40),
-      }),
-    ).rejects.toMatchObject({ code: "PINNED_COMMIT_UNAVAILABLE" });
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "remote",
+            paths: ["review"],
+            exactRevision: "f".repeat(40),
+          }),
+          core,
+        ),
+      ),
+    ).toMatchObject({ code: "PINNED_COMMIT_UNAVAILABLE" });
     expect(await Bun.file(join(root, "state", "state.json")).text()).toBe(before);
     const prepare = service.withPreparedSkills;
-    const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(async function <T>(
+    const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(function <A, E, R>(
       context: service.SourceContext,
       paths: readonly string[],
       revision: string | undefined,
-      operation: (skills: readonly service.PreparedSkill[]) => Promise<T>,
-    ): Promise<T> {
-      return prepare(context, paths, revision, async (skills) => {
-        await writeFile(
-          join(root, "skctl.jsonc"),
-          '{ "sources": { "remote": { "kind": "git", "origin": "https://example.test/skills.git", "root": "other", "ref": "main" } } }\n',
-        );
-        return operation(skills);
-      });
+      operation: (skills: readonly service.PreparedSkill[]) => Effect.Effect<A, E, R>,
+    ) {
+      return prepare(context, paths, revision, (skills) =>
+        Effect.andThen(
+          Effect.promise(() =>
+            writeFile(
+              join(root, "skctl.jsonc"),
+              '{ "sources": { "remote": { "kind": "git", "origin": "https://example.test/skills.git", "root": "other", "ref": "main" } } }\n',
+            ),
+          ),
+          operation(skills),
+        ),
+      );
     });
     try {
-      await expect(
-        api.updateSkills(core, {
-          source: "remote",
-          paths: ["review"],
-          exactRevision: observed.value.exactRevision,
-        }),
-      ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+      expect(
+        failure(
+          await runExit(
+            api.updateSkills({
+              source: "remote",
+              paths: ["review"],
+              exactRevision: observed.value.exactRevision,
+            }),
+            core,
+          ),
+        ),
+      ).toMatchObject({ code: "CONFIG_CONFLICT" });
     } finally {
       acquisition.mockRestore();
     }

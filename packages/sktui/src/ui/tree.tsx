@@ -532,25 +532,12 @@ export function Tree(props: TreeProps) {
           target.off("focused", updateFocus);
           target.off("blurred", updateFocus);
         });
-        gateMouse(target, undefined, false);
+        // The native element handles scrollbar clicks and suppresses auto-focus; passing the scrollbox itself as the focus target is what lets a scrollbar click enter the Tree.
+        gateMouse(target, target, false);
         for (const bar of [target.verticalScrollBar, target.horizontalScrollBar]) {
-          const targets = [bar, bar.slider, bar.startArrow, bar.endArrow];
-          for (const child of targets) {
-            member(child);
-            gateMouse(child, bar);
-            child.onKeyDown = guardNativeKey;
-          }
           createEffect(() => {
-            if (!enabled() || props.active === false) {
-              for (const child of targets) {
-                if (child.focused) child.blur();
-                child.focusable = false;
-              }
-              bar.visible = false;
-            } else {
-              bar.focusable = true;
-              bar.resetVisibilityControl();
-            }
+            if (!enabled() || props.active === false) bar.visible = false;
+            else bar.resetVisibilityControl();
           });
         }
         props.ref?.(target);

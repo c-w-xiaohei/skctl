@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { readResource } from "../../src/content/operations";
+import { coreLayer } from "../../src/index";
+import { Effect } from "effect";
 import { StateCoordinator } from "../../src/storage/state";
 import { bindingDigest } from "../../src/source/identity";
 
@@ -19,7 +21,7 @@ test("GC retains literal old use records and refuses ambiguous ownership after v
     await fs.writeFile(join(directory, "root/SKILL.md"), "installed bytes");
     const use = join(root, "uses/old.json");
     await fs.writeFile(use, JSON.stringify({ digest: id, pid: process.pid, nonce: "legacy" }));
-    await coordinator.gc();
+    await Effect.runPromise(coordinator.gc());
     expect(await fs.readFile(join(directory, "root/SKILL.md"), "utf8")).toBe("installed bytes");
     await fs.writeFile(
       use,
@@ -30,10 +32,10 @@ test("GC retains literal old use records and refuses ambiguous ownership after v
         nonce: "ambiguous",
       }),
     );
-    await coordinator.gc();
+    await Effect.runPromise(coordinator.gc());
     expect(await fs.readFile(join(directory, "root/SKILL.md"), "utf8")).toBe("installed bytes");
     await fs.rm(use);
-    await coordinator.gc();
+    await Effect.runPromise(coordinator.gc());
     await expect(fs.lstat(directory)).rejects.toHaveProperty("code", "ENOENT");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -71,7 +73,7 @@ test("v1-v3 snapshot IDs migrate without reading content, rewriting state, or ch
       const bytes = JSON.stringify(legacy);
       await fs.writeFile(join(root, "state.json"), bytes);
       const coordinator = new StateCoordinator(root);
-      const current = await coordinator.withLock(() => coordinator.read());
+      const current = await Effect.runPromise(coordinator.withLock(coordinator.read()));
       expect(current.version).toBe(4);
       expect(
         current.installed.every(
@@ -79,7 +81,7 @@ test("v1-v3 snapshot IDs migrate without reading content, rewriting state, or ch
         ),
       ).toBe(true);
       expect(await fs.readFile(join(root, "state.json"), "utf8")).toBe(bytes);
-      await coordinator.write(current, current.generation);
+      await Effect.runPromise(coordinator.write(current, current.generation));
       const saved = JSON.parse(await fs.readFile(join(root, "state.json"), "utf8"));
       expect(saved).toMatchObject({ version: 4, generation: 9 });
       expect(saved.installed.map((entry: { snapshotId: string }) => entry.snapshotId)).toEqual([
@@ -113,28 +115,30 @@ test("reading one resource captures state once and never enumerates or reads unr
         agents: { opencode: "managed" },
       }),
     );
-    await coordinator.write(
-      {
-        configs: {},
-        installed: [
-          {
-            source: "remote",
-            path: "guide",
-            name: "guide",
-            description: "Guide",
-            kind: "remote",
-            snapshotId,
-            bindingDigest: bindingDigest({ kind: "git", origin, root: "", ref: "main" }),
-            adoptedRevision: "a".repeat(40),
-            identityEvidence: {
-              status: "known",
-              canonicalOrigin: origin,
-              originRelativeSkillRoot: "guide",
+    await Effect.runPromise(
+      coordinator.write(
+        {
+          configs: {},
+          installed: [
+            {
+              source: "remote",
+              path: "guide",
+              name: "guide",
+              description: "Guide",
+              kind: "remote",
+              snapshotId,
+              bindingDigest: bindingDigest({ kind: "git", origin, root: "", ref: "main" }),
+              adoptedRevision: "a".repeat(40),
+              identityEvidence: {
+                status: "known",
+                canonicalOrigin: origin,
+                originRelativeSkillRoot: "guide",
+              },
             },
-          },
-        ],
-      },
-      0,
+          ],
+        },
+        0,
+      ),
     );
     const read = spyOn(fs, "readFile"),
       scan = spyOn(fs, "readdir"),
@@ -142,9 +146,11 @@ test("reading one resource captures state once and never enumerates or reads unr
     const before = await fs.readFile(join(coordinator.root, "state.json"));
     expect(
       (
-        await readResource(
-          { cwd: root, project: root, userConfigPath: join(root, "missing.jsonc") },
-          { selector: "c:guide", path: "references/one.md" },
+        await Effect.runPromise(
+          Effect.provide(
+            readResource({ selector: "c:guide", path: "references/one.md" }),
+            coreLayer({ cwd: root, project: root, userConfigPath: join(root, "missing.jsonc") }),
+          ),
         )
       ).text,
     ).toBe("one resource");

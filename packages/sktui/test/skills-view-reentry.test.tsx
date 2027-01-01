@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore, directOwner } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerProjection, readerAddress, readerSecondAddress } from "./installed-reader.fixture";
 import { openMainPage } from "./main-page-controls";
 import {
@@ -61,36 +63,40 @@ for (const destination of ["agent", "sources", "membership", "problems", "skills
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection, {
-            loadInstalledSkill: async (_env, { address }) => {
-              reads.push(key(address));
-              return {
-                address,
-                name: address.path,
-                description: "",
-                markdownText: `# Reading ${address.path}`,
-                rawText: `RAW-${address.path}`,
-              };
-            },
-            checkUpdate: async (_env, { source }) => {
-              checks.push(source);
-              return {
-                value: {
-                  source,
-                  kind: "github",
-                  baseline: "test",
-                  changed: [],
-                  added: [],
-                  removed: [],
-                  unchanged: [],
-                },
-                diagnostics: [],
-              };
-            },
-            installSkills: async () => {
-              writes.push("install");
-              return { value: [], diagnostics: [] };
-            },
+            loadInstalledSkill: ({ address }) =>
+              Effect.suspend(() => {
+                reads.push(key(address));
+                return Effect.succeed({
+                  address,
+                  name: address.path,
+                  description: "",
+                  markdownText: `# Reading ${address.path}`,
+                  rawText: `RAW-${address.path}`,
+                });
+              }),
+            checkUpdate: ({ source }) =>
+              Effect.suspend(() => {
+                checks.push(source);
+                return Effect.succeed({
+                  value: {
+                    source,
+                    kind: "github" as const,
+                    baseline: "test",
+                    changed: [],
+                    added: [],
+                    removed: [],
+                    unchanged: [],
+                  },
+                  diagnostics: [],
+                });
+              }),
+            installSkills: () =>
+              Effect.suspend(() => {
+                writes.push("install");
+                return Effect.succeed({ value: [], diagnostics: [] });
+              }),
           })}
           exit={() => {}}
         />
@@ -158,6 +164,7 @@ test("Problems opens an exact Reader and Back restores diagnostics before the in
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...base,
           diagnostics: [

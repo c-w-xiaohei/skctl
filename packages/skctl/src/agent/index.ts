@@ -8,11 +8,7 @@ import { downloadCommand } from "./download";
 import { runCommand } from "./run";
 import { listCommand } from "./list";
 
-export function agentCommand(
-  parent: Command,
-  context: CommandContext,
-  setExitCode: (code: number) => void,
-) {
+export function agentCommand(parent: Command, context: CommandContext) {
   const agent = parent
     .command("agent")
     .description("Discover and consume installed Skills without network acquisition.")
@@ -38,6 +34,6 @@ export function agentCommand(
   listCommand(agent, context);
   readCommand(agent, context);
   downloadCommand(agent, context);
-  runCommand(agent, context, setExitCode);
+  runCommand(agent, context);
   return agent.allowExcessArguments();
 }

@@ -5,16 +5,26 @@ import { testRender } from "@opentui/solid";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { WorkspaceView, UpdatePreview } from "@skctl/core";
+import { TransactionConflict, type WorkspaceView } from "@skctl/core";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
+
 const revision = "d".repeat(40);
 const address = { source: "team-main", path: "guide" };
-const preview: UpdatePreview = {
+// The hook's static contract is the production function's inferred success shape,
+// whose arrays are mutable; the exported schema type carries ReadonlyArray instead.
+const preview: Extract<
+  Effect.Success<ReturnType<typeof import("@skctl/core").previewUpdate>>["value"],
+  { status: "ready" }
+> = {
   address,
   status: "ready",
+  // Production always carries the adopted revision the comparison started from.
+  installedRevision: "c".repeat(40),
   targetRevision: revision,
   removed: false,
   files: [
@@ -70,40 +80,45 @@ async function mount(
       problems: [],
     })),
   };
-  const requests: Parameters<typeof import("@skctl/core").previewUpdate>[1][] = [];
+  const requests: Parameters<typeof import("@skctl/core").previewUpdate>[0][] = [];
   const mutations: unknown[] = [];
   const core = directSourceCore(projection, {
-    getUpdateBaseline: async () => ({ value: "checked", diagnostics: [] }),
-    checkUpdate: async () => ({
-      value: {
-        source: address.source,
-        kind: "github",
-        exactRevision: revision,
-        baseline: "checked",
-        changed: projection.installedSkills.map((skill) => ({
-          path: skill.address.path,
-          name: skill.name,
-          description: skill.description,
-        })),
-        unchanged: [],
-        removed: [],
-        added: [],
-      },
-      diagnostics: [],
-    }),
-    previewUpdate: async (_environment: import("@skctl/core").CoreOptions, request, options) => {
-      requests.push(request);
-      return hook ? hook(_environment, request, options) : { value: preview, diagnostics: [] };
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      mutations.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
-    loadInstalledSkill: async () => {
-      throw new Error("Updates activation must not open the installed Reader");
-    },
+    getUpdateBaseline: () => Effect.succeed({ value: "checked", diagnostics: [] }),
+    checkUpdate: () =>
+      Effect.succeed({
+        value: {
+          source: address.source,
+          kind: "github" as const,
+          exactRevision: revision,
+          baseline: "checked",
+          changed: projection.installedSkills.map((skill) => ({
+            path: skill.address.path,
+            name: skill.name,
+            description: skill.description,
+          })),
+          unchanged: [],
+          removed: [],
+          added: [],
+        },
+        diagnostics: [],
+      }),
+    previewUpdate: (request) =>
+      Effect.suspend(() => {
+        requests.push(request);
+        return hook ? hook(request) : Effect.succeed({ value: preview, diagnostics: [] });
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        mutations.push(request);
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
+    loadInstalledSkill: () =>
+      Effect.die(new Error("Updates activation must not open the installed Reader")),
   });
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+    width,
+    height,
+  });
   await openMainPage(setup, "updates");
   await setup.waitForFrame((frame) => frame.includes("Updates available"));
   await enterLive(setup, "updates-browser");
@@ -239,13 +254,14 @@ test.each([
 );
 test("leaving a pending preview aborts its read and a late reply cannot replace the next preview", async () => {
   const signals: AbortSignal[] = [];
-  const resolvers: ((
-    value: Awaited<ReturnType<typeof import("@skctl/core").previewUpdate>>,
-  ) => void)[] = [];
-  const mounted = await mount(80, 24, async (_environment, _request, options) => {
-    signals.push(options!.signal!);
-    return await new Promise((resolve) => resolvers.push(resolve));
-  });
+  type Reply = Effect.Success<ReturnType<typeof import("@skctl/core").previewUpdate>>;
+  const resolvers: ((value: Reply) => void)[] = [];
+  const mounted = await mount(80, 24, () =>
+    Effect.callback<Reply>((resume, signal) => {
+      signals.push(signal);
+      resolvers.push((value) => resume(Effect.succeed(value)));
+    }),
+  );
   const { setup } = mounted;
   try {
     await enterLive(setup, "source-updates-browser");
@@ -269,9 +285,13 @@ test("leaving a pending preview aborts its read and a late reply cannot replace 
   }
 });
 test("preview errors remain readable and Back returns without triggering a recheck or update", async () => {
-  const mounted = await mount(80, 24, async () => {
-    throw new Error("Installed comparison changed; check updates again");
-  });
+  // A stale installed comparison is exactly Core's TransactionConflict failure,
+  // raised by previewUpdate itself with this message.
+  const mounted = await mount(80, 24, () =>
+    Effect.fail(
+      new TransactionConflict({ message: "Installed comparison changed; check updates again" }),
+    ),
+  );
   try {
     await enterLive(mounted.setup, "source-updates-browser");
     await mounted.setup.waitForFrame((frame) => frame.includes("Installed comparison changed"));

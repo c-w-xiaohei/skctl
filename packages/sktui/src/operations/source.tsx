@@ -10,6 +10,7 @@ import {
 } from "../modal-controls";
 import { DataList } from "../ui/data-list";
 import { ModalBody, ModalCommand, modalCommand, ModalShell } from "./modal";
+import { blockerLine } from "./use-entry-blocker";
 
 /** Discovery, candidate review and installation occupy one stable task frame. */
 export function SourceAcquisitionFrame(props: {
@@ -468,10 +469,20 @@ export function SourceRemovalOverlay(props: {
         <text>{`Config: ${props.review.intent.owner.level} (${props.review.intent.owner.file})`}</text>
         {blocked() ? (
           <>
-            <text>Removal is blocked by installed Skills:</text>
-            {props.review.impact.installed.map((address) => (
-              <text>{`${address.source}/${address.path}`}</text>
-            ))}
+            {props.review.impact.installed.length > 0 && (
+              <>
+                <text>Removal is blocked by installed Skills:</text>
+                {props.review.impact.installed.map((address) => (
+                  <text>{`${address.source}/${address.path}`}</text>
+                ))}
+              </>
+            )}
+            {props.review.impact.blockers
+              // Installed blockers duplicate the installed list; only standalone use dependencies land here.
+              .filter((item) => item.reason === "use")
+              .map((item) => (
+                <text>{blockerLine(item)}</text>
+              ))}
           </>
         ) : (
           <text>Remove this direct Source declaration?</text>

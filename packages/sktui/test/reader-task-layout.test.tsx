@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
 import { ScrollBoxRenderable } from "@opentui/core";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection, readerContent } from "./installed-reader.fixture";
@@ -12,14 +13,16 @@ import {
   waitForReaderBody,
 } from "./reader-test-controls";
 import { mkdir, writeFile } from "node:fs/promises";
+import { testCoreRuntime } from "./test-core-runtime";
 
 for (const width of [120, 43]) {
   test(`Reader has two reading views and target-local maintenance at ${width} columns`, async () => {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
+            loadInstalledSkill: () => Effect.succeed(readerContent),
           })}
           exit={() => {}}
         />
@@ -122,8 +125,9 @@ test("Installation Source navigation returns to the retained Reader", async () =
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -150,11 +154,13 @@ test("More switches Markdown source and rereads only the current Skill", async (
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => {
-            loads++;
-            return readerContent;
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              loads++;
+              return Effect.succeed(readerContent);
+            }),
         })}
         exit={() => {}}
       />

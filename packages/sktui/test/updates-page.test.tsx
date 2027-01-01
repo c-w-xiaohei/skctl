@@ -8,6 +8,7 @@ import {
   type BaseRenderable,
 } from "@opentui/core";
 import { createSignal, Show } from "solid-js";
+import { Effect } from "effect";
 
 import { createFocusRegistry } from "../src/focus";
 import { SourceUpdatesPage, UpdatesPage } from "../src/updates/page";
@@ -16,6 +17,7 @@ import { createUpdatesState } from "../src/updates/state";
 import type { UpdateRun } from "../src/updates/state";
 import { workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, live, parsedEnter } from "./reader-test-controls";
+import { testCoreBoundary } from "./test-core-runtime";
 
 const nativeText = (node: BaseRenderable): string =>
   node instanceof TextRenderable ? node.plainText : node.getChildren().map(nativeText).join("");
@@ -62,6 +64,7 @@ test.each([43, 80, 100, 144])(
     const setup = await testRender(
       () => (
         <UpdatesPage
+          boundary={testCoreBoundary()}
           state={state}
           onCheck={() => {}}
           onUpdate={(items) => submitted.push(items)}
@@ -102,6 +105,7 @@ test("Updates exposes Stop checks and Continue not-run without opening a menu", 
   const setup = await testRender(
     () => (
       <UpdatesPage
+        boundary={testCoreBoundary()}
         state={state}
         checkingActive={checking}
         run={run}
@@ -169,6 +173,7 @@ test("RENDER overview commands and pointer keep current Source, selection and ac
   const setup = await testRender(
     () => (
       <UpdatesPage
+        boundary={testCoreBoundary()}
         state={state}
         onCheck={() => {}}
         onUpdate={(items) => submitted.push(items)}
@@ -253,7 +258,7 @@ test("RENDER Source native cursor, hidden draft, read-only preview and remount r
   state.observe(observation);
   const registry = createFocusRegistry();
   const submitted: unknown[] = [];
-  const previews: Parameters<typeof import("@skctl/core").previewUpdate>[1][] = [];
+  const previews: Parameters<typeof import("@skctl/core").previewUpdate>[0][] = [];
   const [mounted, setMounted] = createSignal(true);
   const [query, setQuery] = createSignal("");
   const [filter, setFilter] = createSignal<"all" | "updates">("all");
@@ -261,6 +266,7 @@ test("RENDER Source native cursor, hidden draft, read-only preview and remount r
     () => (
       <Show when={mounted()}>
         <SourceUpdatesPage
+          boundary={testCoreBoundary()}
           state={state}
           source="team-main"
           skills={guarded.installedSkills}
@@ -273,19 +279,26 @@ test("RENDER Source native cursor, hidden draft, read-only preview and remount r
           onUpdate={(items) => submitted.push(items)}
           onStop={() => {}}
           focusRegistry={registry}
-          previewUpdate={async (_environment, request) => {
-            previews.push(request);
-            return {
-              value: {
+          previewUpdate={(request) =>
+            Effect.suspend(() => {
+              previews.push(request);
+              // The hook's contract is the production function's inferred success
+              // shape with mutable arrays, not the exported schema type's ReadonlyArray.
+              const preview: Extract<
+                Effect.Success<ReturnType<typeof import("@skctl/core").previewUpdate>>["value"],
+                { status: "ready" }
+              > = {
                 address: { source: request.source, path: request.path },
                 status: "ready",
+                // Production always carries the adopted revision the comparison started from.
+                installedRevision: "b".repeat(40),
                 targetRevision: observation.exactRevision,
                 removed: false,
                 files: [],
-              },
-              diagnostics: [],
-            };
-          }}
+              };
+              return Effect.succeed({ value: preview, diagnostics: [] });
+            })
+          }
         />
       </Show>
     ),
@@ -311,6 +324,9 @@ test("RENDER Source native cursor, hidden draft, read-only preview and remount r
     const body = live(setup, "source-updates-browser-body");
     if (!(body instanceof ScrollBoxRenderable)) throw new Error("Expected native table viewport");
     await setup.waitFor(() => body.scrollTop > 0);
+    // The scroll settles before the native layout publishes the row's new
+    // coordinates; flush once so the coordinates read below match the scroll.
+    await setup.flush();
     const row = live(setup, rowId);
     expect(row.screenY).toBeGreaterThanOrEqual(body.viewport.screenY);
     expect(row.screenY + row.height).toBeLessThanOrEqual(
@@ -406,6 +422,7 @@ test.each([
     const setup = await testRender(
       () => (
         <SourceUpdatesPage
+          boundary={testCoreBoundary()}
           state={state}
           source="team-main"
           skills={snapshot.installedSkills}
@@ -488,6 +505,52 @@ test.each([
   },
 );
 
+test("RENDER Source toolbar focus survives the 144 to 80 resize on a visible control", async () => {
+  const { snapshot, observation } = fixture(120);
+  const state = createUpdatesState(
+    buildUpdateScope(snapshot, { kind: "source", source: "team-main" }),
+  );
+  state.observe(observation);
+  const setup = await testRender(
+    () => (
+      <SourceUpdatesPage
+        boundary={testCoreBoundary()}
+        state={state}
+        source="team-main"
+        skills={snapshot.installedSkills}
+        query=""
+        filter="all"
+        onQuery={() => {}}
+        onFilter={() => {}}
+        onSourceDetails={() => {}}
+        onCheck={() => {}}
+        onUpdate={() => {}}
+        onStop={() => {}}
+      />
+    ),
+    { width: 144, height: 40 },
+  );
+  try {
+    await focusLive(setup, "source-updates-update-all");
+    setup.resize(80, 24);
+    await setup.flush();
+    // Whatever control receives focus after the resize — the same button when
+    // the toolbar keeps it, or a real fallback when the narrow layout unmounts
+    // it — focus must never rest on an invisible or destroyed renderable.
+    const focused = setup.renderer.currentFocusedRenderable;
+    expect(focused).toBeDefined();
+    if (!focused) throw new Error("Focus must rest on a control after the resize");
+    expect(focused.isDestroyed).toBe(false);
+    expect(setup.renderer.root.findDescendantById(focused.id)).toBe(focused);
+    expect(focused.screenX).toBeGreaterThanOrEqual(0);
+    expect(focused.screenY).toBeGreaterThanOrEqual(0);
+    expect(focused.screenX + focused.width).toBeLessThanOrEqual(80);
+    expect(focused.screenY + focused.height).toBeLessThanOrEqual(24);
+  } finally {
+    setup.renderer.destroy();
+  }
+});
+
 test.each(["updates", "source"] as const)(
   "RENDER %s feedback keeps committed refresh diagnostics reachable in native Details",
   async (surface) => {
@@ -500,7 +563,13 @@ test.each(["updates", "source"] as const)(
     state.setResult("team-main", "succeeded");
     state.setStatus("team-main", "succeeded", message);
     state.markCommitted("team-main", message);
-    const shared = { state, onCheck: () => {}, onUpdate: () => {}, onStop: () => {} };
+    const shared = {
+      boundary: testCoreBoundary(),
+      state,
+      onCheck: () => {},
+      onUpdate: () => {},
+      onStop: () => {},
+    };
     const setup = await testRender(
       () =>
         surface === "updates" ? (
@@ -575,6 +644,7 @@ test.each(["empty", "unavailable"] as const)(
     const setup = await testRender(
       () => (
         <UpdatesPage
+          boundary={testCoreBoundary()}
           state={state}
           onCheck={() => {}}
           onUpdate={(items) => submitted.push(items)}

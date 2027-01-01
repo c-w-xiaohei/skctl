@@ -18,6 +18,8 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 
 for (const width of [120, 43]) {
   test(`Main Skill and reference share Markdown layout at ${width}`, async () => {
@@ -26,15 +28,17 @@ for (const width of [120, 43]) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => ({ ...readerContent, markdownText: markdown }),
-            listInstalledResources: async () => [{ path: "runtime.md", kind: "file" }],
-            readInstalledResource: async () => ({
-              kind: "text",
-              path: "runtime.md",
-              format: "markdown",
-              text: markdown,
-            }),
+            loadInstalledSkill: () => Effect.succeed({ ...readerContent, markdownText: markdown }),
+            listInstalledResources: () => Effect.succeed([{ path: "runtime.md", kind: "file" }]),
+            readInstalledResource: () =>
+              Effect.succeed({
+                kind: "text",
+                path: "runtime.md",
+                format: "markdown",
+                text: markdown,
+              }),
           })}
           exit={() => {}}
         />
@@ -146,22 +150,25 @@ for (const width of [120, 43]) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async () => [
-              { path: "references", kind: "directory" },
-              { path: "references/runtime.md", kind: "file" },
-              { path: "scripts/check.ts", kind: "file" },
-            ],
-            readInstalledResource: async (_env, request) => {
-              reads.push(request.path);
-              return {
-                kind: "text",
-                path: request.path,
-                format: "markdown",
-                text: '<!-- GENERATED FILE: internal note -->\n\n# Runtime\n\nResource instructions\n\n## Snapshot\n\n```json\n{"comment": "<!-- keep this example -->"}\n```',
-              };
-            },
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: () =>
+              Effect.succeed([
+                { path: "references", kind: "directory" },
+                { path: "references/runtime.md", kind: "file" },
+                { path: "scripts/check.ts", kind: "file" },
+              ]),
+            readInstalledResource: ({ path }) =>
+              Effect.suspend(() => {
+                reads.push(path);
+                return Effect.succeed({
+                  kind: "text",
+                  path,
+                  format: "markdown",
+                  text: '<!-- GENERATED FILE: internal note -->\n\n# Runtime\n\nResource instructions\n\n## Snapshot\n\n```json\n{"comment": "<!-- keep this example -->"}\n```',
+                });
+              }),
           })}
           exit={() => {}}
         />

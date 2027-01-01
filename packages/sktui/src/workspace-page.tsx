@@ -1,5 +1,6 @@
 import type { Diagnostic, WorkspaceView } from "@skctl/core";
 import type { SkillAddress } from "@skctl/core";
+import type { CoreBoundary } from "./core-runtime";
 import {
   InputRenderable,
   ScrollBoxRenderable,
@@ -160,7 +161,7 @@ export interface WorkspacePageProps {
   readonly onUpdatesRetry?: () => void;
   readonly onUpdatesOpenSkill?: (address: UpdateAddress) => void;
   readonly previewUpdate?: typeof import("@skctl/core").previewUpdate;
-  readonly environment?: import("@skctl/core").CoreOptions;
+  readonly boundary: CoreBoundary;
   readonly onUpdatesOpenSource?: (source: string) => void;
   readonly onSourceUpdatesDetails?: (source: string) => void;
   readonly sourceUpdates?: () =>
@@ -1834,7 +1835,7 @@ export function WorkspacePage(props: WorkspacePageProps) {
                       onStopChecking={() => props.onUpdatesStopChecking?.()}
                       onRetry={() => props.onUpdatesRetry?.()}
                       previewUpdate={props.previewUpdate}
-                      environment={props.environment}
+                      boundary={props.boundary}
                       onInspectSkill={props.onUpdatesOpenSkill}
                       onInspectSource={(source) => props.onSourceUpdatesDetails?.(source)}
                       onOpenSource={(source) => props.onUpdatesOpenSource?.(source)}
@@ -1896,7 +1897,7 @@ export function WorkspacePage(props: WorkspacePageProps) {
                           onQuery={(value) => props.onSourceUpdatesQuery?.(value)}
                           onFilter={(value) => props.onSourceUpdatesFilter?.(value)}
                           previewUpdate={props.previewUpdate}
-                          environment={props.environment}
+                          boundary={props.boundary}
                           onInspectSkill={props.onUpdatesOpenSkill}
                           onInspectSource={(source) => props.onSourceUpdatesDetails?.(source)}
                           onSourceDetails={() =>

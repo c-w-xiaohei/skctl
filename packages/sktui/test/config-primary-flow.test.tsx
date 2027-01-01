@@ -5,6 +5,7 @@ import type { WorkspaceView } from "@skctl/core";
 import { App } from "../src/app";
 import { createConfigState } from "../src/config/state";
 import { directOwner, directSourceCore, workspaceProjection } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
@@ -174,7 +175,7 @@ async function openSection(setup: Setup, index: number) {
 for (const width of [120, 80, 60]) {
   test(`RENDER Config Source and Collection Enter focus existing actions at ${width} columns`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(projection())} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
       { width, height: 30 },
     );
     try {
@@ -210,6 +211,7 @@ test("RENDER integrations opens host selection and preserves selected host entri
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection())}
         integrations={{
           inspect: async (target) => ({
@@ -290,7 +292,7 @@ test("RENDER integrations opens host selection and preserves selected host entri
 
 test("RENDER Config Source exposes one update entrance and Tab reaches contributions", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 80, height: 30 },
   );
   try {

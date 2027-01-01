@@ -1,6 +1,8 @@
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Effect } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { runProcess } from "../../src/runtime/process";
 
 /** Real object identities for Git transport and GitHub response fixtures. */
@@ -13,8 +15,12 @@ export async function repositoryFixture(
   const work = join(root, "work"),
     bare = join(root, "remote.git");
   await mkdir(work);
+  // Fixtures live at the test boundary: Core effects run exactly once here,
+  // never inside the subject implementation.
   const git = async (...args: string[]) => {
-    const result = await runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work });
+    const result = await Effect.runPromise(
+      Effect.provide(runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work }), BunServices.layer),
+    );
     if (result.status) throw new Error(result.stderr.toString());
     return result.stdout.toString().trim();
   };
@@ -32,10 +38,12 @@ export async function repositoryFixture(
   await git("--git-dir", bare, "config", "uploadpack.allowAnySHA1InWant", "true");
   const commit = await git("rev-parse", "HEAD");
   const tree = await git("rev-parse", "HEAD^{tree}");
-  const records = await runProcess({
-    cmd: ["/usr/bin/git", "ls-tree", "-r", "-t", "-z", "HEAD"],
-    cwd: work,
-  });
+  const records = await Effect.runPromise(
+    Effect.provide(
+      runProcess({ cmd: ["/usr/bin/git", "ls-tree", "-r", "-t", "-z", "HEAD"], cwd: work }),
+      BunServices.layer,
+    ),
+  );
   if (records.status) throw new Error(records.stderr.toString());
   const entries = [];
   for (const record of records.stdout.toString().split("\0").filter(Boolean)) {

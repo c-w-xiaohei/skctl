@@ -2,55 +2,59 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect } from "effect";
+import { WorkspaceEnv } from "@skctl/core";
 import { runMain } from "../src/main";
 import type * as api from "@skctl/core";
+
 function core(calls: unknown[]): Partial<typeof api> {
-  const unsupported = async (): Promise<never> => {
+  const unsupported = (): never => {
     throw new Error("Unsupported Core method in human CLI test fake");
   };
-  const write = async (request: { level: "global" | "project" | "local" }) => ({
-    value: { changed: true, level: request.level, file: `/tmp/${request.level}.jsonc` },
-    diagnostics: [],
-  });
+  const write = (request: { level: "global" | "project" | "local" }) =>
+    Effect.succeed({
+      value: { changed: true, level: request.level, file: `/tmp/${request.level}.jsonc` },
+      diagnostics: [],
+    });
   return {
     getWorkspace: unsupported,
     inspectCollection: unsupported,
-    createCollection: async (_environment, request) => {
-      calls.push({ method: "create", request });
-      return write(request);
-    },
-    removeCollection: async (_environment, request) => {
-      calls.push({ method: "remove", request });
-      return write(request);
-    },
-    addMember: async (_environment, request) => {
-      calls.push({ method: "addMember", request });
-      return write(request);
-    },
-    removeMember: async (_environment, request) => {
-      calls.push({ method: "removeMember", request });
-      return write(request);
-    },
-    editMembers: async (_environment, request) => {
-      calls.push({ method: "editMembers", request });
-      return write(request);
-    },
-    importMembers: async (_environment, request) => {
-      calls.push({ method: "importMembers", request });
-      return write(request);
-    },
-    addReference: async (_environment, request) => {
-      calls.push({ method: "addReference", request });
-      return write(request);
-    },
-    removeReference: async (_environment, request) => {
-      calls.push({ method: "removeReference", request });
-      return write(request);
-    },
-    setLink: async (_environment, request) => {
-      calls.push({ method: "setLink", request });
-      return write(request);
-    },
+    createCollection: (request) =>
+      Effect.sync(() => calls.push({ method: "create", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    removeCollection: (request) =>
+      Effect.sync(() => calls.push({ method: "remove", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    addMember: (request) =>
+      Effect.sync(() => calls.push({ method: "addMember", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    removeMember: (request) =>
+      Effect.sync(() => calls.push({ method: "removeMember", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    editMembers: (request) =>
+      Effect.sync(() => calls.push({ method: "editMembers", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    importMembers: (request) =>
+      Effect.sync(() => calls.push({ method: "importMembers", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    addReference: (request) =>
+      Effect.sync(() => calls.push({ method: "addReference", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    removeReference: (request) =>
+      Effect.sync(() => calls.push({ method: "removeReference", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
+    setLink: (request) =>
+      Effect.sync(() => calls.push({ method: "setLink", request })).pipe(
+        Effect.andThen(write(request)),
+      ),
     previewAddToCollection: unsupported,
     previewMembershipRemoval: unsupported,
     previewMembershipBatch: unsupported,
@@ -59,177 +63,195 @@ function core(calls: unknown[]): Partial<typeof api> {
     previewRemoveReference: unsupported,
     previewLinkChange: unsupported,
     previewCollectionRemoval: unsupported,
-    setUse: async (_environment, request) => {
-      calls.push({ method: "use.set", request });
-      return {
-        value: {
-          ...(await write(request)).value,
-          use: { before: [], after: [...request.collections] },
-        },
-        diagnostics: [],
-      };
-    },
-    addUse: async (_environment, request) => {
-      calls.push({ method: "use.add", request });
-      return {
-        value: {
-          ...(await write(request)).value,
-          use: { before: [], after: [request.collection] },
-        },
-        diagnostics: [],
-      };
-    },
-    removeUse: async (_environment, request) => {
-      calls.push({ method: "use.remove", request });
-      return {
-        value: {
-          ...(await write(request)).value,
-          use: { before: [request.collection], after: [] },
-        },
-        diagnostics: [],
-      };
-    },
+    setUse: (request) =>
+      Effect.sync(() => calls.push({ method: "use.set", request })).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            value: {
+              changed: true,
+              level: request.level,
+              file: `/tmp/${request.level}.jsonc`,
+              use: { before: [], after: [...request.collections] },
+            },
+            diagnostics: [],
+          }),
+        ),
+      ),
+    addUse: (request) =>
+      Effect.sync(() => calls.push({ method: "use.add", request })).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            value: {
+              changed: true,
+              level: request.level,
+              file: `/tmp/${request.level}.jsonc`,
+              use: { before: [], after: [request.collection] },
+            },
+            diagnostics: [],
+          }),
+        ),
+      ),
+    removeUse: (request) =>
+      Effect.sync(() => calls.push({ method: "use.remove", request })).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            value: {
+              changed: true,
+              level: request.level,
+              file: `/tmp/${request.level}.jsonc`,
+              use: { before: [request.collection], after: [] },
+            },
+            diagnostics: [],
+          }),
+        ),
+      ),
     previewCollectionUse: unsupported,
-    registerSource: async (_environment, request) => {
-      calls.push(["source.register", request]);
-      return write(request);
-    },
-    discoverSkills: async (_environment, request) => {
-      calls.push(["discover", request]);
-      return {
-        value: {
-          source: request.source,
-          kind: "git",
-          exactRevision: "a".repeat(40),
-          candidates: [{ path: "review", name: "review", description: "Review" }],
-        },
-        diagnostics: [],
-      };
-    },
+    registerSource: (request) =>
+      Effect.sync(() => calls.push(["source.register", request])).pipe(
+        Effect.andThen(write(request)),
+      ),
+    discoverSkills: (request) =>
+      Effect.sync(() => calls.push(["discover", request])).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            value: {
+              source: request.source,
+              kind: "git" as const,
+              exactRevision: "a".repeat(40),
+              candidates: [{ path: "review", name: "review", description: "Review" }],
+            },
+            diagnostics: [],
+          }),
+        ),
+      ),
     previewSourceRemoval: unsupported,
-    removeSource: async (_environment, request) => {
-      calls.push(["removeSource", request]);
-      return { value: undefined, diagnostics: [] };
-    },
-    registerConfigSource: async (_environment, request) => {
-      calls.push(["configSources.register", request]);
-      return write(request);
-    },
-    observeConfigSource: async (_environment, request) => ({
-      value: {
-        id: request.id,
-        kind: "git",
-        exactRevision: "a".repeat(40),
-        contributions: { sources: [], collections: [] },
-      },
-      diagnostics: [],
-    }),
-    adoptConfigSource: async (_environment, request) => {
-      calls.push(["adoptConfig", request]);
-      return { value: undefined, diagnostics: [] };
-    },
-    previewConfigAdoption: unsupported,
-    forgetConfig: async (_environment, request) => {
-      calls.push(["forgetConfig", request]);
-      return { value: undefined, diagnostics: [] };
-    },
-    previewConfigForget: unsupported,
-    removeConfig: async (_environment, request) => {
-      calls.push(["removeConfig", request]);
-      return { value: undefined, diagnostics: [] };
-    },
-    previewConfigRemoval: unsupported,
-    installSkills: async (_environment, request) => {
-      calls.push(["install", request]);
-      return {
-        value: [{ path: "review", name: "review", description: "Review" }],
-        diagnostics: [],
-      };
-    },
-    uninstallSkills: async (_environment, request) => {
-      calls.push(["uninstall", request]);
-      return { value: undefined, diagnostics: [] };
-    },
-    previewUninstall: unsupported,
-    rebindSkill: async (_environment, request) => {
-      calls.push(["rebind", request]);
-      return { value: undefined, diagnostics: [] };
-    },
-    previewRebind: unsupported,
-    checkUpdate: async (_environment, request) => {
-      calls.push(["check", request]);
-      return {
+    removeSource: (request) =>
+      Effect.sync(() => calls.push(["removeSource", request])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    registerConfigSource: (request) =>
+      Effect.sync(() => calls.push(["configSources.register", request])).pipe(
+        Effect.andThen(write(request)),
+      ),
+    observeConfigSource: (request) =>
+      Effect.succeed({
         value: {
-          source: request.source,
-          kind: "git",
-          baseline: "fixture-baseline",
+          id: request.id,
+          kind: "git" as const,
           exactRevision: "a".repeat(40),
-          changed: [{ path: "changed", name: "changed", description: "Changed" }],
-          added: [{ path: "added", name: "added", description: "Added" }],
-          removed: [{ path: "removed", name: "removed", description: "Removed" }],
-          unchanged: [{ path: "unchanged", name: "unchanged", description: "Unchanged" }],
+          contributions: { sources: [], collections: [] },
         },
         diagnostics: [],
-      };
-    },
+      }),
+    adoptConfigSource: (request) =>
+      Effect.sync(() => calls.push(["adoptConfig", request])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    previewConfigAdoption: unsupported,
+    forgetConfig: (request) =>
+      Effect.sync(() => calls.push(["forgetConfig", request])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    previewConfigForget: unsupported,
+    removeConfig: (request) =>
+      Effect.sync(() => calls.push(["removeConfig", request])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    previewConfigRemoval: unsupported,
+    installSkills: (request) =>
+      Effect.sync(() => calls.push(["install", request])).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            value: [{ path: "review", name: "review", description: "Review" }],
+            diagnostics: [],
+          }),
+        ),
+      ),
+    uninstallSkills: (request) =>
+      Effect.sync(() => calls.push(["uninstall", request])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    previewUninstall: unsupported,
+    rebindSkill: (request) =>
+      Effect.sync(() => calls.push(["rebind", request])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    previewRebind: unsupported,
+    checkUpdate: (request: { readonly source: string }) =>
+      Effect.sync(() => calls.push(["check", request])).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            value: {
+              source: request.source,
+              kind: "git" as const,
+              baseline: "fixture-baseline",
+              exactRevision: "a".repeat(40),
+              changed: [{ path: "changed", name: "changed", description: "Changed" }],
+              added: [{ path: "added", name: "added", description: "Added" }],
+              removed: [{ path: "removed", name: "removed", description: "Removed" }],
+              unchanged: [{ path: "unchanged", name: "unchanged", description: "Unchanged" }],
+            },
+            diagnostics: [],
+          }),
+        ),
+      ),
     previewUpdate: unsupported,
-    getUpdateBaseline: async (_environment) => ({
-      value: "fixture-baseline" as never,
-      diagnostics: [],
-    }),
-    updateSkills: async (_environment, request) => {
-      calls.push(["update", request]);
-      return { value: undefined, diagnostics: [] };
-    },
-    loadInstalledSkill: async (_environment) => ({}) as never,
-    listInstalledResources: async (_environment) => [],
-    readInstalledResource: async (_environment) => ({}) as never,
-    gc: async () => {
-      calls.push(["gc"]);
-      return { value: undefined, diagnostics: [] };
-    },
-    browseCatalog: async (_environment) => ({ value: {} as never, diagnostics: [] }),
-    searchSkills: async (_environment) => ({
-      value: { results: [], truncated: false },
-      diagnostics: [],
-    }),
-    loadSkill: async (_environment, request) => {
-      calls.push(["load", request]);
-      return {
-        selector: request.selector,
-        name: "review",
-        description: "Review a change",
-        path: "SKILL.md",
-        text: "# Review\n",
-        provenance: {
-          source: "workspace",
-          origin: "local",
-          stability: "mutable-local",
-        },
-      };
-    },
-    readResource: async (_environment) => ({}) as never,
-    downloadResource: async (_environment) => ({}) as never,
-    runSkill: async (_environment, request) => {
-      calls.push(["run", request]);
-      return { selector: request.selector, exitCode: 1, signal: null, cancelled: false };
-    },
+    updateSkills: (request) =>
+      Effect.sync(() => calls.push(["update", request])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    gc: () =>
+      Effect.sync(() => calls.push(["gc"])).pipe(
+        Effect.andThen(Effect.succeed({ value: undefined, diagnostics: [] })),
+      ),
+    loadSkill: (request) =>
+      Effect.sync(() => calls.push(["load", request])).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            selector: request.selector,
+            name: "review",
+            description: "Review a change",
+            path: "SKILL.md" as const,
+            text: "# Review\n",
+            provenance: {
+              source: "workspace",
+              origin: "local" as const,
+              stability: "mutable-local" as const,
+            },
+          }),
+        ),
+      ),
+    runSkill: (request) =>
+      Effect.sync(() => calls.push(["run", request])).pipe(
+        Effect.andThen(
+          Effect.succeed({
+            selector: request.selector,
+            exitCode: 1,
+            signal: null,
+            cancelled: false,
+          }),
+        ),
+      ),
   };
 }
 test("CLI-001/PROJ-023 maps finalized source and management commands through Core", async () => {
   const calls: unknown[] = [];
+  const captured: { cwd?: string; project?: string } = {};
   const options = {
     cwd: "/tmp",
     api: {
       ...core(calls),
-      registerSource: async (environment: api.CoreOptions, request: api.RegisterSourceRequest) => {
-        expect(environment).toEqual({ cwd: "/tmp", project: "/workspace" });
-        calls.push(["source.register", request]);
-        return {
-          value: { level: request.level, file: `/tmp/${request.level}.jsonc`, changed: true },
-          diagnostics: [],
-        };
-      },
+      registerSource: (request: api.RegisterSourceRequest) =>
+        Effect.gen(function* () {
+          const environment = yield* WorkspaceEnv;
+          captured.cwd = environment.cwd;
+          captured.project = environment.project;
+          calls.push(["source.register", request]);
+          return {
+            value: { level: request.level, file: `/tmp/${request.level}.jsonc`, changed: true },
+            diagnostics: [],
+          };
+        }),
     },
     stdout: { write() {} },
     stderr: { write() {} },
@@ -245,6 +267,7 @@ test("CLI-001/PROJ-023 maps finalized source and management commands through Cor
     ["uninstall", "local", "review"],
   ])
     expect(await runMain(["--project", "/workspace", ...argv], options)).toBe(0);
+  expect(captured).toEqual({ cwd: "/tmp", project: "/workspace" });
   expect(calls).toEqual([
     [
       "source.register",
@@ -277,17 +300,7 @@ test("CLI-001 maps collection, use, and content commands through named APIs", as
   const calls: unknown[] = [];
   const options = {
     cwd: "/tmp",
-    api: {
-      ...core(calls),
-      registerSource: async (environment: api.CoreOptions, request: api.RegisterSourceRequest) => {
-        expect(environment).toEqual({ cwd: "/tmp", project: "/workspace" });
-        calls.push(["source.register", request]);
-        return {
-          value: { level: request.level, file: `/tmp/${request.level}.jsonc`, changed: true },
-          diagnostics: [],
-        };
-      },
-    },
+    api: core(calls),
     stdout: { write() {} },
     stderr: { write() {} },
   };
@@ -483,20 +496,31 @@ test("MGMT-006/007/023 human observations emit deterministic exact-revision line
 });
 test("MGMT-034 rejects malformed exact revisions before any apply Core call", async () => {
   const calls: unknown[] = [];
+  const errors: string[] = [];
   const options = {
     cwd: "/tmp",
     api: core(calls),
     stdout: { write() {} },
-    stderr: { write() {} },
+    stderr: { write: (message: string) => errors.push(message) },
   };
   for (const argv of [
     ["install", "remote", "review", "--revision", "main"],
     ["update", "apply", "remote", "review", "--revision", "abc"],
     ["config-source", "adopt", "remote", "--revision", "f".repeat(39)],
-    ["config-source", "adopt", "remote"],
-  ])
+  ]) {
     expect(await runMain(argv, options)).toBe(2);
+    expect(errors.pop()).toBe("INVALID_ARGUMENT: Revision must be an exact 40-hex commit\n");
+  }
+  expect(await runMain(["config-source", "adopt", "remote"], options)).toBe(2);
   expect(calls).toEqual([]);
+});
+test("integration errors retain the original code and message", async () => {
+  const errors: string[] = [];
+  const code = await runMain(["integration", "inspect", "unknown", "--scope", "global"], {
+    stderr: { write: (message) => errors.push(message) },
+  });
+  expect(code).toBe(2);
+  expect(errors).toEqual(["INVALID_HARNESS: Expected codex or opencode\n"]);
 });
 test("human help is written to stdout and succeeds without an error", async () => {
   for (const argv of [["--help"], ["help"], ["help", "source"], ["source", "register", "--help"]]) {
@@ -637,21 +661,23 @@ test("collection inspect labels configuration preview separately from disclosure
   const output: string[] = [];
   const calls: unknown[] = [];
   const fake = core(calls);
-  fake.inspectCollection = async (_environment, request) => {
-    calls.push({ method: "inspect", request });
-    return {
-      value: {
-        id: "child",
-        declared: [],
-        members: [],
-        references: [],
-        links: [],
-        catalogPreview: { skills: 0, linkedSkills: 0, collections: 0 },
-        disclosure: { available: true, useRoot: false, referenceReachable: true },
-      },
-      diagnostics: [],
-    };
-  };
+  fake.inspectCollection = (request) =>
+    Effect.sync(() => calls.push({ method: "inspect", request })).pipe(
+      Effect.andThen(
+        Effect.succeed({
+          value: {
+            id: "child",
+            declared: [],
+            members: [],
+            references: [],
+            links: [],
+            catalogPreview: { skills: 0, linkedSkills: 0, collections: 0 },
+            disclosure: { available: true, useRoot: false, referenceReachable: true },
+          },
+          diagnostics: [],
+        }),
+      ),
+    );
   expect(
     await runMain(["collection", "inspect", "child", "--json"], {
       cwd: "/tmp",
@@ -683,10 +709,11 @@ test("human mutations report no-op configuration writes and affected update path
   const calls: unknown[] = [];
   const output: string[] = [];
   const fake = core(calls);
-  fake.createCollection = async (_environment, request) => ({
-    value: { changed: false, level: request.level, file: "/tmp/project.jsonc" },
-    diagnostics: [],
-  });
+  fake.createCollection = (request) =>
+    Effect.succeed({
+      value: { changed: false, level: request.level, file: "/tmp/project.jsonc" },
+      diagnostics: [],
+    });
   const options = {
     cwd: "/tmp",
     api: fake,
@@ -713,24 +740,26 @@ test("human init, repair, and content commands report actual results", async () 
   const output: string[] = [];
   const fake: Partial<typeof api> = {
     ...core(calls),
-    getWorkspace: async (_environment) => ({
-      value: {
-        project: { root, resolution: "explicit" },
-        configs: [],
-        effective: {
-          status: "complete",
-          sources: [],
-          collections: [],
-          use: [],
-          managed: false,
-          collectionsView: [],
-          agent: { status: "unavailable", integration: [], use: [], reasons: [], catalog: [] },
+    getWorkspace: () =>
+      Effect.succeed<api.OperationResult<api.WorkspaceView>>({
+        value: {
+          project: { root, resolution: "explicit" },
+          configs: [],
+          effective: {
+            status: "complete",
+            sources: [],
+            collections: [],
+            use: [],
+            useEntries: { collections: [], skills: [] },
+            managed: false,
+            collectionsView: [],
+            agent: { status: "unavailable", integration: [], use: [], reasons: [], catalog: [] },
+          },
+          installedSkills: [],
+          diagnostics: [],
         },
-        installedSkills: [],
         diagnostics: [],
-      },
-      diagnostics: [],
-    }),
+      }),
   };
   const options = {
     cwd: root,
@@ -819,16 +848,14 @@ test("init rejects directories and symlinks without changing their targets", asy
   }
 });
 test("human errors do not treat application errors as Commander help", async () => {
-  for (const error of [
+  for (const defect of [
     { code: "commander.help", exitCode: 0, message: "application failure" },
     { code: "commander.helpDisplayed", exitCode: 0, message: "application failure" },
   ]) {
     const stdout: string[] = [];
     const stderr: string[] = [];
     const fake = core([]);
-    fake.createCollection = async () => {
-      throw error;
-    };
+    fake.createCollection = () => Effect.die(defect);
     expect(
       await runMain(["collection", "create", "example"], {
         cwd: "/tmp",
@@ -838,21 +865,69 @@ test("human errors do not treat application errors as Commander help", async () 
       }),
     ).toBe(2);
     expect(stdout.join("")).toBe("");
-    expect(stderr.join("")).toStartWith("INVALID_ARGUMENT:");
+    expect(stderr.join("")).toBe("INTERNAL: Internal error\n");
   }
+});
+test("a host defect with a forged domain tag does not expose its message", async () => {
+  const errors: string[] = [];
+  const code = await runMain(["--help"], {
+    stdout: {
+      write() {
+        throw Object.assign(new Error("private output details"), { _tag: "INVALID_ARGUMENT" });
+      },
+    },
+    stderr: { write: (message) => errors.push(message) },
+  });
+  expect(code).toBe(2);
+  expect(errors).toEqual(["INTERNAL: Internal error\n"]);
+});
+test("a launcher defect stays private for both TUI entry points", async () => {
+  for (const argv of [[], ["tui"]]) {
+    const errors: string[] = [];
+    const code = await runMain(argv, {
+      stdinIsTTY: true,
+      stdoutIsTTY: true,
+      launchTui: async () => {
+        throw new Error("private launcher details");
+      },
+      stderr: { write: (message) => errors.push(message) },
+    });
+    expect(code).toBe(1);
+    expect(errors).toEqual(["Internal error\n"]);
+  }
+});
+test("a pre-cancelled request is rejected before any Core call", async () => {
+  const calls: unknown[] = [];
+  const controller = new AbortController();
+  controller.abort();
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  expect(
+    await runMain(["source", "register", "local", "local", "./skills"], {
+      cwd: "/tmp",
+      api: core(calls),
+      signal: controller.signal,
+      stdout: { write: (value) => stdout.push(String(value)) },
+      stderr: { write: (value) => stderr.push(String(value)) },
+    }),
+  ).toBe(2);
+  expect(calls).toEqual([]);
+  expect(stdout.join("")).toBe("");
+  expect(stderr.join("")).toBe("CANCELLED: Operation cancelled\n");
 });
 test("content load preserves its body exactly after a metadata separator", async () => {
   const output: string[] = [];
   const fake = core([]);
   const text = "line one  \nline two\n\n  ";
-  fake.loadSkill = async (_environment, request) => ({
-    selector: request.selector,
-    name: "review",
-    description: "Review a change",
-    path: "SKILL.md",
-    text,
-    provenance: { source: "workspace", origin: "local", stability: "mutable-local" },
-  });
+  fake.loadSkill = (request) =>
+    Effect.succeed<api.LoadedSkill>({
+      selector: request.selector,
+      name: "review",
+      description: "Review a change",
+      path: "SKILL.md",
+      text,
+      provenance: { source: "workspace", origin: "local", stability: "mutable-local" },
+    });
   expect(
     await runMain(["content", "load", "engineering:review"], {
       cwd: "/tmp",
@@ -868,10 +943,10 @@ test("content run reports signal and cancellation results", async () => {
   const output: string[] = [];
   const fake = core([]);
   const results = [
-    { selector: "engineering:review", exitCode: null, signal: "SIGTERM", cancelled: false },
-    { selector: "engineering:review", exitCode: null, signal: null, cancelled: true },
+    { selector: "engineering:review", exitCode: 143, signal: "SIGTERM", cancelled: false },
+    { selector: "engineering:review", exitCode: 143, signal: "SIGTERM", cancelled: true },
   ];
-  fake.runSkill = async () => results.shift()!;
+  fake.runSkill = () => Effect.succeed(results.shift()!);
   const options = {
     cwd: "/tmp",
     api: fake,

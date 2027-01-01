@@ -2,10 +2,42 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { Cause, Effect, Exit, Layer, Option } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { runProcess } from "../../src/runtime/process";
 import { withRepository, reclaimSources } from "../../src/source/service/remote/cache";
 import { discoverSource, withPreparedSkills } from "../../src/source/service";
 import { withFileLock } from "../../src/storage/file-lock";
+import { environmentLayer } from "../../src/runtime/environment";
+
+const layer = (sourceEnv: {
+  sourceTransport?: (url: string) => string | undefined;
+  githubApiBaseUrl?: string;
+}) => Layer.merge(environmentLayer({ cwd: "/", ...sourceEnv }), BunServices.layer);
+
+const failureTag = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isFailure(exit)
+    ? (Option.getOrUndefined(Cause.findErrorOption(exit.cause)) as { _tag?: string } | undefined)
+        ?._tag
+    : undefined;
+
+/** Embedded child programs compose the same host layer and run once at their boundary. */
+const programScript = (body: string) => `
+import { withRepository, reclaimSources } from ${JSON.stringify(resolve("packages/skill-core/src/source/service/remote/cache.ts"))};
+import { environmentLayer } from ${JSON.stringify(resolve("packages/skill-core/src/runtime/environment.ts"))};
+import { Effect, Layer } from 'effect';
+import * as BunServices from '@effect/platform-bun/BunServices';
+${body}
+`;
+
+const hostScript = (bare: string) => `
+const host = Layer.merge(
+  environmentLayer({ cwd: '/', sourceTransport: () => ${JSON.stringify(`file://${bare}`)} }),
+  BunServices.layer,
+);
+const runOnce = (program) => Effect.runPromiseExit(Effect.provide(program, host));
+const finish = (exit) => { if (exit._tag === 'Failure') { console.error(String(exit.cause)); process.exit(1) } };
+`;
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "skctl-source-cache-"));
@@ -21,7 +53,9 @@ async function fixture() {
   await writeFile(join(work, "skills", "guide", "resource.txt"), "resource\n");
   await writeFile(join(work, "unselected.txt"), "do not acquire\n");
   const git = async (...args: string[]) => {
-    const result = await runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work });
+    const result = await Effect.runPromise(
+      Effect.provide(runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work }), BunServices.layer),
+    );
     if (result.status) throw new Error(result.stderr.toString());
     return result.stdout.toString().trim();
   };
@@ -48,7 +82,7 @@ async function fixture() {
     resource,
     origin,
     git,
-    request: { origin, kind: "git" as const, ref: "main", transport: () => `file://${bare}` },
+    request: { origin, kind: "git" as const, ref: "main" },
   };
 }
 
@@ -57,28 +91,39 @@ test("expired ref failures retain exact old observations and idle collection onl
   const saved = process.env.SKCTL_SOURCE_CACHE_DIR;
   process.env.SKCTL_SOURCE_CACHE_DIR = value.cache;
   try {
-    await withRepository(value.request, async (reader) => {
-      await reader.revision({ current: true });
-    });
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(value.request, (reader) =>
+          Effect.gen(function* () {
+            yield* reader.revision({ current: true });
+          }),
+        ),
+        layer({ sourceTransport: () => `file://${value.bare}` }),
+      ),
+    );
     const key = new Bun.CryptoHasher("sha256").update(value.origin).digest("hex");
     const path = join(value.cache, "origins", key, "cache.json");
     const index = JSON.parse(await readFile(path, "utf8"));
     index.refs.main.observedAt = Date.now() - 31_000;
     await writeFile(path, JSON.stringify(index));
-    await withRepository(
-      { ...value.request, transport: () => "file:///unavailable" },
-      async (reader) => {
-        const result = await reader.revision({ current: true });
-        expect(result?.version.commit).toBe(value.commit);
-        expect(result?.version.observedAt).toBe(index.refs.main.observedAt);
-        expect(result?.version.refreshError).toBeDefined();
-      },
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(value.request, (reader) =>
+          Effect.gen(function* () {
+            const result = yield* reader.revision({ current: true });
+            expect(result.version.commit).toBe(value.commit);
+            expect(result.version.observedAt).toBe(index.refs.main.observedAt);
+            expect(result.version.refreshError).toBeDefined();
+          }),
+        ),
+        layer({ sourceTransport: () => "file:///unavailable" }),
+      ),
     );
     const current = JSON.parse(await readFile(path, "utf8"));
     expect(current.refs.main.observedAt).toBe(index.refs.main.observedAt);
     current.lastUsedAt = Date.now() - 25 * 60 * 60 * 1_000;
     await writeFile(path, JSON.stringify(current));
-    await reclaimSources();
+    await Effect.runPromise(Effect.provide(reclaimSources(), BunServices.layer));
     await expect(readFile(path)).rejects.toHaveProperty("code", "ENOENT");
     expect(await value.git("rev-parse", "HEAD")).toBe(value.commit);
   } finally {
@@ -94,28 +139,56 @@ test("origin reclamation skips active readers and valid cache defaults never rep
   const key = new Bun.CryptoHasher("sha256").update(value.origin).digest("hex");
   const path = join(value.cache, "origins", key, "cache.json");
   try {
-    await withRepository(value.request, async (reader) => {
-      await reader.revision({ current: true });
-    });
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(value.request, (reader) =>
+          Effect.gen(function* () {
+            yield* reader.revision({ current: true });
+          }),
+        ),
+        layer({ sourceTransport: () => `file://${value.bare}` }),
+      ),
+    );
     const index = JSON.parse(await readFile(path, "utf8"));
     index.lastUsedAt = Date.now() - 25 * 60 * 60 * 1_000;
     await writeFile(path, JSON.stringify(index));
-    const source = resolve("packages/skill-core/src/source/service/remote/cache.ts");
-    await withFileLock(join(value.cache, "locks", key), async () => {
-      const child = await runProcess({
-        cmd: [
-          process.execPath,
-          "-e",
-          `import {reclaimSources} from ${JSON.stringify(source)};await reclaimSources()`,
-        ],
-      });
-      expect(child.status).toBe(0);
-      expect(await Bun.file(path).exists()).toBe(true);
-    });
-    await withRepository({ ...value.request, transport: () => "/unavailable" }, async (reader) => {
-      expect((await reader.revision({ commit: value.commit }))?.version.commit).toBe(value.commit);
-    });
-    await reclaimSources();
+    await Effect.runPromise(
+      Effect.provide(
+        withFileLock(
+          join(value.cache, "locks", key),
+          Effect.promise(async () => {
+            const child = await Effect.runPromise(
+              Effect.provide(
+                runProcess({
+                  cmd: [
+                    process.execPath,
+                    "-e",
+                    programScript(hostScript("") + `finish(await runOnce(reclaimSources()));`),
+                  ],
+                }),
+                BunServices.layer,
+              ),
+            );
+            expect(child.status).toBe(0);
+            expect(await Bun.file(path).exists()).toBe(true);
+          }),
+        ),
+        BunServices.layer,
+      ),
+    );
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(value.request, (reader) =>
+          Effect.gen(function* () {
+            expect((yield* reader.revision({ commit: value.commit })).version.commit).toBe(
+              value.commit,
+            );
+          }),
+        ),
+        layer({ sourceTransport: () => "/unavailable" }),
+      ),
+    );
+    await Effect.runPromise(Effect.provide(reclaimSources(), BunServices.layer));
     expect(await Bun.file(path).exists()).toBe(true);
     for (const invalid of [
       { ...index, refs: undefined },
@@ -126,10 +199,16 @@ test("origin reclamation skips active readers and valid cache defaults never rep
     ]) {
       const bytes = JSON.stringify(invalid);
       await writeFile(path, bytes);
-      await expect(withRepository(value.request, async () => {})).rejects.toHaveProperty(
-        "code",
-        "PROVIDER_INTEGRITY_FAILED",
-      );
+      expect(
+        failureTag(
+          await Effect.runPromiseExit(
+            Effect.provide(
+              withRepository(value.request, () => Effect.void),
+              layer({ sourceTransport: () => `file://${value.bare}` }),
+            ),
+          ),
+        ),
+      ).toBe("PROVIDER_INTEGRITY_FAILED");
       expect(await readFile(path, "utf8")).toBe(bytes);
     }
   } finally {
@@ -169,10 +248,12 @@ test("GitHub metadata and Git transfers share trees and blobs without synthesizi
         return Response.json({ sha: tree, truncated: false, tree: entries });
       const id = path.split("/git/blobs/")[1];
       if (id) {
-        const result = await runProcess({
-          cmd: ["/usr/bin/git", "cat-file", "blob", id],
-          cwd: value.work,
-        });
+        const result = await Effect.runPromise(
+          Effect.provide(
+            runProcess({ cmd: ["/usr/bin/git", "cat-file", "blob", id], cwd: value.work }),
+            BunServices.layer,
+          ),
+        );
         return Response.json({
           sha: id,
           encoding: "base64",
@@ -196,11 +277,13 @@ test("GitHub metadata and Git transfers share trees and blobs without synthesizi
       selectors: [],
       provenance: { level: "project" as const },
     },
+  };
+  const host = {
     githubApiBaseUrl: server.url.toString(),
-    transport: () => `file://${value.bare}`,
+    sourceTransport: () => `file://${value.bare}`,
   };
   try {
-    const discovery = await discoverSource(context);
+    const discovery = await Effect.runPromise(Effect.provide(discoverSource(context), layer(host)));
     expect(discovery.candidates).toHaveLength(1);
     const before = requests.length;
     const key = new Bun.CryptoHasher("sha256").update(origin).digest("hex"),
@@ -213,19 +296,30 @@ test("GitHub metadata and Git transfers share trees and blobs without synthesizi
         "--batch-check=%(objecttype)",
       ),
     ).not.toContain("commit");
-    await withPreparedSkills(
-      { ...context, binding: { ...context.binding, id: "git", kind: "git" } },
-      ["guide"],
-      value.commit,
-      async (prepared) => {
-        expect(await readFile(join(prepared[0]!.directory, "resource.txt"), "utf8")).toBe(
-          "resource\n",
-        );
-      },
+    await Effect.runPromise(
+      Effect.provide(
+        withPreparedSkills(
+          { binding: { ...context.binding, id: "git", kind: "git" } },
+          ["guide"],
+          value.commit,
+          (prepared) =>
+            Effect.promise(async () => {
+              expect(await readFile(join(prepared[0]!.directory, "resource.txt"), "utf8")).toBe(
+                "resource\n",
+              );
+            }),
+        ),
+        layer(host),
+      ),
     );
     expect(requests).toHaveLength(before);
     // Moving back to API uses the Git-acquired resource, not another HTTP request.
-    await withPreparedSkills(context, ["guide"], value.commit, async () => {});
+    await Effect.runPromise(
+      Effect.provide(
+        withPreparedSkills(context, ["guide"], value.commit, () => Effect.void),
+        layer(host),
+      ),
+    );
     expect(requests).toHaveLength(before);
   } finally {
     await server.stop(true);
@@ -236,14 +330,27 @@ test("GitHub metadata and Git transfers share trees and blobs without synthesizi
 
 test("simultaneous independent readers recheck the locked cache instead of duplicating acquisition", async () => {
   const value = await fixture();
-  const source = resolve("packages/skill-core/src/source/service/remote/cache.ts");
-  const script = `import {withRepository} from ${JSON.stringify(source)};await withRepository({origin:${JSON.stringify(value.origin)},kind:'git',ref:'main',transport:()=>${JSON.stringify(`file://${value.bare}`)}},async r=>{const v=await r.revision({current:true});await v.blobs([${JSON.stringify(value.marker)}])});`;
+  const script = programScript(
+    hostScript(value.bare) +
+      `finish(await runOnce(withRepository(
+  { origin: ${JSON.stringify(value.origin)}, kind: 'git', ref: 'main' },
+  (r) => Effect.gen(function* () {
+    const v = yield* r.revision({ current: true });
+    yield* v.blobs([${JSON.stringify(value.marker)}]);
+  })),
+));`,
+  );
   const result = await Promise.all(
     [1, 2].map(() =>
-      runProcess({
-        cmd: [process.execPath, "-e", script],
-        env: { ...process.env, SKCTL_SOURCE_CACHE_DIR: value.cache, GIT_TRACE: value.trace },
-      }),
+      Effect.runPromise(
+        Effect.provide(
+          runProcess({
+            cmd: [process.execPath, "-e", script],
+            env: { ...process.env, SKCTL_SOURCE_CACHE_DIR: value.cache, GIT_TRACE: value.trace },
+          }),
+          BunServices.layer,
+        ),
+      ),
     ),
   );
   expect(result.map((item) => item.status)).toEqual([0, 0]);
@@ -259,27 +366,49 @@ test("missing cached root repairs its indexed exact revision; unavailable origin
   const saved = process.env.SKCTL_SOURCE_CACHE_DIR;
   process.env.SKCTL_SOURCE_CACHE_DIR = value.cache;
   try {
-    await withRepository(value.request, async (reader) => {
-      await reader.revision({ current: true });
-    });
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(value.request, (reader) =>
+          Effect.gen(function* () {
+            yield* reader.revision({ current: true });
+          }),
+        ),
+        layer({ sourceTransport: () => `file://${value.bare}` }),
+      ),
+    );
     const key = new Bun.CryptoHasher("sha256").update(value.origin).digest("hex");
     const packs = join(value.cache, "origins", key, "objects.git", "objects", "pack");
     for (const name of await readdir(packs)) await rm(join(packs, name));
-    await withRepository(value.request, async (reader) => {
-      const revision = await reader.revision({ commit: value.commit });
-      expect(
-        (await revision!.readTree(revision!.version.tree)).some((entry) => entry.path === "skills"),
-      ).toBe(true);
-    });
-    for (const name of await readdir(packs)) await rm(join(packs, name));
-    await expect(
-      withRepository(
-        { ...value.request, transport: () => "file:///unavailable" },
-        async (reader) => {
-          await reader.revision({ commit: value.commit });
-        },
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(value.request, (reader) =>
+          Effect.gen(function* () {
+            const revision = yield* reader.revision({ commit: value.commit });
+            expect(
+              (yield* revision.readTree(revision.version.tree)).some(
+                (entry) => entry.path === "skills",
+              ),
+            ).toBe(true);
+          }),
+        ),
+        layer({ sourceTransport: () => `file://${value.bare}` }),
       ),
-    ).rejects.toHaveProperty("code", "PROVIDER_UNAVAILABLE");
+    );
+    for (const name of await readdir(packs)) await rm(join(packs, name));
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            withRepository(value.request, (reader) =>
+              Effect.gen(function* () {
+                yield* reader.revision({ commit: value.commit });
+              }),
+            ),
+            layer({ sourceTransport: () => "file:///unavailable" }),
+          ),
+        ),
+      ),
+    ).toBe("PROVIDER_UNAVAILABLE");
   } finally {
     if (saved === undefined) delete process.env.SKCTL_SOURCE_CACHE_DIR;
     else process.env.SKCTL_SOURCE_CACHE_DIR = saved;
@@ -307,21 +436,35 @@ test("GitHub fallback is explicit and authentication or malformed responses do n
       ...value.request,
       origin: "https://github.com/fixture/fallback",
       kind: "github" as const,
+    };
+    const host = {
       githubApiBaseUrl: server.url.toString(),
+      sourceTransport: () => `file://${value.bare}`,
     };
     process.env.SKCTL_SOURCE_CACHE_DIR = join(value.root, "truncated-cache");
-    await withRepository(request, async (reader) => {
-      expect((await reader.revision({ commit: value.commit }))?.version.tree).toBe(tree);
-    });
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(request, (reader) =>
+          Effect.gen(function* () {
+            expect((yield* reader.revision({ commit: value.commit })).version.tree).toBe(tree);
+          }),
+        ),
+        layer(host),
+      ),
+    );
     for (const failure of ["auth", "malformed"]) {
       mode = failure;
       process.env.SKCTL_SOURCE_CACHE_DIR = join(value.root, `${failure}-cache`);
-      await expect(
-        withRepository(request, async (reader) => reader.revision({ commit: value.commit })),
-      ).rejects.toHaveProperty(
-        "code",
-        failure === "auth" ? "PROVIDER_AUTH_FAILED" : "PROVIDER_INTEGRITY_FAILED",
-      );
+      expect(
+        failureTag(
+          await Effect.runPromiseExit(
+            Effect.provide(
+              withRepository(request, (reader) => reader.revision({ commit: value.commit })),
+              layer(host),
+            ),
+          ),
+        ),
+      ).toBe(failure === "auth" ? "PROVIDER_AUTH_FAILED" : "PROVIDER_INTEGRITY_FAILED");
     }
   } finally {
     await server.stop(true);
@@ -335,25 +478,46 @@ test("an origin lock wait uses the same deadline without reporting caller cancel
     saved = process.env.SKCTL_SOURCE_CACHE_DIR;
   process.env.SKCTL_SOURCE_CACHE_DIR = value.cache;
   const key = new Bun.CryptoHasher("sha256").update(value.origin).digest("hex");
-  const source = resolve("packages/skill-core/src/source/service/remote/cache.ts");
   try {
-    await withFileLock(join(value.cache, "locks", key), async () => {
-      const child = await runProcess({
-        cmd: [
-          process.execPath,
-          "-e",
-          `
-import { withRepository } from ${JSON.stringify(source)};
-try {
-  await withRepository({ origin: ${JSON.stringify(value.origin)}, kind: 'git', ref: 'main', budgetMs: 30 }, async () => { throw Error('acquisition started'); });
-  process.exitCode = 1;
-} catch (error) { if (error.code !== 'PROVIDER_TIMEOUT') throw error; }
+    await Effect.runPromise(
+      Effect.provide(
+        withFileLock(
+          join(value.cache, "locks", key),
+          Effect.promise(async () => {
+            const child = await Effect.runPromise(
+              Effect.provide(
+                runProcess({
+                  cmd: [
+                    process.execPath,
+                    "-e",
+                    programScript(
+                      hostScript("") +
+                        `
+const exit = await runOnce(withRepository(
+  { origin: ${JSON.stringify(value.origin)}, kind: 'git', ref: 'main', budgetMs: 30 },
+  () => Effect.andThen(Effect.fail(new Error('acquisition started')), Effect.void),
+));
+if (exit._tag === 'Failure') {
+  const { Cause, Option } = await import('effect');
+  const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+  if (!failure || failure._tag !== 'PROVIDER_TIMEOUT') { console.error(String(exit.cause)); process.exit(1) }
+} else process.exit(1);
 `,
-        ],
-      });
-      expect(child.status).toBe(0);
-      expect(await Bun.file(join(value.cache, "origins", key, "cache.json")).exists()).toBe(false);
-    });
+                    ),
+                  ],
+                }),
+                BunServices.layer,
+              ),
+            );
+            expect(child.status).toBe(0);
+            expect(await Bun.file(join(value.cache, "origins", key, "cache.json")).exists()).toBe(
+              false,
+            );
+          }),
+        ),
+        BunServices.layer,
+      ),
+    );
   } finally {
     if (saved === undefined) delete process.env.SKCTL_SOURCE_CACHE_DIR;
     else process.env.SKCTL_SOURCE_CACHE_DIR = saved;

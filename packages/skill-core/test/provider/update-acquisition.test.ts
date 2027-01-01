@@ -2,10 +2,29 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Cause, Effect, Exit, Layer, Option } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { compareSource } from "../../src/source/service";
 import { withRepository } from "../../src/source/service/remote/cache";
+import { environmentLayer } from "../../src/runtime/environment";
 import { networkFixture } from "./network-fixture";
 import { repositoryFixture, serveRepository } from "./repository-fixture";
+
+const layer = (transport?: () => string, githubApiBaseUrl?: string) =>
+  Layer.merge(
+    environmentLayer({
+      cwd: "/",
+      ...(transport ? { sourceTransport: transport } : {}),
+      ...(githubApiBaseUrl ? { githubApiBaseUrl } : {}),
+    }),
+    BunServices.layer,
+  );
+
+const failureTag = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isFailure(exit)
+    ? (Option.getOrUndefined(Cause.findErrorOption(exit.cause)) as { _tag?: string } | undefined)
+        ?._tag
+    : undefined;
 
 let root: string, saved: string | undefined;
 let roots: string[];
@@ -46,24 +65,27 @@ test.each(["git", "github"] as const)(
       expect(
         new Set(paths.map((path) => value.entries.find((entry) => entry.path === path)!.sha)).size,
       ).toBe(120);
-      const result = await compareSource(
-        {
-          binding: {
-            ...binding,
-            kind,
-            origin: kind === "github" ? "https://github.com/acme/skills" : binding.origin,
-          },
-          githubApiBaseUrl: api.server.url.toString(),
-          transport: () => value.bare,
-        },
-        paths.map((path) => ({
-          path,
-          tree: {
-            objectFormat: "sha1",
-            objectId: value.entries.find((entry) => entry.path === path)!.sha,
-          },
-        })),
-        { commit: value.commit },
+      const result = await Effect.runPromise(
+        Effect.provide(
+          compareSource(
+            {
+              binding: {
+                ...binding,
+                kind,
+                origin: kind === "github" ? "https://github.com/acme/skills" : binding.origin,
+              },
+            },
+            paths.map((path) => ({
+              path,
+              tree: {
+                objectFormat: "sha1",
+                objectId: value.entries.find((entry) => entry.path === path)!.sha,
+              },
+            })),
+            { commit: value.commit },
+          ),
+          layer(() => value.bare, api.server.url.toString()),
+        ),
       );
       expect(result).toMatchObject({ changed: [], removed: [], unchanged: paths });
       if (kind === "github") {
@@ -90,18 +112,25 @@ test.each(["git", "github"] as const)(
 );
 
 test("metadata transport failure rejects rather than inventing removed paths", async () => {
-  await expect(
-    compareSource(
-      { binding, transport: () => "/unavailable" },
-      [
-        {
-          path: "review",
-          tree: { objectFormat: "sha1", objectId: "b".repeat(40) },
-        },
-      ],
-      { commit: "a".repeat(40) },
+  expect(
+    failureTag(
+      await Effect.runPromiseExit(
+        Effect.provide(
+          compareSource(
+            { binding },
+            [
+              {
+                path: "review",
+                tree: { objectFormat: "sha1", objectId: "b".repeat(40) },
+              },
+            ],
+            { commit: "a".repeat(40) },
+          ),
+          layer(() => "/unavailable"),
+        ),
+      ),
     ),
-  ).rejects.toHaveProperty("code", "PROVIDER_UNAVAILABLE");
+  ).toBe("PROVIDER_UNAVAILABLE");
 });
 
 test("short Git refs reject branch/tag ambiguity before fetch; explicit annotated tags resolve to commits", async () => {
@@ -111,17 +140,34 @@ test("short Git refs reject branch/tag ambiguity before fetch; explicit annotate
   await value.git("tag", "-a", "release", "-m", "annotated");
   await value.git("push", value.bare, "refs/heads/release", "refs/tags/release");
   const request = { ...binding, transport: () => value.bare };
-  await expect(
-    withRepository({ ...request, ref: "release" }, async (reader) =>
-      reader.revision({ current: true }),
+  expect(
+    failureTag(
+      await Effect.runPromiseExit(
+        Effect.provide(
+          withRepository({ ...request, ref: "release" }, (reader) =>
+            Effect.gen(function* () {
+              yield* reader.revision({ current: true });
+            }),
+          ),
+          layer(() => value.bare),
+        ),
+      ),
     ),
-  ).rejects.toHaveProperty("code", "PINNED_COMMIT_UNAVAILABLE");
+  ).toBe("PINNED_COMMIT_UNAVAILABLE");
   const key = new Bun.CryptoHasher("sha256").update(binding.origin).digest("hex");
   const packs = join(root, "cache", "origins", key, "objects.git", "objects", "pack");
   expect(await readdir(packs)).toEqual([]);
-  await withRepository({ ...request, ref: "refs/tags/release" }, async (reader) => {
-    expect((await reader.revision({ current: true }))?.version.commit).toBe(value.commit);
-  });
+  await Effect.runPromise(
+    Effect.provide(
+      withRepository({ ...request, ref: "refs/tags/release" }, (reader) =>
+        Effect.gen(function* () {
+          const revision = yield* reader.revision({ current: true });
+          expect(revision.version.commit).toBe(value.commit);
+        }),
+      ),
+      layer(() => value.bare),
+    ),
+  );
 });
 
 test.each([
@@ -140,22 +186,27 @@ test.each([
         : undefined,
     );
     try {
-      await expect(
-        compareSource(
-          {
-            binding: { ...binding, kind: "github", origin: "https://github.com/acme/skills" },
-            githubApiBaseUrl: api.server.url.toString(),
-            transport: () => "/unavailable",
-          },
-          [
-            {
-              path: "",
-              tree: { objectFormat: "sha1", objectId: value.tree },
-            },
-          ],
-          { commit: value.commit },
+      expect(
+        failureTag(
+          await Effect.runPromiseExit(
+            Effect.provide(
+              compareSource(
+                {
+                  binding: { ...binding, kind: "github", origin: "https://github.com/acme/skills" },
+                },
+                [
+                  {
+                    path: "",
+                    tree: { objectFormat: "sha1", objectId: value.tree },
+                  },
+                ],
+                { commit: value.commit },
+              ),
+              layer(() => "/unavailable", api.server.url.toString()),
+            ),
+          ),
         ),
-      ).rejects.toHaveProperty("code", code);
+      ).toBe(code);
     } finally {
       await api.server.stop(true);
     }
@@ -170,18 +221,22 @@ test("GitHub failure falls back to a deduplicated Git blob batch with actual pac
     fetch: () => new Response("unavailable", { status: 503 }),
   });
   try {
-    await withRepository(
-      {
-        origin: "https://github.com/acme/skills",
-        kind: "github",
-        ref: "main",
-        githubApiBaseUrl: server.url.toString(),
-        transport: () => value.targetUrl,
-      },
-      async (reader) => {
-        const version = (await reader.revision({ commit: value.commit }))!;
-        expect((await version.blobs([value.selectedBlob, value.selectedBlob])).size).toBe(1);
-      },
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(
+          {
+            origin: "https://github.com/acme/skills",
+            kind: "github",
+            ref: "main",
+          },
+          (reader) =>
+            Effect.gen(function* () {
+              const version = yield* reader.revision({ commit: value.commit });
+              expect((yield* version.blobs([value.selectedBlob, value.selectedBlob])).size).toBe(1);
+            }),
+        ),
+        layer(() => value.targetUrl, server.url.toString()),
+      ),
     );
     expect(value.transfers.map((transfer) => transfer.wants)).toEqual([
       [value.commit],

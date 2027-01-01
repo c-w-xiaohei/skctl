@@ -9,10 +9,17 @@ import { collectionsSourcesProjection } from "./collections-sources-operate.fixt
 import { openMainPage } from "./main-page-controls";
 import { TextRenderable, type BaseRenderable } from "@opentui/core";
 import { mkdir, writeFile } from "node:fs/promises";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("inventory breadcrumbs follow visible objects consistently across wide and narrow pages", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 144, height: 30 },
   );
   const text = (node: BaseRenderable): string =>

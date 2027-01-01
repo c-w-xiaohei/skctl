@@ -6,10 +6,12 @@ import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { parsedEnter, parsedEscape, enterLive, focusLive } from "./reader-test-controls";
 import { readerProjection } from "./installed-reader.fixture";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
+import { Effect } from "effect";
 import * as api from "@skctl/core";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testCoreRuntime } from "./test-core-runtime";
 
 for (const width of [120, 80, 43]) {
   test(`first-use guidance has one reachable action and no empty tree at ${width} columns`, async () => {
@@ -23,7 +25,7 @@ for (const width of [120, 80, 43]) {
       })),
     };
     const setup = await testRender(
-      () => <App core={directSourceCore(snapshot)} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(snapshot)} exit={() => {}} />,
       { width, height: 24 },
     );
     try {
@@ -63,42 +65,43 @@ test("without a resolved project Add only creates the global Source and leaves d
   const refreshed = Promise.withResolvers<void>();
   let savedSource = false;
   let discoveries = 0;
+  const environment = { cwd: root, userConfigPath };
   let setup: Awaited<ReturnType<typeof testRender>> | undefined;
   try {
     await mkdir(join(root, "skills"));
     setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime(environment)}
           core={{
             ...api,
-            getWorkspace: async (...args) => {
-              try {
-                const value = await api.getWorkspace(...args);
-                loaded.resolve();
-                if (savedSource) refreshed.resolve();
-                return value;
-              } catch (error) {
-                loaded.reject(error);
-                throw error;
-              }
-            },
-            registerSource: async (...args) => {
-              try {
-                const value = await api.registerSource(...args);
-                savedSource = true;
-                registered.resolve();
-                return value;
-              } catch (error) {
-                registered.reject(error);
-                throw error;
-              }
-            },
-            discoverSkills: async () => {
-              discoveries++;
-              throw new Error("Add only must not discover Skills");
-            },
+            getWorkspace: () =>
+              api.getWorkspace().pipe(
+                Effect.tapError((error) => Effect.sync(() => loaded.reject(error))),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    loaded.resolve();
+                    if (savedSource) refreshed.resolve();
+                  }),
+                ),
+              ),
+            registerSource: (request) =>
+              api.registerSource(request).pipe(
+                Effect.tapError((error) => Effect.sync(() => registered.reject(error))),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    savedSource = true;
+                    registered.resolve();
+                  }),
+                ),
+              ),
+            discoverSkills: () =>
+              Effect.suspend(() => {
+                discoveries++;
+                return Effect.die(new Error("Add only must not discover Skills"));
+              }),
           }}
-          environment={{ cwd: root, userConfigPath }}
+          environment={environment}
           exit={() => {}}
         />
       ),
@@ -139,11 +142,13 @@ test("an installed library with missing declarations stays visible and recovery 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(snapshot, {
-          registerSource: async () => {
-            writes++;
-            throw new Error("Must not register while recovering");
-          },
+          registerSource: () =>
+            Effect.suspend(() => {
+              writes++;
+              return Effect.die(new Error("Must not register while recovering"));
+            }),
         })}
         exit={() => {}}
       />
@@ -171,14 +176,16 @@ test("configured Sources lead to discovery without a duplicate registration step
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(snapshot, {
-          discoverSkills: async (_options, request) => {
-            discoveries++;
-            return {
-              value: { source: request.source, kind: "github", candidates: [] },
-              diagnostics: [],
-            };
-          },
+          discoverSkills: (request) =>
+            Effect.suspend(() => {
+              discoveries++;
+              return Effect.succeed({
+                value: { source: request.source, kind: "github" as const, candidates: [] },
+                diagnostics: [],
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -209,26 +216,30 @@ test("installation returns to the Source with new and existing Skills available"
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(snapshot, {
-          getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-          discoverSkills: async () => ({
-            value: {
-              source,
-              kind: "local",
-              candidates: [{ path: "new", name: "new", description: "Just installed" }],
-            },
-            diagnostics: [],
-          }),
-          installSkills: async () => {
-            snapshot = {
-              ...snapshot,
-              installedSkills: [
-                ...snapshot.installedSkills,
-                { ...skill, address: { source, path: "new" }, name: "new" },
-              ],
-            };
-            return { value: [], diagnostics: [] };
-          },
+          getWorkspace: () =>
+            Effect.suspend(() => Effect.succeed({ value: snapshot, diagnostics: [] })),
+          discoverSkills: () =>
+            Effect.succeed({
+              value: {
+                source,
+                kind: "local" as const,
+                candidates: [{ path: "new", name: "new", description: "Just installed" }],
+              },
+              diagnostics: [],
+            }),
+          installSkills: () =>
+            Effect.suspend(() => {
+              snapshot = {
+                ...snapshot,
+                installedSkills: [
+                  ...snapshot.installedSkills,
+                  { ...skill, address: { source, path: "new" }, name: "new" },
+                ],
+              };
+              return Effect.succeed({ value: [], diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -268,11 +279,16 @@ test("a failed initial read exposes Retry rather than claiming an empty library"
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(empty, {
-          getWorkspace: async () => {
-            if (++reads === 1) throw new Error("state.json cannot be read");
-            return { value: empty, diagnostics: [] };
-          },
+          getWorkspace: () =>
+            Effect.suspend(() => {
+              // The legacy plain Error rejection surfaced as INTERNAL with this exact
+              // message through the old host; the tagged failure reproduces that pair.
+              if (++reads === 1)
+                return Effect.fail(new api.ConfigInvalid({ message: "state.json cannot be read" }));
+              return Effect.succeed({ value: empty, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -315,10 +331,13 @@ test("invalid configuration shows its actual file, keeps installed inventory, an
     ],
     diagnostics: [problem],
   };
-  const setup = await testRender(() => <App core={directSourceCore(snapshot)} exit={() => {}} />, {
-    width: 100,
-    height: 24,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(snapshot)} exit={() => {}} />,
+    {
+      width: 100,
+      height: 24,
+    },
+  );
   try {
     await openMainPage(setup, "agent");
     await setup.waitForFrame((frame) => frame.includes("Could not read your configuration"));
@@ -361,6 +380,7 @@ test("Collection choice works without a managed declaration or an existing Confi
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...snapshot,
           configs: snapshot.configs.map((config) => ({
@@ -414,50 +434,57 @@ test.each([120, 43])(
       let mutation: "register" | "install" | "create" | "edit" | undefined;
       const core = {
         ...api,
-        editMembers: async (...args: Parameters<typeof api.editMembers>) => {
-          if (++edits === 1) {
-            rejectedEdit.resolve();
-            throw new api.SkctlError("CONFIG_CONFLICT", "Collection changed; retry");
-          }
-          const result = await api.editMembers(...args);
-          mutation = "edit";
-          return result;
-        },
-        createCollection: async (...args: Parameters<typeof api.createCollection>) => {
-          const result = await api.createCollection(...args);
-          mutation = "create";
-          return result;
-        },
-        registerSource: async (...args: Parameters<typeof api.registerSource>) => {
-          const result = await api.registerSource(...args);
-          mutation = "register";
-          return result;
-        },
-        discoverSkills: async (...args: Parameters<typeof api.discoverSkills>) => {
-          const result = await api.discoverSkills(...args);
-          discovered.resolve();
-          return result;
-        },
-        installSkills: async (...args: Parameters<typeof api.installSkills>) => {
-          installs++;
-          const result = await api.installSkills(...args);
-          mutation = "install";
-          return result;
-        },
-        getWorkspace: async (...args: Parameters<typeof api.getWorkspace>) => {
-          const result = await api.getWorkspace(...args);
-          loaded.resolve();
-          if (mutation === "register") registered.resolve();
-          if (mutation === "install") installed.resolve();
-          if (mutation === "create") created.resolve();
-          if (mutation === "edit") edited.resolve();
-          return result;
-        },
+        editMembers: (request: Parameters<typeof api.editMembers>[0]) =>
+          Effect.suspend(() => {
+            if (++edits === 1) {
+              rejectedEdit.resolve();
+              return Effect.fail(new api.ConfigConflict({ message: "Collection changed; retry" }));
+            }
+            return api
+              .editMembers(request)
+              .pipe(Effect.tap(() => Effect.sync(() => (mutation = "edit"))));
+          }),
+        createCollection: (request: Parameters<typeof api.createCollection>[0]) =>
+          api
+            .createCollection(request)
+            .pipe(Effect.tap(() => Effect.sync(() => (mutation = "create")))),
+        registerSource: (request: Parameters<typeof api.registerSource>[0]) =>
+          api
+            .registerSource(request)
+            .pipe(Effect.tap(() => Effect.sync(() => (mutation = "register")))),
+        discoverSkills: (request: Parameters<typeof api.discoverSkills>[0]) =>
+          api
+            .discoverSkills(request)
+            .pipe(Effect.tap(() => Effect.sync(() => discovered.resolve()))),
+        installSkills: (request: Parameters<typeof api.installSkills>[0]) =>
+          Effect.suspend(() => {
+            installs++;
+            return api
+              .installSkills(request)
+              .pipe(Effect.tap(() => Effect.sync(() => (mutation = "install"))));
+          }),
+        getWorkspace: () =>
+          api.getWorkspace().pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                loaded.resolve();
+                if (mutation === "register") registered.resolve();
+                if (mutation === "install") installed.resolve();
+                if (mutation === "create") created.resolve();
+                if (mutation === "edit") edited.resolve();
+              }),
+            ),
+          ),
       };
-      setup = await testRender(() => <App core={core} environment={options} exit={() => {}} />, {
-        width,
-        height: 30,
-      });
+      setup = await testRender(
+        () => (
+          <App {...testCoreRuntime(options)} core={core} environment={options} exit={() => {}} />
+        ),
+        {
+          width,
+          height: 30,
+        },
+      );
       await loaded.promise;
       await setup.waitForFrame((frame) => frame.includes("Add your first Source"));
       expect(await Bun.file(join(root, "skctl.jsonc")).exists()).toBe(false);

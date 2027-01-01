@@ -1,16 +1,10 @@
+import { onTestFinished } from "bun:test";
 import { createComputed, createRoot, untrack } from "solid-js";
 import { createReaderOwner, type ReaderAddress } from "../src/reader/state";
 import type { ReaderState } from "../src/types";
-import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
-export const deferred = <T>() => {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-};
+import { pendingOperation, testCoreBoundary } from "./test-core-runtime";
+
+export const deferred = <T>() => Promise.withResolvers<T>();
 export const installedContent = (address: ReaderAddress, text: string) => ({
   address,
   name: address.path,
@@ -18,48 +12,21 @@ export const installedContent = (address: ReaderAddress, text: string) => ({
   markdownText: text,
   rawText: text,
 });
-type ReadCall<T> = ReturnType<typeof deferred<T>> & {
-  readonly signal?: AbortSignal;
-};
 export function pendingReader(onAcceptedFailure?: () => void) {
-  const loads: ReadCall<Awaited<ReturnType<typeof import("@skctl/core").loadInstalledSkill>>>[] =
-    [];
-  const lists: ReadCall<
-    Awaited<ReturnType<typeof import("@skctl/core").listInstalledResources>>
-  >[] = [];
-  const reads: ReadCall<Awaited<ReturnType<typeof import("@skctl/core").readInstalledResource>>>[] =
-    [];
-  const core = directSourceCore(workspaceProjection(), {
-    loadInstalledSkill: (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-      const call = {
-        ...deferred<Awaited<ReturnType<typeof import("@skctl/core").loadInstalledSkill>>>(),
-        signal: options?.signal,
-      };
-      loads.push(call);
-      return call.promise;
+  const load = pendingOperation<"loadInstalledSkill">();
+  const list = pendingOperation<"listInstalledResources">();
+  const read = pendingOperation<"readInstalledResource">();
+  const owner = createReaderOwner(
+    {
+      loadInstalledSkill: () => load.effect,
+      listInstalledResources: () => list.effect,
+      readInstalledResource: () => read.effect,
     },
-    listInstalledResources: (
-      _environment: import("@skctl/core").CoreOptions,
-      _request,
-      options,
-    ) => {
-      const call = {
-        ...deferred<Awaited<ReturnType<typeof import("@skctl/core").listInstalledResources>>>(),
-        signal: options?.signal,
-      };
-      lists.push(call);
-      return call.promise;
-    },
-    readInstalledResource: (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-      const call = {
-        ...deferred<Awaited<ReturnType<typeof import("@skctl/core").readInstalledResource>>>(),
-        signal: options?.signal,
-      };
-      reads.push(call);
-      return call.promise;
-    },
-  });
-  return { owner: createReaderOwner(core, onAcceptedFailure), loads, lists, reads };
+    testCoreBoundary(),
+    onAcceptedFailure,
+  );
+  onTestFinished(owner.dispose);
+  return { owner, loads: load.calls, lists: list.calls, reads: read.calls };
 }
 /** Observe the production signal, not a duplicate event dispatcher or test store. */
 export function observeReader(
@@ -79,5 +46,6 @@ export function observeReader(
       });
     return dispose;
   });
+  onTestFinished(dispose);
   return { values, dispose };
 }

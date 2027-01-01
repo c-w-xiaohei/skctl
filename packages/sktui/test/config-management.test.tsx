@@ -20,6 +20,8 @@ import type { ActionRecord } from "../src/actions";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
 import { openSettingsCategory } from "./settings-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 
 test.each([true, false])(
   "Config Source review keeps cancel and exact confirmation fixed while scrolling (allowed=%s)",
@@ -29,11 +31,11 @@ test.each([true, false])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={{
             ...core,
-            previewConfigRemoval: async (environment, request) => {
-              const result = await core.previewConfigRemoval(environment, request);
-              return {
+            previewConfigRemoval: (request) =>
+              Effect.map(core.previewConfigRemoval(request), (result) => ({
                 ...result,
                 value: {
                   ...result.value!,
@@ -43,11 +45,10 @@ test.each([true, false])(
                     (_, index) => `team-config:long-selector-${index}`,
                   ),
                 },
-              };
-            },
-            removeConfig: async (_environment, request) => {
+              })),
+            removeConfig: (request) => {
               removed.push(request.id);
-              return { value: undefined, diagnostics: [] };
+              return Effect.succeed({ value: undefined, diagnostics: [] });
             },
           }}
           exit={() => {}}
@@ -349,7 +350,9 @@ function interceptFrameListeners(setup: Awaited<ReturnType<typeof testRender>>) 
 }
 test("RENDER palette reaches Global, Project, and Local Config through physical keyboard input", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     {
       width: 120,
       height: 40,
@@ -370,7 +373,9 @@ test("RENDER palette reaches Global, Project, and Local Config through physical 
 });
 test("RENDER wide Config owns bounded Sections and Content panels with a growing primary list", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -394,7 +399,9 @@ test("RENDER wide Config owns bounded Sections and Content panels with a growing
 });
 test("RENDER Settings keeps declaration sections separate from the Agent page", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -424,7 +431,9 @@ test("RENDER Settings keeps declaration sections separate from the Agent page", 
 });
 test("RENDER Config keeps the same shell geometry at medium width", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 24 },
   );
   try {
@@ -670,7 +679,9 @@ test("RENDER projection removal clears the Config Source browser into its empty 
 });
 test("RENDER wide Config Source returns to categories while retaining its declaration", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -741,7 +752,9 @@ test("RENDER Config Source Inspector exposes exact commands without a local acti
 });
 test("RENDER Settings categories lead to declarations while Agent owns connections", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     {
       width: 120,
       height: 40,
@@ -764,7 +777,9 @@ test("RENDER Settings categories lead to declarations while Agent owns connectio
 });
 test("RENDER Config browsers keep declaration identities primary and owner evidence secondary", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -799,7 +814,9 @@ test.each([120, 80, 43])(
   "RENDER Config scope label remains visible across category changes at width %i",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+      ),
       { width, height: 40 },
     );
     try {
@@ -908,7 +925,9 @@ test.each(["invalid", "unreadable"] as const)(
 );
 test("RENDER primary declaration click restores browser ownership without entering the object", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -928,7 +947,9 @@ test("RENDER primary declaration click restores browser ownership without enteri
 });
 test("RENDER Tab traverses Scope and declaration browser without changing selection", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -963,7 +984,9 @@ test("RENDER Tab traverses Scope and declaration browser without changing select
 });
 test("RENDER secondary declaration clicks preserve selection and focus", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -981,7 +1004,9 @@ test("RENDER secondary declaration clicks preserve selection and focus", async (
 });
 test("RENDER Config frame-focus handoff is removed when the App tears down", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -1003,7 +1028,9 @@ test("RENDER Config frame-focus handoff is removed when the App tears down", asy
 });
 test("RENDER browser focus survives repeated Config category transitions", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -1051,7 +1078,9 @@ test("RENDER empty Config actions are reachable by Enter and mouse with the brow
         ),
       };
       const setup = await testRender(
-        () => <App core={directSourceCore(adjustedProjection)} exit={() => {}} />,
+        () => (
+          <App {...testCoreRuntime()} core={directSourceCore(adjustedProjection)} exit={() => {}} />
+        ),
         { width: 120, height: 40 },
       );
       try {
@@ -1082,7 +1111,9 @@ test("RENDER empty Config actions are reachable by Enter and mouse with the brow
 });
 test("RENDER Project direct Source rows select data without a generic action menu", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -1194,6 +1225,7 @@ test("RENDER Integrations keeps selected host files through inspection and disco
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime({ cwd: "/project" })}
         core={directSourceCore(configProjection())}
         integrations={integrations}
         environment={{ cwd: "/project" }}
@@ -1274,6 +1306,7 @@ test("RENDER mixed integration entries keep inherited selection read-only in con
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime({ cwd: "/project" })}
         core={directSourceCore(configProjection())}
         integrations={integrations}
         environment={{ cwd: "/project" }}
@@ -1345,6 +1378,7 @@ test("RENDER a removed host entry clears selection and preserves navigation afte
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(configProjection())}
         integrations={integrations}
         exit={() => {}}
@@ -1402,6 +1436,7 @@ test("RENDER failed host inspection shows the cause and retry resolves to an ava
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(configProjection())}
         integrations={integrations}
         exit={() => {}}
@@ -1457,6 +1492,7 @@ test("RENDER empty Config Integrations connects the selected host without a Conf
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime({ cwd: "/project" })}
         core={directSourceCore(adjusted)}
         environment={{ cwd: "/project" }}
         integrations={integrations}
@@ -1553,6 +1589,7 @@ test("RENDER inherited host files become editable only in their owning scope", a
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(configProjection())}
         integrations={integrations}
         exit={() => {}}

@@ -6,6 +6,7 @@ import { selectScrollOffset } from "../src/select-scroll";
 import { DataList } from "../src/ui/data-list";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerProjection } from "./installed-reader.fixture";
 import { openAllInstalledSkills, parsedEnter } from "./reader-test-controls";
 
@@ -78,7 +79,7 @@ test("production Skill list click selects the exact scrolled row from query focu
     })),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 30 },
   );
   try {
@@ -108,6 +109,10 @@ test("DataList ignores pointer presses outside rendered rows", async () => {
   const setup = await testRender(
     () => (
       <box flexDirection="column">
+        {/* One real row above the list: the first outside click targets the row
+            directly overhead, so screenY must be nonzero for the press to land
+            outside the list rather than off-screen. */}
+        <box height={1} />
         <DataList id="installed-skill-browser" height={5} options={options} selectedIndex={3} />
         <box id="details" focusable height={1} />
       </box>
@@ -119,6 +124,7 @@ test("DataList ignores pointer presses outside rendered rows", async () => {
     const list = setup.renderer.root.findDescendantById(
       "installed-skill-browser",
     ) as SelectRenderable;
+    expect(list.screenY).toBeGreaterThan(0);
     const selected = list.getSelectedIndex();
 
     await setup.mockMouse.click(list.screenX + 2, list.screenY - 1);

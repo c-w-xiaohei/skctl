@@ -2,8 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect, Layer } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { compareSource } from "../../src/source/service";
 import { runProcess } from "../../src/runtime/process";
+import { environmentLayer } from "../../src/runtime/environment";
 
 test("comparison uses complete trees without marker parsing; incomplete facts cannot become removals", async () => {
   const root = await mkdtemp(join(tmpdir(), "skctl-comparison-")),
@@ -12,10 +15,16 @@ test("comparison uses complete trees without marker parsing; incomplete facts ca
   const saved = process.env.SKCTL_SOURCE_CACHE_DIR;
   process.env.SKCTL_SOURCE_CACHE_DIR = join(root, "cache");
   const git = async (...args: string[]) => {
-    const result = await runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work });
+    const result = await Effect.runPromise(
+      Effect.provide(runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work }), BunServices.layer),
+    );
     if (result.status) throw new Error(result.stderr.toString());
     return result.stdout.toString().trim();
   };
+  const layer = Layer.merge(
+    environmentLayer({ cwd: "/", sourceTransport: () => bare }),
+    BunServices.layer,
+  );
   try {
     const paths = ["same", "changed", "removed", "group/shadowed"];
     for (const path of paths) {
@@ -52,9 +61,10 @@ test("comparison uses complete trees without marker parsing; incomplete facts ca
         selectors: [],
         provenance: { level: "project" as const },
       },
-      transport: () => bare,
     };
-    const result = await compareSource(context, installed, { commit: revision });
+    const result = await Effect.runPromise(
+      Effect.provide(compareSource(context, installed, { commit: revision }), layer),
+    );
     expect(result).toMatchObject({
       unchanged: ["same"],
       changed: ["changed"],
@@ -70,11 +80,15 @@ test("comparison uses complete trees without marker parsing; incomplete facts ca
       ),
     ).not.toContain("blob");
     await expect(
-      compareSource(context, [{ path: "same" }], { commit: revision }),
-    ).rejects.toHaveProperty("code", "PINNED_COMMIT_UNAVAILABLE");
+      Effect.runPromise(
+        Effect.provide(compareSource(context, [{ path: "same" }], { commit: revision }), layer),
+      ),
+    ).rejects.toHaveProperty("_tag", "PINNED_COMMIT_UNAVAILABLE");
     await expect(
-      compareSource(context, installed, { commit: "f".repeat(40) }),
-    ).rejects.toHaveProperty("code", "PINNED_COMMIT_UNAVAILABLE");
+      Effect.runPromise(
+        Effect.provide(compareSource(context, installed, { commit: "f".repeat(40) }), layer),
+      ),
+    ).rejects.toHaveProperty("_tag", "PINNED_COMMIT_UNAVAILABLE");
   } finally {
     if (saved === undefined) delete process.env.SKCTL_SOURCE_CACHE_DIR;
     else process.env.SKCTL_SOURCE_CACHE_DIR = saved;

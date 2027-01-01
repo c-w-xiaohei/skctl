@@ -6,6 +6,8 @@ import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 async function key(setup: Awaited<ReturnType<typeof testRender>>, value: string) {
   if (value === "ARROW_DOWN") setup.mockInput.pressArrow("down");
   else if (value === "ARROW_UP") setup.mockInput.pressArrow("up");
@@ -60,35 +62,36 @@ test("App keyboard navigation reaches Updates commands and active Stop without f
   const mutations: unknown[] = [];
   const checks: string[] = [];
   const core = directSourceCore(projection, {
-    getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-    checkUpdate: (_environment: import("@skctl/core").CoreOptions, { source }, options) => {
-      checks.push(source);
-      if (source === base.effective.sources[0]!.id) {
-        const observation: UpdateObservation = {
-          source,
-          kind: "github",
-          baseline: "baseline:test",
-          exactRevision: "b".repeat(40),
-          changed: [{ path: "guide", name: "guide", description: "Updated guide" }],
-          added: [],
-          removed: [],
-          unchanged: [],
-        };
-        return Promise.resolve({ value: observation, diagnostics: [] });
-      }
-      return new Promise((_, reject) =>
-        options?.signal?.addEventListener("abort", () => {
-          aborts++;
-          reject(new Error(`cancelled ${source}`));
-        }),
-      );
-    },
-    updateSkills: async (_environment, request) => {
-      mutations.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
+    getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        if (source === base.effective.sources[0]!.id) {
+          const observation: UpdateObservation = {
+            source,
+            kind: "github",
+            baseline: "baseline:test",
+            exactRevision: "b".repeat(40),
+            changed: [{ path: "guide", name: "guide", description: "Updated guide" }],
+            added: [],
+            removed: [],
+            unchanged: [],
+          };
+          return Effect.succeed({ value: observation, diagnostics: [] });
+        }
+        return Effect.onInterrupt(Effect.never, () =>
+          Effect.sync(() => {
+            aborts++;
+          }),
+        );
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        mutations.push(request);
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });

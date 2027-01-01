@@ -1,12 +1,13 @@
-import { SkctlError } from "../shared";
-import * as v from "valibot";
+import { Effect, Schema } from "effect";
+import { InvalidResourcePath } from "./errors";
 import { resourcePathSchema } from "./domain.schema";
 
-const fail = (code: SkctlError["code"], message: string): never => {
-  throw new SkctlError(code, message);
-};
-export function parseResourcePath(value: string): string {
-  if (!v.is(resourcePathSchema, value))
-    return fail("INVALID_RESOURCE_PATH", "Invalid resource path");
-  return value;
-}
+/**
+ * Pure validation exposed as a lazy Effect so resource-path errors stay in the
+ * typed channel inside Effect compositions. `Schema.is` uses default options
+ * and checks the decoding side, matching the legacy guard exactly.
+ */
+export const parseResourcePath = (value: string): Effect.Effect<string, InvalidResourcePath> =>
+  Schema.is(resourcePathSchema)(value)
+    ? Effect.succeed(value)
+    : Effect.fail(new InvalidResourcePath({ message: "Invalid resource path" }));

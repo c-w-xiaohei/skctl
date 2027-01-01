@@ -2,7 +2,10 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { Effect, Layer } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { runProcess } from "../../src/runtime/process";
+import { environmentLayer } from "../../src/runtime/environment";
 import {
   compareSource,
   discoverSource,
@@ -22,10 +25,16 @@ test("business discovery, comparison and preparation share exact versions withou
   );
   await writeFile(join(work, "library", "guide", "resource.txt"), "original\n");
   const git = async (...args: string[]) => {
-    const result = await runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work });
+    const result = await Effect.runPromise(
+      Effect.provide(runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work }), BunServices.layer),
+    );
     if (result.status) throw new Error(result.stderr.toString());
     return result.stdout.toString().trim();
   };
+  const layer = Layer.merge(
+    environmentLayer({ cwd: "/", sourceTransport: () => `file://${bare}` }),
+    BunServices.layer,
+  );
   await git("init", "-b", "main");
   await git("config", "user.email", "test@example.test");
   await git("config", "user.name", "Fixture");
@@ -48,10 +57,9 @@ test("business discovery, comparison and preparation share exact versions withou
       provenance: { level: "project" },
       selectors: [],
     },
-    transport: () => `file://${bare}`,
   };
   try {
-    const discovery = await discoverSource(context);
+    const discovery = await Effect.runPromise(Effect.provide(discoverSource(context), layer));
     expect(discovery.candidates).toEqual([
       { path: "guide", name: "guide", description: "A guide" },
     ]);
@@ -66,21 +74,35 @@ test("business discovery, comparison and preparation share exact versions withou
       revision: string;
     };
     let directory = "";
-    await withPreparedSkills(context, ["guide"], discovery.version!.commit, async (prepared) => {
-      const skill = prepared[0]!;
-      if (skill.kind !== "remote") throw new Error("Expected remote preparation");
-      directory = skill.directory;
-      expect(await readFile(join(directory, "resource.txt"), "utf8")).toBe("original\n");
-      // A nested cache operation proves the publication callback runs after releasing its lock.
-      expect(
-        (await compareSource(context, [{ path: skill.path, tree: skill.tree }]))?.unchanged,
-      ).toEqual(["guide"]);
-      installed = {
-        path: skill.path,
-        tree: skill.tree!,
-        revision: skill.revision!,
-      };
-    });
+    await Effect.runPromise(
+      Effect.provide(
+        withPreparedSkills(context, ["guide"], discovery.version!.commit, (prepared) =>
+          Effect.promise(async () => {
+            const skill = prepared[0]!;
+            if (skill.kind !== "remote") throw new Error("Expected remote preparation");
+            directory = skill.directory;
+            expect(await readFile(join(directory, "resource.txt"), "utf8")).toBe("original\n");
+            // A nested cache operation proves the publication callback runs after releasing its lock.
+            expect(
+              (
+                await Effect.runPromise(
+                  Effect.provide(
+                    compareSource(context, [{ path: skill.path, tree: skill.tree }]),
+                    layer,
+                  ),
+                )
+              )?.unchanged,
+            ).toEqual(["guide"]);
+            installed = {
+              path: skill.path,
+              tree: skill.tree!,
+              revision: skill.revision!,
+            };
+          }),
+        ),
+        layer,
+      ),
+    );
     await expect(readFile(join(directory, "SKILL.md"))).rejects.toHaveProperty("code", "ENOENT");
     await writeFile(join(work, "library", "guide", "resource.txt"), "changed resource\n");
     await git("add", ".");
@@ -88,7 +110,9 @@ test("business discovery, comparison and preparation share exact versions withou
     await git("push", bare, "HEAD:main");
     const revision = await git("rev-parse", "HEAD");
     const before = await readFile(trace, "utf8");
-    const checked = await compareSource(context, [installed], { commit: revision });
+    const checked = await Effect.runPromise(
+      Effect.provide(compareSource(context, [installed], { commit: revision }), layer),
+    );
     expect(checked?.changed).toEqual(["guide"]);
     expect(checked?.version).toEqual({
       commit: revision,
@@ -100,11 +124,18 @@ test("business discovery, comparison and preparation share exact versions withou
         .split("\n")
         .filter((line) => /built-in: git fetch /.test(line) && line.includes("--stdin")),
     ).toEqual([]);
-    await withPreparedSkills(context, ["guide"], discovery.version!.commit, async (prepared) => {
-      expect(await readFile(join(prepared[0]!.directory, "resource.txt"), "utf8")).toBe(
-        "original\n",
-      );
-    });
+    await Effect.runPromise(
+      Effect.provide(
+        withPreparedSkills(context, ["guide"], discovery.version!.commit, (prepared) =>
+          Effect.promise(async () => {
+            expect(await readFile(join(prepared[0]!.directory, "resource.txt"), "utf8")).toBe(
+              "original\n",
+            );
+          }),
+        ),
+        layer,
+      ),
+    );
   } finally {
     if (savedCache === undefined) delete process.env.SKCTL_SOURCE_CACHE_DIR;
     else process.env.SKCTL_SOURCE_CACHE_DIR = savedCache;
@@ -127,9 +158,11 @@ test("Local source content changes immediately and malformed candidate diagnosti
       selectors: [],
     },
   };
-  const broken = await discoverSource(context);
+  const layer = Layer.merge(environmentLayer({ cwd: "/" }), BunServices.layer);
+  const discover = () => Effect.runPromise(Effect.provide(discoverSource(context), layer));
+  const broken = await discover();
   expect(broken.candidates).toEqual([]);
   expect(broken.diagnostics[0]?.code).toBe("SKILL_FRONTMATTER_INVALID");
   await writeFile(join(root, "guide", "SKILL.md"), "---\nname: guide\ndescription: A guide\n---\n");
-  expect((await discoverSource(context)).candidates).toHaveLength(1);
+  expect((await discover()).candidates).toHaveLength(1);
 });

@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { StateCoordinator } from "../../src/storage/state";
 import * as service from "../../src/source/service";
 import { createExecutableFixture } from "../executable-fixture";
+import { failure, run, runExit } from "../effect-kit";
+import { Effect, Exit, Fiber } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 let cacheRoot: string;
 beforeEach(async () => {
   cacheRoot = await mkdtemp(join(tmpdir(), "skctl-config-cache-"));
@@ -42,6 +45,8 @@ function assertPublicConfigImpact(value: unknown) {
   };
   visit(JSON.parse(JSON.stringify(value)));
 }
+const runState = <A, E>(effect: Effect.Effect<A, E, never>) =>
+  Effect.runPromise(Effect.provide(effect, BunServices.layer));
 async function git(cwd: string, ...args: string[]) {
   const child = Bun.spawn({ cmd: ["git", ...args], cwd, stdout: "pipe", stderr: "pipe" });
   const output = await new Response(child.stdout).text();
@@ -80,27 +85,30 @@ test("MGMT-023 adopts the observed exact Remote Config commit after the tracked 
       userConfigPath: global,
       sourceTransport: () => remote,
     };
-    const observation = await api.observeConfigSource(core, { id: "remote" });
+    const observation = await run(api.observeConfigSource({ id: "remote" }), core);
     await writeFile(join(remote, "config.jsonc"), "{}\n");
     await git(remote, "add", ".");
     await git(remote, "commit", "-m", "move after observation");
-    await api.adoptConfigSource(core, {
-      id: "remote",
-      exactRevision: observation.value.exactRevision!,
-    });
+    await run(
+      api.adoptConfigSource({
+        id: "remote",
+        exactRevision: observation.value.exactRevision!,
+      }),
+      core,
+    );
     const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
     expect(await readFile(join(state, "configs", digest, "config.jsonc"))).toEqual(bytes);
     expect(
-      (await api.getWorkspace(core)).value.effective.sources.map((source) => source.id),
+      (await run(api.getWorkspace(), core)).value.effective.sources.map((source) => source.id),
     ).toEqual(["remote/shared"]);
-    const workspace = (await api.getWorkspace(core)).value;
+    const workspace = (await run(api.getWorkspace(), core)).value;
     expect(workspace.installedSkills).toEqual([]);
     expect(workspace.configs.flatMap((config) => config.direct.collectionUse)).toEqual([]);
     expect(workspace.configs.flatMap((config) => config.direct.integrations)).toEqual([]);
-    await api.gc();
+    await run(api.gc(), core);
     expect(await Bun.file(join(state, "configs", digest, "config.jsonc")).exists()).toBe(true);
-    await api.forgetConfig(core, { id: "remote" });
-    await api.gc();
+    await run(api.forgetConfig({ id: "remote" }), core);
+    await run(api.gc(), core);
     expect(await Bun.file(join(state, "configs", digest, "config.jsonc")).exists()).toBe(false);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -155,19 +163,21 @@ test("MGMT contains adopted reusable Config bindings that escape their remote ho
       userConfigPath: global,
       sourceTransport: () => remote,
     };
-    await expect(
-      api.previewConfigAdoption(core, { id: "shared", exactRevision: revision }),
-    ).rejects.toMatchObject({
+    expect(
+      failure(
+        await runExit(api.previewConfigAdoption({ id: "shared", exactRevision: revision }), core),
+      ),
+    ).toMatchObject({
       code: "CONFIG_INVALID",
       message: "Remote Config Source escapes its repository",
     });
+    // Direct state planting is fixture setup, not the operation under test.
     const coordinator = new StateCoordinator(state),
-      digest = await coordinator.publishConfig(bytes);
-    await coordinator.write(
-      { installed: [], configs: { shared: { commit: revision, digest } } },
-      0,
+      digest = await runState(coordinator.publishConfig(bytes));
+    await runState(
+      coordinator.write({ installed: [], configs: { shared: { commit: revision, digest } } }, 0),
     );
-    const workspace = (await api.getWorkspace(core)).value;
+    const workspace = (await run(api.getWorkspace(), core)).value;
     const invalid = workspace.configs.find((config) => config.level === "project")!;
     expect(invalid.file).toMatchObject({
       status: "invalid",
@@ -201,11 +211,13 @@ test("MGMT-029 Config Source Adopt rejects a declaration changed after preview w
   let change = false;
   const changedBytes =
     '{ "configSources": { "module": { "kind": "local", "path": "./module", "root": "changed" } } }\n';
-  const acquisition = spyOn(service, "readSourceConfig").mockImplementation(async (...args) => {
-    const result = await read(...args);
-    if (change) await writeFile(join(root, "skctl.jsonc"), changedBytes);
-    return result;
-  });
+  const acquisition = spyOn(service, "readSourceConfig").mockImplementation((...args) =>
+    Effect.gen(function* () {
+      const result = yield* read(...args);
+      if (change) yield* Effect.promise(() => writeFile(join(root, "skctl.jsonc"), changedBytes));
+      return result;
+    }),
+  );
   try {
     await mkdir(remote, { recursive: true });
     await git(remote, "init", "-b", "main");
@@ -221,22 +233,30 @@ test("MGMT-029 Config Source Adopt rejects a declaration changed after preview w
     );
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const observation = await api.observeConfigSource(core, { id: "remote" });
+    const observation = await run(api.observeConfigSource({ id: "remote" }), core);
     expect(
       (
-        await api.previewConfigAdoption(core, {
-          id: "remote",
-          exactRevision: observation.value.exactRevision!,
-        })
+        await run(
+          api.previewConfigAdoption({
+            id: "remote",
+            exactRevision: observation.value.exactRevision!,
+          }),
+          core,
+        )
       ).value.allowed,
     ).toBe(true);
     change = true;
-    await expect(
-      api.adoptConfigSource(core, {
-        id: "remote",
-        exactRevision: observation.value.exactRevision!,
-      }),
-    ).rejects.toMatchObject({
+    expect(
+      failure(
+        await runExit(
+          api.adoptConfigSource({
+            id: "remote",
+            exactRevision: observation.value.exactRevision!,
+          }),
+          core,
+        ),
+      ),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(await Bun.file(join(state, "state.json")).exists()).toBe(false);
@@ -247,10 +267,13 @@ test("MGMT-029 Config Source Adopt rejects a declaration changed after preview w
       join(root, "skctl.jsonc"),
       '{ "configSources": { "remote": { "kind": "git", "origin": "https://example.test/config", "root": "", "ref": "main" } } }\n',
     );
-    await api.adoptConfigSource(core, {
-      id: "remote",
-      exactRevision: observation.value.exactRevision!,
-    });
+    await run(
+      api.adoptConfigSource({
+        id: "remote",
+        exactRevision: observation.value.exactRevision!,
+      }),
+      core,
+    );
     expect(await Bun.file(join(state, "state.json")).text()).toContain(
       observation.value.exactRevision!,
     );
@@ -264,14 +287,21 @@ test("Config adoption cancellation before publication preserves state and cache"
   const root = await mkdtemp(join(tmpdir(), "skctl-config-adopt-cancel-"));
   const state = join(root, "state");
   const remote = join(root, "remote");
-  const controller = new AbortController(),
-    read = service.readSourceConfig;
+  // Cancellation is fiber interruption: the gate sits after the read, exactly
+  // where the legacy signal-abort fired, so publication never starts.
+  const read = service.readSourceConfig;
   let cancel = false;
-  const acquisition = spyOn(service, "readSourceConfig").mockImplementation(async (...args) => {
-    const result = await read(...args);
-    if (cancel) controller.abort();
-    return result;
-  });
+  let entered = 0;
+  const acquisition = spyOn(service, "readSourceConfig").mockImplementation((...args) =>
+    Effect.gen(function* () {
+      const result = yield* read(...args);
+      if (cancel) {
+        ++entered;
+        yield* Effect.never;
+      }
+      return result;
+    }),
+  );
   try {
     await mkdir(remote, { recursive: true });
     await git(remote, "init", "-b", "main");
@@ -287,15 +317,24 @@ test("Config adoption cancellation before publication preserves state and cache"
     );
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const observation = await api.observeConfigSource(core, { id: "remote" });
+    const observation = await run(api.observeConfigSource({ id: "remote" }), core);
     cancel = true;
-    await expect(
-      api.adoptConfigSource(
-        core,
-        { id: "remote", exactRevision: observation.value.exactRevision! },
-        { signal: controller.signal },
+    const fiber = Effect.runFork(
+      Effect.provide(
+        api.adoptConfigSource({ id: "remote", exactRevision: observation.value.exactRevision! }),
+        api.coreLayer(core),
       ),
-    ).rejects.toMatchObject({ code: "CANCELLED" });
+    );
+    for (let attempt = 0; attempt < 200 && entered === 0; attempt++) await Bun.sleep(5);
+    expect(entered).toBe(1);
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    const adoptExit = await Effect.runPromise(Fiber.await(fiber));
+    expect(Exit.isFailure(adoptExit)).toBe(true);
+    if (Exit.isFailure(adoptExit))
+      expect(api.publicFailure(adoptExit.cause)).toEqual({
+        code: "CANCELLED",
+        message: "Operation cancelled",
+      });
     expect(await Bun.file(join(state, "state.json")).exists()).toBe(false);
     expect(await Bun.file(join(state, "configs")).exists()).toBe(false);
   } finally {
@@ -312,8 +351,10 @@ test("Config observation cancels a blocked real Git child without publication", 
   const ready = join(root, "ready");
   const pid = join(root, "pid");
   const previousPath = process.env.PATH;
-  const controller = new AbortController();
-  let pending: Promise<unknown> | undefined;
+  // The fiber keeps the operation's exact failure type so the host projection
+  // sees Cause<CoreDomainError>, not a caller-widened unknown.
+  type ObservedConfig = ReturnType<typeof api.observeConfigSource>;
+  let fiber: Fiber.Fiber<Effect.Success<ObservedConfig>, Effect.Error<ObservedConfig>> | undefined;
   try {
     await mkdir(bin);
     await writeFile(
@@ -346,18 +387,22 @@ exec /usr/bin/git "$@"
       '{ "configSources": { "remote": { "kind": "git", "origin": "https://example.test/config", "root": "", "ref": "main" } } }\n',
     );
     process.env.SKCTL_STATE_DIR = state;
-    pending = api.observeConfigSource(
-      { cwd: root },
-      { id: "remote" },
-      { signal: controller.signal },
+    fiber = Effect.runFork(
+      Effect.provide(api.observeConfigSource({ id: "remote" }), api.coreLayer({ cwd: root })),
     );
     for (let attempt = 0; attempt < 50; attempt++) {
       if (await Bun.file(ready).exists()) break;
       await Bun.sleep(10);
     }
     expect(await Bun.file(ready).exists()).toBe(true);
-    controller.abort();
-    await expect(pending).rejects.toMatchObject({ code: "CANCELLED" });
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit))
+      expect(api.publicFailure(exit.cause)).toEqual({
+        code: "CANCELLED",
+        message: "Operation cancelled",
+      });
     const blockedPid = Number(await readFile(pid, "utf8"));
     expect(() => process.kill(blockedPid, 0)).toThrow();
     expect(await Bun.file(join(state, "state.json")).exists()).toBe(false);
@@ -365,8 +410,7 @@ exec /usr/bin/git "$@"
   } finally {
     process.env.PATH = previousPath;
     delete process.env.SKCTL_STATE_DIR;
-    controller.abort();
-    await pending?.catch(() => {});
+    if (fiber) await Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {});
     await rm(shimRoot, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
@@ -393,11 +437,14 @@ test("MGMT-024 and MGMT-025 reject Config Source lifecycle changes that orphan a
     );
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const observation = await api.observeConfigSource(core, { id: "remote" });
-    await api.adoptConfigSource(core, {
-      id: "remote",
-      exactRevision: observation.value.exactRevision!,
-    });
+    const observation = await run(api.observeConfigSource({ id: "remote" }), core);
+    await run(
+      api.adoptConfigSource({
+        id: "remote",
+        exactRevision: observation.value.exactRevision!,
+      }),
+      core,
+    );
     const before = await Bun.file(join(state, "state.json")).text();
     const parsed = JSON.parse(before);
     parsed.installed = [
@@ -414,7 +461,7 @@ test("MGMT-024 and MGMT-025 reject Config Source lifecycle changes that orphan a
     ];
     parsed.generation += 1;
     await writeFile(join(state, "state.json"), JSON.stringify(parsed));
-    await expect(api.forgetConfig(core, { id: "remote" })).rejects.toMatchObject({
+    expect(failure(await runExit(api.forgetConfig({ id: "remote" }), core))).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(await Bun.file(join(root, "skctl.jsonc")).text()).toContain('"remote"');
@@ -422,9 +469,11 @@ test("MGMT-024 and MGMT-025 reject Config Source lifecycle changes that orphan a
     await git(remote, "add", ".");
     await git(remote, "commit", "-m", "remove owner");
     const revision = await git(remote, "rev-parse", "HEAD");
-    await expect(
-      api.adoptConfigSource(core, { id: "remote", exactRevision: revision }),
-    ).rejects.toMatchObject({
+    expect(
+      failure(
+        await runExit(api.adoptConfigSource({ id: "remote", exactRevision: revision }), core),
+      ),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(await Bun.file(join(state, "state.json")).text()).toBe(JSON.stringify(parsed));
@@ -447,8 +496,8 @@ test("MGMT-025 and MGMT-031 keep declaration removal management-owned for Local 
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root };
     const previews = await Promise.all([
-      api.previewConfigForget(core, { id: "module" }),
-      api.previewConfigRemoval(core, { id: "module" }),
+      run(api.previewConfigForget({ id: "module" }), core),
+      run(api.previewConfigRemoval({ id: "module" }), core),
     ]);
     for (const preview of previews) {
       expect(preview.value).toMatchObject({
@@ -458,7 +507,7 @@ test("MGMT-025 and MGMT-031 keep declaration removal management-owned for Local 
       });
       expect(JSON.stringify(preview.value)).not.toContain("digest");
     }
-    await api.removeConfig(core, { id: "module" });
+    await run(api.removeConfig({ id: "module" }), core);
     expect(await Bun.file(join(root, "skctl.jsonc")).text()).not.toContain('"module"');
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -490,19 +539,22 @@ test("MGMT-024 previews exact Forget consequences while retaining the declaratio
     );
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const observed = await api.observeConfigSource(core, { id: "remote" });
+    const observed = await run(api.observeConfigSource({ id: "remote" }), core);
     if (!observed.value.exactRevision)
       throw new Error("Remote observation must include an exact revision");
-    const before = await api.previewConfigForget(core, { id: "remote" });
+    const before = await run(api.previewConfigForget({ id: "remote" }), core);
     expect(before.value).toMatchObject({
       declarationRetained: true,
       contributions: { sources: [], collections: [] },
       allowed: true,
     });
-    const adopt = await api.previewConfigAdoption(core, {
-      id: "remote",
-      exactRevision: observed.value.exactRevision!,
-    });
+    const adopt = await run(
+      api.previewConfigAdoption({
+        id: "remote",
+        exactRevision: observed.value.exactRevision!,
+      }),
+      core,
+    );
     expect(adopt.value).toMatchObject({
       exactRevision: observed.value.exactRevision!,
       binding: { kind: "git", origin: "https://example.test/config", root: "", ref: "main" },
@@ -513,11 +565,14 @@ test("MGMT-024 previews exact Forget consequences while retaining the declaratio
       delta: { addedSources: [{ id: "remote/shared" }], addedCollections: [{ id: "remote/team" }] },
     });
     assertPublicConfigImpact(adopt.value);
-    await api.adoptConfigSource(core, {
-      id: "remote",
-      exactRevision: observed.value.exactRevision!,
-    });
-    const forget = await api.previewConfigForget(core, { id: "remote" });
+    await run(
+      api.adoptConfigSource({
+        id: "remote",
+        exactRevision: observed.value.exactRevision!,
+      }),
+      core,
+    );
+    const forget = await run(api.previewConfigForget({ id: "remote" }), core);
     expect(forget.value).toMatchObject({
       currentAppliedCommit: observed.value.exactRevision,
       declarationRetained: true,
@@ -527,7 +582,7 @@ test("MGMT-024 previews exact Forget consequences while retaining the declaratio
       },
     });
     assertPublicConfigImpact(forget.value);
-    assertPublicConfigImpact((await api.previewConfigRemoval(core, { id: "remote" })).value);
+    assertPublicConfigImpact((await run(api.previewConfigRemoval({ id: "remote" }), core)).value);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
     await rm(root, { recursive: true, force: true });
@@ -553,16 +608,19 @@ test("MGMT-025 removes an adopted Remote Config declaration and state atomically
     );
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const observed = await api.observeConfigSource(core, { id: "remote" });
-    await api.adoptConfigSource(core, {
-      id: "remote",
-      exactRevision: observed.value.exactRevision!,
-    });
-    expect((await api.previewConfigRemoval(core, { id: "remote" })).value).toMatchObject({
+    const observed = await run(api.observeConfigSource({ id: "remote" }), core);
+    await run(
+      api.adoptConfigSource({
+        id: "remote",
+        exactRevision: observed.value.exactRevision!,
+      }),
+      core,
+    );
+    expect((await run(api.previewConfigRemoval({ id: "remote" }), core)).value).toMatchObject({
       declarationRetained: false,
       allowed: true,
     });
-    await api.removeConfig(core, { id: "remote" });
+    await run(api.removeConfig({ id: "remote" }), core);
     expect(await readFile(host, "utf8")).not.toContain('"remote"');
     expect(await Bun.file(join(state, "state.json")).text()).not.toContain('"remote"');
   } finally {
@@ -589,22 +647,29 @@ test("MGMT-034 rejects tampered foreign or unavailable Config observations witho
     );
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const observed = (await api.observeConfigSource(core, { id: "remote" })).value;
+    const observed = (await run(api.observeConfigSource({ id: "remote" }), core)).value;
     for (const observation of [
       { ...observed, id: "foreign" },
       { ...observed, exactRevision: "f".repeat(40) },
       { ...observed, contributions: { sources: [], collections: [] } },
     ])
-      await expect(
-        api.adoptConfigSource(core, {
-          id: "remote",
-          exactRevision: observed.exactRevision!,
-          observation,
-        }),
-      ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
-    await expect(
-      api.adoptConfigSource(core, { id: "remote", exactRevision: "f".repeat(40) }),
-    ).rejects.toMatchObject({ code: "PINNED_COMMIT_UNAVAILABLE" });
+      expect(
+        failure(
+          await runExit(
+            api.adoptConfigSource({
+              id: "remote",
+              exactRevision: observed.exactRevision!,
+              observation,
+            }),
+            core,
+          ),
+        ),
+      ).toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(api.adoptConfigSource({ id: "remote", exactRevision: "f".repeat(40) }), core),
+      ),
+    ).toMatchObject({ code: "PINNED_COMMIT_UNAVAILABLE" });
     expect(await Bun.file(join(state, "state.json")).exists()).toBe(false);
     expect(await Bun.file(join(state, "configs")).exists()).toBe(false);
   } finally {
@@ -618,11 +683,13 @@ test("MGMT-029 declaration removal rejects stale host bytes and leaves execution
   const module = join(root, "module");
   const read = service.readSourceConfig;
   let change = true;
-  const acquisition = spyOn(service, "readSourceConfig").mockImplementation(async (...args) => {
-    const result = await read(...args);
-    if (change) await writeFile(join(root, "skctl.jsonc"), "{}\n");
-    return result;
-  });
+  const acquisition = spyOn(service, "readSourceConfig").mockImplementation((...args) =>
+    Effect.gen(function* () {
+      const result = yield* read(...args);
+      if (change) yield* Effect.promise(() => writeFile(join(root, "skctl.jsonc"), "{}\n"));
+      return result;
+    }),
+  );
   try {
     await mkdir(module);
     await writeFile(join(module, "config.jsonc"), "{}\n");
@@ -632,16 +699,16 @@ test("MGMT-029 declaration removal rejects stale host bytes and leaves execution
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root };
     change = false;
-    await api.previewConfigRemoval(core, { id: "module" });
+    await run(api.previewConfigRemoval({ id: "module" }), core);
     change = true;
-    await expect(api.removeConfig(core, { id: "module" })).rejects.toMatchObject({
+    expect(failure(await runExit(api.removeConfig({ id: "module" }), core))).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(await Bun.file(join(root, "skctl.jsonc")).text()).toBe("{}\n");
     expect(await Bun.file(join(state, "state.json")).exists()).toBe(false);
     change = false;
     await writeFile(join(root, "skctl.jsonc"), host);
-    await api.removeConfig(core, { id: "module" });
+    await run(api.removeConfig({ id: "module" }), core);
     expect(await Bun.file(join(root, "skctl.jsonc")).text()).not.toContain('"module"');
   } finally {
     acquisition.mockRestore();
@@ -691,12 +758,15 @@ test("MGMT-022 registers Local Git and GitHub Config Sources at exact G/P/L host
       },
     ];
     for (const item of cases)
-      await api.registerConfigSource(core, {
-        level: item.level,
-        id: item.id,
-        binding: item.binding,
-      });
-    const workspace = (await api.getWorkspace(core)).value;
+      await run(
+        api.registerConfigSource({
+          level: item.level,
+          id: item.id,
+          binding: item.binding,
+        }),
+        core,
+      );
+    const workspace = (await run(api.getWorkspace(), core)).value;
     for (const item of cases) {
       expect(JSON.parse(await readFile(item.file, "utf8")).configSources[item.id]).toEqual(
         item.binding,
@@ -760,11 +830,14 @@ test("MGMT-023 observes and previews Remote Config contributions at their Global
         userConfigPath: global,
         sourceTransport: () => remote,
       };
-      const observed = await api.observeConfigSource(core, { id });
-      const preview = await api.previewConfigAdoption(core, {
-        id,
-        exactRevision: observed.value.exactRevision!,
-      });
+      const observed = await run(api.observeConfigSource({ id }), core);
+      const preview = await run(
+        api.previewConfigAdoption({
+          id,
+          exactRevision: observed.value.exactRevision!,
+        }),
+        core,
+      );
       for (const contribution of [
         ...observed.value.contributions.sources,
         ...observed.value.contributions.collections,
@@ -812,8 +885,11 @@ test("MGMT-023 re-adoption compares current immutable contributions with the pro
     );
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const first = await api.observeConfigSource(core, { id: "remote" });
-    await api.adoptConfigSource(core, { id: "remote", exactRevision: first.value.exactRevision! });
+    const first = await run(api.observeConfigSource({ id: "remote" }), core);
+    await run(
+      api.adoptConfigSource({ id: "remote", exactRevision: first.value.exactRevision! }),
+      core,
+    );
     const stateBefore = await readFile(join(state, "state.json"), "utf8");
     await writeFile(
       join(remote, "config.jsonc"),
@@ -835,11 +911,14 @@ test("MGMT-023 re-adoption compares current immutable contributions with the pro
     const index = JSON.parse(await readFile(indexPath, "utf8"));
     index.refs.main.observedAt -= 31_000;
     await writeFile(indexPath, JSON.stringify(index));
-    const second = await api.observeConfigSource(core, { id: "remote" });
-    const preview = await api.previewConfigAdoption(core, {
-      id: "remote",
-      exactRevision: second.value.exactRevision!,
-    });
+    const second = await run(api.observeConfigSource({ id: "remote" }), core);
+    const preview = await run(
+      api.previewConfigAdoption({
+        id: "remote",
+        exactRevision: second.value.exactRevision!,
+      }),
+      core,
+    );
     expect(preview.value).toMatchObject({
       currentAppliedCommit: first.value.exactRevision,
       exactRevision: second.value.exactRevision,
@@ -853,10 +932,13 @@ test("MGMT-023 re-adoption compares current immutable contributions with the pro
       },
     });
     expect(await readFile(join(state, "state.json"), "utf8")).toBe(stateBefore);
-    const equal = await api.previewConfigAdoption(core, {
-      id: "remote",
-      exactRevision: first.value.exactRevision!,
-    });
+    const equal = await run(
+      api.previewConfigAdoption({
+        id: "remote",
+        exactRevision: first.value.exactRevision!,
+      }),
+      core,
+    );
     expect(equal.value.delta).toEqual({
       addedSources: [],
       changedSources: [],
@@ -897,22 +979,25 @@ test("MGMT-029 Forget uses current dependency facts, rejects a new blocker uncha
     await writeFile(host, JSON.stringify(declaration));
     process.env.SKCTL_STATE_DIR = state;
     const core = { cwd: root, sourceTransport: () => remote };
-    const observed = await api.observeConfigSource(core, { id: "remote" });
-    await api.adoptConfigSource(core, {
-      id: "remote",
-      exactRevision: observed.value.exactRevision!,
-    });
-    expect((await api.previewConfigForget(core, { id: "remote" })).value.allowed).toBe(true);
+    const observed = await run(api.observeConfigSource({ id: "remote" }), core);
+    await run(
+      api.adoptConfigSource({
+        id: "remote",
+        exactRevision: observed.value.exactRevision!,
+      }),
+      core,
+    );
+    expect((await run(api.previewConfigForget({ id: "remote" }), core)).value.allowed).toBe(true);
     await writeFile(host, JSON.stringify({ ...declaration, use: ["remote/shared"] }));
     const executionBytes = await readFile(host, "utf8");
     const stateBytes = await readFile(join(state, "state.json"), "utf8");
-    await expect(api.forgetConfig(core, { id: "remote" })).rejects.toMatchObject({
+    expect(failure(await runExit(api.forgetConfig({ id: "remote" }), core))).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(await readFile(host, "utf8")).toBe(executionBytes);
     expect(await readFile(join(state, "state.json"), "utf8")).toBe(stateBytes);
     await writeFile(host, JSON.stringify(declaration));
-    await api.forgetConfig(core, { id: "remote" });
+    await run(api.forgetConfig({ id: "remote" }), core);
     expect(await Bun.file(join(state, "state.json")).text()).not.toContain('"remote"');
     expect(await readFile(host, "utf8")).toContain('"remote"');
   } finally {

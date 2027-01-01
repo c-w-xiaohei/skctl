@@ -1,45 +1,51 @@
-import {
+import { Effect } from "effect";
+import type {
+  AddMemberRequest,
+  AddReferenceRequest,
   AddToCollectionImpact,
   CollectionEditDecision,
   CollectionRemovalImpact,
+  CollectionRequest,
   CollectionUseImpact,
   ImpactBlocker,
   ImportImpact,
-  LinkChangeImpact,
-  MembershipRemovalImpact,
+  ImportMembersRequest,
+  MemberEditRequest,
+  MembershipAffected,
   MembershipBatchImpact,
+  MembershipRemovalImpact,
   ReferenceImpact,
-} from "./types";
-import { OperationOptions, OperationResult, SkctlError } from "../shared";
-import { type ConfigLevel } from "../config/types";
-import { type WorkspaceView } from "../workspace/types";
-import { membershipBatchAffected, previewLinkChangeImpact } from "./impact";
-import { readWorkspace } from "../workspace/capture";
-import { type ReadWorkspaceOptions } from "../config/inputs";
-import { sameSkillAddress, skillAddressKey, CollectionResolutionError } from "./graph";
+  RemoveMemberRequest,
+  RemoveReferenceRequest,
+  SetUseRequest,
+} from "./domain.schema";
+import { InvalidArgument } from "../errors";
+import type { OperationResult } from "../shared";
+import { configLevelSchema, type ConfigLevel } from "../config/schema";
+import type { WorkspaceView } from "../workspace/domain.schema";
+import { membershipBatchAffected, resolutionBlocker } from "./impact";
+import {
+  captureWorkspaceEvidence,
+  readWorkspace,
+  readWorkspaceUnlocked,
+} from "../workspace/capture";
+import { sameSkillAddress, skillAddressKey } from "./graph";
 import { parseNameSegment, parseQualifiedName } from "./names";
-import { StateCoordinator } from "../storage/state";
+import { State } from "../storage/state";
 import { normalizeMemberEdit, editMembers, importMembers } from "./members";
 import { document } from "../config/document";
-import { readWorkspaceUnlocked } from "../workspace/capture";
 import { assertDeclarationOwner } from "../config/write";
-import type {
-  AddMemberRequest,
-  RemoveMemberRequest,
-  MemberEditRequest,
-  ImportMembersRequest,
-  AddReferenceRequest,
-  RemoveReferenceRequest,
-  SetLinkRequest,
-  SetUseRequest,
-  CollectionRequest,
-} from "./types";
+import { identityLimitation } from "../config/identity";
+import { configInputs } from "../config/inputs";
+import { WorkspaceEnv } from "../runtime/environment";
+
+export { previewLinkChangeImpact as previewLinkChange } from "./impact";
 
 function editDecision(
   workspace: WorkspaceView,
   level: ConfigLevel | undefined,
   collection: string,
-): CollectionEditDecision {
+): Exclude<CollectionEditDecision, { kind: "via-link" }> {
   const direct = workspace.configs
     .flatMap((item) => item.direct.collections)
     .filter((item) => item.id === collection && (!level || item.owner.level === level));
@@ -59,20 +65,19 @@ function editDecision(
   return { kind: "missing" };
 }
 
-export async function previewAddToCollection(
-  options: ReadWorkspaceOptions,
+export const previewAddToCollection = Effect.fnUntraced(function* (
   request: Omit<AddMemberRequest, "level"> & { readonly level?: ConfigLevel },
-  operation?: OperationOptions,
-): Promise<OperationResult<AddToCollectionImpact>> {
-  parseQualifiedName(request.collection);
-  parseNameSegment(request.name);
-  const workspace = await readWorkspace({ ...options, signal: operation?.signal });
+) {
+  yield* parseQualifiedName(request.collection);
+  yield* parseNameSegment(request.name);
+  const workspace = yield* readWorkspace();
   const view =
-    workspace.value.effective.status === "complete"
-      ? workspace.value.effective.collectionsView.find((item) => item.id === request.collection)
+    workspace.view.effective.status === "complete"
+      ? workspace.view.effective.collectionsView.find((item) => item.id === request.collection)
       : undefined;
-  const decision = editDecision(workspace.value, request.level, request.collection);
-  if (decision.kind === "direct") assertDeclarationOwner(decision.owner, request.expectedOwner);
+  const decision = editDecision(workspace.view, request.level, request.collection);
+  if (decision.kind === "direct")
+    yield* assertDeclarationOwner(decision.owner, request.expectedOwner);
   const stableEntryName = request.name;
   const existing =
     view?.members
@@ -92,7 +97,7 @@ export async function previewAddToCollection(
         },
       ]
     : [];
-  return {
+  const result: OperationResult<AddToCollectionImpact> = {
     value: {
       kind: "add-to-collection",
       collection: request.collection,
@@ -110,7 +115,7 @@ export async function previewAddToCollection(
           ? {
               createDirectContribution: {
                 collection: request.collection,
-                eligibleLevels: ["global", "project", "local"],
+                eligibleLevels: [...configLevelSchema.literals],
               },
             }
           : {}),
@@ -120,19 +125,18 @@ export async function previewAddToCollection(
     },
     diagnostics: workspace.diagnostics,
   };
-}
+  return result;
+});
 
-export async function previewMembershipRemoval(
-  options: ReadWorkspaceOptions,
+export const previewMembershipRemoval = Effect.fnUntraced(function* (
   request: Omit<RemoveMemberRequest, "level"> & { readonly level?: ConfigLevel },
-  operation?: OperationOptions,
-): Promise<OperationResult<MembershipRemovalImpact>> {
-  parseQualifiedName(request.collection);
-  parseNameSegment(request.name);
-  const workspace = await readWorkspace({ ...options, signal: operation?.signal });
+) {
+  yield* parseQualifiedName(request.collection);
+  yield* parseNameSegment(request.name);
+  const workspace = yield* readWorkspace();
   const member =
-    workspace.value.effective.status === "complete"
-      ? workspace.value.effective.collectionsView
+    workspace.view.effective.status === "complete"
+      ? workspace.view.effective.collectionsView
           .find((item) => item.id === request.collection)
           ?.members.find((item) => item.name === request.name)
       : undefined;
@@ -158,7 +162,7 @@ export async function previewMembershipRemoval(
   } else if (links.length) {
     decision = { kind: "via-link", paths: links };
   } else {
-    decision = editDecision(workspace.value, request.level, request.collection);
+    decision = editDecision(workspace.view, request.level, request.collection);
   }
   const affected = member
     ? [
@@ -179,13 +183,13 @@ export async function previewMembershipRemoval(
       request.expectedOwner?.pointer === `/collections/${request.collection}`
         ? { ...decision.owner, pointer: `/collections/${request.collection}` }
         : decision.owner;
-    assertDeclarationOwner(owner, request.expectedOwner);
+    yield* assertDeclarationOwner(owner, request.expectedOwner);
   }
   const directAllowed =
     decision.kind === "direct" &&
     !!member &&
     (!request.expectedAddress || sameSkillAddress(member.address, request.expectedAddress));
-  return {
+  const result: OperationResult<MembershipRemovalImpact> = {
     value: {
       kind: "membership-removal",
       collection: request.collection,
@@ -208,252 +212,242 @@ export async function previewMembershipRemoval(
     },
     diagnostics: workspace.diagnostics,
   };
-}
+  return result;
+});
 
-export async function previewMembershipBatch(
-  options: ReadWorkspaceOptions,
-  request: MemberEditRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<MembershipBatchImpact>> {
-  const normalized = normalizeMemberEdit(request);
+export const previewMembershipBatch = Effect.fnUntraced(function* (request: MemberEditRequest) {
+  const normalized = yield* normalizeMemberEdit(request);
   const { additions, removals } = normalized;
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const workspace = await readWorkspaceUnlocked(
-      { ...options, signal: operation?.signal },
-      coordinator,
-    );
-    const decision = editDecision(workspace.value, request.level, request.collection);
-    const blockers: ImpactBlocker[] = [];
-    if (decision.kind === "contributed")
-      blockers.push({ reason: "membership", owner: decision.owner });
-    if (workspace.value.effective.status !== "complete") blockers.push({ reason: "incomplete" });
-    let affected: readonly import("./types").MembershipAffected[] = [];
-    let effectful = false;
-    if (decision.kind === "direct" && !blockers.length) {
-      assertDeclarationOwner(decision.owner, request.expectedOwner);
-      const host = await document(decision.owner.file, decision.owner.level);
-      try {
-        const { members, changed } = editMembers(
-          host.collections?.[request.collection]?.members ?? {},
-          normalized,
-        );
-        effectful = changed;
-        const proposed = {
-          ...host,
-          collections: {
-            ...host.collections,
-            [request.collection]: { ...host.collections?.[request.collection], members },
-          },
-        };
-        if (changed) {
-          affected = await membershipBatchAffected(
-            options,
-            workspace.value,
-            await coordinator.read(),
-            coordinator,
-            {
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const workspace = yield* readWorkspaceUnlocked();
+      const decision = editDecision(workspace.view, request.level, request.collection);
+      const blockers: ImpactBlocker[] = [];
+      if (decision.kind === "contributed")
+        blockers.push({ reason: "membership", owner: decision.owner });
+      if (workspace.view.effective.status !== "complete") blockers.push({ reason: "incomplete" });
+      let affected: readonly MembershipAffected[] = [];
+      let effectful = false;
+      if (decision.kind === "direct" && !blockers.length) {
+        yield* assertDeclarationOwner(decision.owner, request.expectedOwner);
+        const host = yield* document(decision.owner.file, decision.owner.level);
+        const membership: ImpactBlocker = { reason: "membership", owner: decision.owner };
+        const attempted = yield* Effect.gen(function* () {
+          const { members, changed } = yield* editMembers(
+            host.collections?.[request.collection]?.members ?? {},
+            normalized,
+          );
+          effectful = changed;
+          if (!changed) return [];
+          const project = workspace.view.project;
+          return yield* membershipBatchAffected({
+            workspace: workspace.view,
+            capture: workspace.capture,
+            state: yield* state.read(),
+            inputs: configInputs(
+              yield* WorkspaceEnv,
+              project.resolution === "global-only" ? undefined : project.root,
+            ),
+            proposed: {
               file: decision.owner.file,
-              value: proposed,
-            },
-          );
-        }
-      } catch (error) {
-        if (
-          error instanceof SkctlError &&
-          (error.code === "INVALID_ARGUMENT" || error.code === "CONFIG_CONFLICT")
-        ) {
-          blockers.push({ reason: "membership", owner: decision.owner });
-        } else {
-          if (!(error instanceof CollectionResolutionError)) throw error;
-          blockers.push(
-            error.details.kind === "cycle"
-              ? { reason: "cycle", collections: error.details.collections }
-              : {
-                  reason: "conflict",
-                  name: error.details.name,
-                  existing: error.details.existing,
-                  proposed: error.details.proposed,
+              value: {
+                ...host,
+                collections: {
+                  ...host.collections,
+                  [request.collection]: { ...host.collections?.[request.collection], members },
                 },
-          );
-        }
+              },
+            },
+          });
+        }).pipe(
+          Effect.catchTags({
+            INVALID_ARGUMENT: () => Effect.succeed(membership),
+            CONFIG_CONFLICT: (error) => Effect.succeed(resolutionBlocker(error) ?? membership),
+            EXPOSURE_CONFLICT: (error) => {
+              const blocker = resolutionBlocker(error);
+              return blocker ? Effect.succeed(blocker) : Effect.fail(error);
+            },
+          }),
+        );
+        if ("reason" in attempted) blockers.push(attempted);
+        else affected = attempted;
       }
-    }
-    return {
-      value: {
-        kind: "membership-batch",
-        collection: request.collection,
-        decision,
-        additions,
-        removals,
-        affected,
-        blockers,
-        effectful,
-        allowed: decision.kind === "direct" && !blockers.length,
-      },
-      diagnostics: workspace.diagnostics,
-    };
-  });
-}
+      const result: OperationResult<MembershipBatchImpact> = {
+        value: {
+          kind: "membership-batch",
+          collection: request.collection,
+          decision,
+          additions,
+          removals,
+          affected,
+          blockers,
+          effectful,
+          allowed: decision.kind === "direct" && !blockers.length,
+        },
+        diagnostics: workspace.diagnostics,
+      };
+      return result;
+    }),
+  );
+});
 
-export async function previewImport(
-  options: ReadWorkspaceOptions,
-  request: ImportMembersRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<ImportImpact>> {
-  parseQualifiedName(request.from);
-  parseQualifiedName(request.into);
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const workspace = await readWorkspaceUnlocked(
-      { ...options, signal: operation?.signal },
-      coordinator,
-    );
-    const source =
-      workspace.value.effective.status === "complete"
-        ? workspace.value.effective.collectionsView.find((item) => item.id === request.from)
-        : undefined;
-    const target = workspace.value.configs
-      .find((item) => item.level === request.level)
-      ?.direct.collections.find((item) => item.id === request.into)?.owner;
-    const targetMembers = target
-      ? ((await document(target.file, target.level)).collections?.[request.into]?.members ?? {})
-      : {};
-    const delta = importMembers(
-      targetMembers,
-      (source?.members ?? []).map(({ name, address }) => ({ name, address })),
-    );
-    const { additions, skipped } = delta;
-    const conflicts: ImpactBlocker[] = delta.conflicts.map((conflict) => ({
-      reason: "conflict",
-      name: conflict.name,
-      existing: { address: conflict.existing, paths: [] },
-      proposed: {
-        address: conflict.proposed,
-        paths: source?.members.find((member) => member.name === conflict.name)?.paths ?? [],
-      },
-    }));
-    return {
-      value: {
-        kind: "collection-import",
-        source: request.from,
-        destination: request.into,
-        ...(target ? { owner: target } : {}),
-        additions,
-        skipped,
-        conflicts,
-        allowed: !!source && !!target && !conflicts.length,
-      },
-      diagnostics: workspace.diagnostics,
-    };
-  });
-}
+export const previewImport = Effect.fnUntraced(function* (request: ImportMembersRequest) {
+  yield* parseQualifiedName(request.from);
+  yield* parseQualifiedName(request.into);
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const workspace = yield* readWorkspaceUnlocked();
+      const source =
+        workspace.view.effective.status === "complete"
+          ? workspace.view.effective.collectionsView.find((item) => item.id === request.from)
+          : undefined;
+      const target = workspace.view.configs
+        .find((item) => item.level === request.level)
+        ?.direct.collections.find((item) => item.id === request.into)?.owner;
+      const targetMembers = target
+        ? ((yield* document(target.file, target.level)).collections?.[request.into]?.members ?? {})
+        : {};
+      const delta = importMembers(
+        targetMembers,
+        (source?.members ?? []).map(({ name, address }) => ({ name, address })),
+      );
+      const { additions, skipped } = delta;
+      const conflicts: ImpactBlocker[] = delta.conflicts.map((conflict) => ({
+        reason: "conflict",
+        name: conflict.name,
+        existing: { address: conflict.existing, paths: [] },
+        proposed: {
+          address: conflict.proposed,
+          paths: source?.members.find((member) => member.name === conflict.name)?.paths ?? [],
+        },
+      }));
+      const result: OperationResult<ImportImpact> = {
+        value: {
+          kind: "collection-import",
+          source: request.from,
+          destination: request.into,
+          ...(target ? { owner: target } : {}),
+          additions,
+          skipped,
+          conflicts,
+          allowed: !!source && !!target && !conflicts.length,
+        },
+        diagnostics: workspace.diagnostics,
+      };
+      return result;
+    }),
+  );
+});
 
-export async function previewAddReference(
-  options: ReadWorkspaceOptions,
-  request: AddReferenceRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<ReferenceImpact>> {
-  parseQualifiedName(request.collection);
-  parseQualifiedName(request.target);
-  parseNameSegment(request.name);
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const workspace = await readWorkspaceUnlocked(
-      { ...options, signal: operation?.signal },
-      coordinator,
-    );
-    const decision = editDecision(workspace.value, request.level, request.collection);
-    if (decision.kind === "direct") assertDeclarationOwner(decision.owner, request.expectedOwner);
-    const targetExists =
-      workspace.value.effective.status === "complete" &&
-      workspace.value.effective.collectionsView.some((item) => item.id === request.target);
-    let existing: { collection: string; description: string } | undefined;
-    if (decision.kind === "direct") {
-      const host = await document(decision.owner.file, decision.owner.level);
-      existing = host.collections?.[request.collection]?.references?.[request.name];
-    }
-    return {
-      value: {
-        kind: "reference",
-        collection: request.collection,
-        name: request.name,
-        referencedCollection: request.target,
-        description: request.description,
-        ...(decision.kind === "direct" ? { owner: decision.owner } : {}),
-        decision,
-        allowed: decision.kind === "direct" && targetExists && !existing,
-      },
-      diagnostics: workspace.diagnostics,
-    };
-  });
-}
+export const previewAddReference = Effect.fnUntraced(function* (request: AddReferenceRequest) {
+  yield* parseQualifiedName(request.collection);
+  yield* parseQualifiedName(request.target);
+  yield* parseNameSegment(request.name);
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const workspace = yield* readWorkspaceUnlocked();
+      const decision = editDecision(workspace.view, request.level, request.collection);
+      if (decision.kind === "direct")
+        yield* assertDeclarationOwner(decision.owner, request.expectedOwner);
+      const targetExists =
+        workspace.view.effective.status === "complete" &&
+        workspace.view.effective.collectionsView.some((item) => item.id === request.target);
+      const host =
+        decision.kind === "direct"
+          ? yield* document(decision.owner.file, decision.owner.level)
+          : undefined;
+      const existing = host?.collections?.[request.collection]?.references?.[request.name];
+      const result: OperationResult<ReferenceImpact> = {
+        value: {
+          kind: "reference",
+          collection: request.collection,
+          name: request.name,
+          referencedCollection: request.target,
+          description: request.description,
+          ...(decision.kind === "direct" ? { owner: decision.owner } : {}),
+          decision,
+          allowed: decision.kind === "direct" && targetExists && !existing,
+        },
+        diagnostics: workspace.diagnostics,
+      };
+      return result;
+    }),
+  );
+});
 
-export async function previewLinkChange(
-  options: ReadWorkspaceOptions,
-  request: SetLinkRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<LinkChangeImpact>> {
-  return previewLinkChangeImpact(options, request, operation);
-}
-
-export async function previewRemoveReference(
-  options: ReadWorkspaceOptions,
+export const previewRemoveReference = Effect.fnUntraced(function* (
   request: RemoveReferenceRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<ReferenceImpact>> {
-  parseQualifiedName(request.collection);
-  parseNameSegment(request.name);
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const workspace = await readWorkspaceUnlocked(
-      { ...options, signal: operation?.signal },
-      coordinator,
-    );
-    const decision = editDecision(workspace.value, request.level, request.collection);
-    const host =
-      decision.kind === "direct"
-        ? await document(decision.owner.file, decision.owner.level)
-        : undefined;
-    if (decision.kind === "direct") assertDeclarationOwner(decision.owner, request.expectedOwner);
-    const existing = host?.collections?.[request.collection]?.references?.[request.name];
-    return {
-      value: {
-        kind: "reference",
-        collection: request.collection,
-        name: request.name,
-        referencedCollection: existing?.collection ?? request.expected?.collection ?? "",
-        description: existing?.description ?? request.expected?.description ?? "",
-        ...(decision.kind === "direct" ? { owner: decision.owner } : {}),
-        decision,
-        allowed:
-          !!existing &&
-          (!request.expected ||
-            (request.expected.collection === existing.collection &&
-              request.expected.description === existing.description)),
-      },
-      diagnostics: workspace.diagnostics,
-    };
-  });
-}
+) {
+  yield* parseQualifiedName(request.collection);
+  yield* parseNameSegment(request.name);
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const workspace = yield* readWorkspaceUnlocked();
+      const decision = editDecision(workspace.view, request.level, request.collection);
+      const host =
+        decision.kind === "direct"
+          ? yield* document(decision.owner.file, decision.owner.level)
+          : undefined;
+      if (decision.kind === "direct")
+        yield* assertDeclarationOwner(decision.owner, request.expectedOwner);
+      const existing = host?.collections?.[request.collection]?.references?.[request.name];
+      const result: OperationResult<ReferenceImpact> = {
+        value: {
+          kind: "reference",
+          collection: request.collection,
+          name: request.name,
+          referencedCollection: existing?.collection ?? request.expected?.collection ?? "",
+          description: existing?.description ?? request.expected?.description ?? "",
+          ...(decision.kind === "direct" ? { owner: decision.owner } : {}),
+          decision,
+          allowed:
+            !!existing &&
+            (!request.expected ||
+              (request.expected.collection === existing.collection &&
+                request.expected.description === existing.description)),
+        },
+        diagnostics: workspace.diagnostics,
+      };
+      return result;
+    }),
+  );
+});
 
-export async function previewCollectionUse(
-  options: ReadWorkspaceOptions,
-  request: SetUseRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<CollectionUseImpact>> {
+/** Named so commit and preview share one capture entry point. */
+export const captureCollectionUse = Effect.fnUntraced(function* () {
+  return yield* captureWorkspaceEvidence();
+});
+
+export const previewCollectionUse = Effect.fnUntraced(function* (request: SetUseRequest) {
   if (new Set(request.collections).size !== request.collections.length)
-    throw new SkctlError(
-      "INVALID_ARGUMENT",
-      "Collection Use cannot contain duplicate Collection IDs",
-    );
-  const workspace = await readWorkspace({ ...options, signal: operation?.signal });
-  const config = workspace.value.configs.find((item) => item.level === request.level)!;
+    return yield* new InvalidArgument({
+      message: "Collection Use cannot contain duplicate Collection IDs",
+    });
+  const stateService = yield* State;
+  return yield* stateService.withLock(
+    Effect.gen(function* () {
+      const { workspace, evidence } = yield* captureCollectionUse();
+      const impact = yield* collectionUseImpact(request, workspace.view, evidence);
+      return { value: impact, diagnostics: workspace.diagnostics };
+    }),
+  );
+});
+
+/** Pure impact computation over one captured workspace view. */
+const collectionUseImpactOf = (
+  request: SetUseRequest,
+  view: WorkspaceView,
+  evidence: { readonly baseline: string },
+): CollectionUseImpact => {
+  const workspace = { view } as const;
+  const config = workspace.view.configs.find((item) => item.level === request.level)!;
   const owner = { level: request.level, file: config.file.file, pointer: "/use" } as const;
   const available =
-    workspace.value.effective.status === "complete"
-      ? workspace.value.effective.collectionsView
-      : [];
+    workspace.view.effective.status === "complete" ? workspace.view.effective.collectionsView : [];
   const selectors = (collections: readonly string[]) =>
     available
       .filter((collection) => collections.includes(collection.id))
@@ -464,12 +458,9 @@ export async function previewCollectionUse(
           paths: member.paths,
         })),
       );
-  const oldCollections =
-    workspace.value.configs
-      .find((item) => item.level === request.level)
-      ?.direct.collectionUse.map((item) => item.collection) ?? [];
+  const oldCollections = config.direct.collectionUse.map((item) => item.collection);
   const installed = new Set(
-    workspace.value.installedSkills.map((item) => skillAddressKey(item.address)),
+    workspace.view.installedSkills.map((item) => skillAddressKey(item.address)),
   );
   const completeness = (collections: readonly string[]) => {
     const selected = selectors(collections);
@@ -489,7 +480,7 @@ export async function previewCollectionUse(
   const current = completeness(oldCollections);
   const proposed = completeness(request.collections);
   const affectedSelectors = proposed.selected;
-  const oldSelectors = selectors(oldCollections);
+  const oldSelectors = current.selected;
   const newlyExposed = proposed.selected.filter(
     (candidate) => !oldSelectors.some((item) => item.selector === candidate.selector),
   );
@@ -497,15 +488,13 @@ export async function previewCollectionUse(
     (candidate) => !proposed.selected.some((item) => item.selector === candidate.selector),
   );
   const retained = removedAtOwner.flatMap((candidate) => {
-    const alternateOwners = workspace.value.configs.flatMap((item) =>
+    const alternateOwners = workspace.view.configs.flatMap((item) =>
       item.level === request.level
         ? []
         : item.direct.collectionUse
             .filter((use) =>
-              selectors([use.collection]).some(
-                (entry) =>
-                  entry.address.source === candidate.address.source &&
-                  entry.address.path === candidate.address.path,
+              selectors([use.collection]).some((entry) =>
+                sameSkillAddress(entry.address, candidate.address),
               ),
             )
             .map((use) => use.owner),
@@ -515,7 +504,7 @@ export async function previewCollectionUse(
   const alternateOwners = retained.flatMap((item) => item.alternateOwners);
   const blockers: ImpactBlocker[] =
     (proposed.complete || request.collections.length === 0) &&
-    workspace.value.effective.status === "complete"
+    workspace.view.effective.status === "complete"
       ? []
       : [
           {
@@ -527,47 +516,51 @@ export async function previewCollectionUse(
             ...(proposed.missingInstalled.length ? { installed: proposed.missingInstalled } : {}),
           },
         ];
-  return {
-    value: {
-      kind: "collection-use",
-      owner,
-      oldCollections,
-      newCollections: [...request.collections],
-      affectedSelectors,
-      newlyExposed,
-      removedAtOwner,
-      retained,
-      alternateOwners,
-      currentComplete: current.complete,
-      proposedComplete: proposed.complete,
-      blockers,
-      allowed: !blockers.length,
-    },
-    diagnostics: workspace.diagnostics,
+  const impact: CollectionUseImpact = {
+    kind: "collection-use",
+    scope: "captured-workspace",
+    limitation: identityLimitation,
+    baseline: evidence.baseline,
+    owner,
+    oldCollections,
+    newCollections: [...request.collections],
+    affectedSelectors,
+    newlyExposed,
+    removedAtOwner,
+    retained,
+    alternateOwners,
+    currentComplete: current.complete,
+    proposedComplete: proposed.complete,
+    blockers,
+    allowed: !blockers.length,
   };
-}
+  return impact;
+};
 
-export async function previewCollectionRemoval(
-  options: ReadWorkspaceOptions,
-  request: CollectionRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<CollectionRemovalImpact>> {
-  parseQualifiedName(request.collection);
-  const workspace = await readWorkspace({ ...options, signal: operation?.signal });
-  const direct = workspace.value.configs
+/** Shared by preview and commit; synchronous — the Effect wrapper only defers it to execution time. */
+export const collectionUseImpact = (
+  request: SetUseRequest,
+  view: WorkspaceView,
+  evidence: { readonly baseline: string },
+) => Effect.sync(() => collectionUseImpactOf(request, view, evidence));
+
+export const previewCollectionRemoval = Effect.fnUntraced(function* (request: CollectionRequest) {
+  yield* parseQualifiedName(request.collection);
+  const workspace = yield* readWorkspace();
+  const direct = workspace.view.configs
     .find((item) => item.level === request.level)
     ?.direct.collections.find((item) => item.id === request.collection);
-  if (direct) assertDeclarationOwner(direct.owner, request.expectedOwner);
+  if (direct) yield* assertDeclarationOwner(direct.owner, request.expectedOwner);
   const blockers: ImpactBlocker[] = [
-    ...workspace.value.configs.flatMap((config) =>
+    ...workspace.view.configs.flatMap((config) =>
       config.direct.collectionUse
         .filter((use) => use.collection === request.collection)
         .map((use) => ({ reason: "use" as const, owner: use.owner })),
     ),
-    ...(workspace.value.effective.status === "complete" ? [] : [{ reason: "incomplete" as const }]),
+    ...(workspace.view.effective.status === "complete" ? [] : [{ reason: "incomplete" as const }]),
   ];
-  if (workspace.value.effective.status === "complete")
-    for (const collection of workspace.value.effective.collectionsView)
+  if (workspace.view.effective.status === "complete")
+    for (const collection of workspace.view.effective.collectionsView)
       blockers.push(
         ...collection.references
           .filter((reference) => reference.collection === request.collection)
@@ -576,10 +569,9 @@ export async function previewCollectionRemoval(
           .filter((link) => link.collection === request.collection)
           .map((link) => ({ reason: "link" as const, owner: link.owner })),
       );
-  const removalDecision = editDecision(workspace.value, request.level, request.collection);
   const view =
-    workspace.value.effective.status === "complete"
-      ? workspace.value.effective.collectionsView.find((item) => item.id === request.collection)
+    workspace.view.effective.status === "complete"
+      ? workspace.view.effective.collectionsView.find((item) => item.id === request.collection)
       : undefined;
   if (direct && view)
     blockers.push(
@@ -610,15 +602,12 @@ export async function previewCollectionRemoval(
           .filter((member) => member.paths.some((path) => !directPath(path)))
           .map(selector)
       : [];
-  return {
+  const result: OperationResult<CollectionRemovalImpact> = {
     value: {
       kind: "collection-removal",
       owner: direct?.owner,
-      decision: removalDecision.kind === "via-link" ? { kind: "missing" } : removalDecision,
-      repository:
-        workspace.value.effective.status === "complete"
-          ? (view?.repository ?? { derived: false, producers: [] })
-          : { derived: false, producers: [] },
+      decision: editDecision(workspace.view, request.level, request.collection),
+      repository: view?.repository ?? { derived: false, producers: [] },
       disappearingSelectors,
       retainedSelectors,
       blockers,
@@ -626,4 +615,5 @@ export async function previewCollectionRemoval(
     },
     diagnostics: workspace.diagnostics,
   };
-}
+  return result;
+});

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Effect } from "effect";
 import { testRender } from "@opentui/solid";
 import {
   ScrollBoxRenderable,
@@ -18,6 +19,7 @@ import {
   openInstallation,
   focusLive,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 const address = { source: "team-main", path: "guide" };
 const globalCollectionOwner = {
   level: "global" as const,
@@ -139,14 +141,16 @@ test("Details renders provenance and routes Collection Use to its owning Config 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: async () => ({
-            address,
-            name: "guide",
-            description: "A detailed Installed Skill",
-            rawText: "# Guide",
-            markdownText: "# Guide",
-          }),
+          loadInstalledSkill: () =>
+            Effect.succeed({
+              address,
+              name: "guide",
+              description: "A detailed Installed Skill",
+              rawText: "# Guide",
+              markdownText: "# Guide",
+            }),
         })}
         exit={() => {}}
       />

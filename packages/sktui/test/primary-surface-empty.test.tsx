@@ -2,10 +2,13 @@ import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("empty cold startup has a real enabled primary control and no phantom Browser focus", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     {
       width: 100,
       height: 30,

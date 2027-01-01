@@ -19,6 +19,8 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 
 const owner = {
   level: "project" as const,
@@ -132,25 +134,29 @@ test("RENDER 80x16 Collection Contents reads directly, Manage opens ownership, a
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(collectionProjection(), {
-          loadInstalledSkill: async (_environment, { address }) => {
-            reads.push(address);
-            return {
-              address,
-              name: "review",
-              description: "Review changes",
-              rawText: "Installed review body",
-              markdownText: "Installed review body",
-            };
-          },
-          updateSkills: async () => {
-            mutations.push("update");
-            return { value: undefined, diagnostics: [] };
-          },
-          removeSource: async () => {
-            mutations.push("remove");
-            return { value: undefined, diagnostics: [] };
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              reads.push(address);
+              return Effect.succeed({
+                address,
+                name: "review",
+                description: "Review changes",
+                rawText: "Installed review body",
+                markdownText: "Installed review body",
+              });
+            }),
+          updateSkills: () =>
+            Effect.suspend(() => {
+              mutations.push("update");
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
+          removeSource: () =>
+            Effect.suspend(() => {
+              mutations.push("remove");
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -226,7 +232,13 @@ test.each([
   "RENDER Collection detail preserves table and Manage geometry at $width x $height",
   async ({ width, height }) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(collectionProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(collectionProjection())}
+          exit={() => {}}
+        />
+      ),
       { width, height },
     );
     try {
@@ -268,7 +280,7 @@ test("RENDER Reference-only Contents preserves the exact owner through Relations
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(referenceOnly)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(referenceOnly)} exit={() => {}} />,
     { width: 80, height: 16 },
   );
   try {

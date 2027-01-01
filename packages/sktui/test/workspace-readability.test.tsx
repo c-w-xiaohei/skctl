@@ -13,6 +13,8 @@ import { openMainPage } from "./main-page-controls";
 import { exposureTreePathKey } from "../src/collections/agent-access-tree";
 import { directOwner, directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 import { focusLive, parsedEnter, waitForReaderBody } from "./reader-test-controls";
 let setup: Awaited<ReturnType<typeof testRender>> | undefined;
 afterEach(() => {
@@ -74,17 +76,16 @@ async function mount(width: number, height: number) {
   setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(fixture(), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => ({
-            address,
-            name: address.path,
-            description: "Guide",
-            rawText: "# Guide\n\nUsage instructions.",
-            markdownText: "# Guide\n\nUsage instructions.",
-          }),
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed({
+              address,
+              name: address.path,
+              description: "Guide",
+              rawText: "# Guide\n\nUsage instructions.",
+              markdownText: "# Guide\n\nUsage instructions.",
+            }),
         })}
         exit={() => {}}
       />

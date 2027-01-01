@@ -15,6 +15,8 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 const revision = "a".repeat(40);
 const addresses = {
   first: { source: "team-main", path: "guide" },
@@ -172,19 +174,22 @@ test.each([100, 43])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection, {
-            getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-            checkUpdate: async (_environment, { source }) => ({
-              value: observation(
-                source,
-                source === addresses.first.source ? ["guide", "unselected"] : ["other"],
-              ),
-              diagnostics: [],
-            }),
-            updateSkills: async (_environment, request) => {
-              updates.push(request);
-              return { value: undefined, diagnostics: [] };
-            },
+            getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+            checkUpdate: ({ source }) =>
+              Effect.succeed({
+                value: observation(
+                  source,
+                  source === addresses.first.source ? ["guide", "unselected"] : ["other"],
+                ),
+                diagnostics: [],
+              }),
+            updateSkills: (request) =>
+              Effect.suspend(() => {
+                updates.push(request);
+                return Effect.succeed({ value: undefined, diagnostics: [] });
+              }),
           })}
           exit={() => {}}
         />
@@ -225,42 +230,45 @@ test("App automatic checks stay read-only and updating the current Source preser
   const updates: unknown[] = [];
   let contentLoads = 0;
   const core = directSourceCore(current, {
-    getWorkspace: async () => ({ value: current, diagnostics: [] }),
-    getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks.push(source);
-      return {
-        value: observation(source, source === addresses.first.source ? ["guide"] : ["other"]),
-        diagnostics: [],
-      };
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      updates.push(request);
-      current = {
-        ...current,
-        installedSkills: current.installedSkills.map((skill) =>
-          skill.address.source === request.source && request.paths.includes(skill.address.path)
-            ? {
-                ...skill,
-                owner: { ...skill.owner, relevantRemoteRevision: request.exactRevision },
-              }
-            : skill,
-        ),
-      };
-      return { value: undefined, diagnostics: [] };
-    },
-    loadInstalledSkill: async (_environment, { address }) => {
-      contentLoads++;
-      return {
-        address,
-        name: address.path,
-        description: "",
-        rawText: "Startup content",
-        markdownText: "Startup content",
-      };
-    },
+    getWorkspace: () => Effect.succeed({ value: current, diagnostics: [] }),
+    getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        return Effect.succeed({
+          value: observation(source, source === addresses.first.source ? ["guide"] : ["other"]),
+          diagnostics: [],
+        });
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        updates.push(request);
+        current = {
+          ...current,
+          installedSkills: current.installedSkills.map((skill) =>
+            skill.address.source === request.source && request.paths.includes(skill.address.path)
+              ? {
+                  ...skill,
+                  owner: { ...skill.owner, relevantRemoteRevision: request.exactRevision },
+                }
+              : skill,
+          ),
+        };
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
+    loadInstalledSkill: ({ address }) =>
+      Effect.suspend(() => {
+        contentLoads++;
+        return Effect.succeed({
+          address,
+          name: address.path,
+          description: "",
+          rawText: "Startup content",
+          markdownText: "Startup content",
+        });
+      }),
   });
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 80,
     height: 16,
   });
@@ -304,28 +312,30 @@ test("App checks survive semantic Back, Stop checks cancels only reads, and host
   let holdChecks = false;
   let setup!: Awaited<ReturnType<typeof testRender>>;
   const core = directSourceCore(projection, {
-    getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }, options) => {
-      checks.push(source);
-      if (!holdChecks)
-        return {
-          value: observation(source, source === addresses.first.source ? ["guide"] : ["other"]),
-          diagnostics: [],
-        };
-      return new Promise<import("@skctl/core").OperationResult<UpdateObservation>>((_, reject) =>
-        options?.signal?.addEventListener("abort", () => {
-          aborts++;
-          reject(new Error("cancelled"));
-        }),
-      );
-    },
-    loadInstalledSkill: async () => {
-      throw new Error("Updates entry must not load content");
-    },
+    getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        if (!holdChecks)
+          return Effect.succeed({
+            value: observation(source, source === addresses.first.source ? ["guide"] : ["other"]),
+            diagnostics: [],
+          });
+        return Effect.onInterrupt(Effect.never, () =>
+          Effect.sync(() => {
+            aborts++;
+          }),
+        );
+      }),
+    loadInstalledSkill: () =>
+      Effect.suspend(() => {
+        return Effect.die(new Error("Updates entry must not load content"));
+      }),
   });
   setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={core}
         exit={() => {
           exits++;
@@ -374,33 +384,36 @@ test("App checks survive semantic Back, Stop checks cancels only reads, and host
 test("App Collection checks include Reference descendants while Reader review updates only its Skill", async () => {
   const projection = collectionScopeProjection();
   const checks: string[] = [];
-  const updates: Parameters<typeof import("@skctl/core").updateSkills>[1][] = [];
+  const updates: Parameters<typeof import("@skctl/core").updateSkills>[0][] = [];
   const reads: unknown[] = [];
   const core = directSourceCore(projection, {
-    getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks.push(source);
-      return {
-        value: observation(source, source === addresses.first.source ? ["guide"] : ["other"]),
-        diagnostics: [],
-      };
-    },
-    updateSkills: async (_environment, request) => {
-      updates.push(request);
-      return { value: undefined, diagnostics: [] };
-    },
-    loadInstalledSkill: async (_environment, { address }) => {
-      reads.push(address);
-      return {
-        address,
-        name: address.path,
-        description: "",
-        rawText: "Installed guide",
-        markdownText: "Installed guide",
-      };
-    },
+    getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        return Effect.succeed({
+          value: observation(source, source === addresses.first.source ? ["guide"] : ["other"]),
+          diagnostics: [],
+        });
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        updates.push(request);
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
+    loadInstalledSkill: ({ address }) =>
+      Effect.suspend(() => {
+        reads.push(address);
+        return Effect.succeed({
+          address,
+          name: address.path,
+          description: "",
+          rawText: "Installed guide",
+          markdownText: "Installed guide",
+        });
+      }),
   });
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 80,
     height: 24,
   });

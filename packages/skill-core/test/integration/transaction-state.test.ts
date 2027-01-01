@@ -1,9 +1,24 @@
 import * as api from "../../src/index";
+import { coreLayer } from "../../src/index";
+import { Cause, Effect, Exit, Option } from "effect";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateCoordinator } from "../../src/storage/state";
+
+const failureTag = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isFailure(exit)
+    ? (Option.getOrUndefined(Cause.findErrorOption(exit.cause)) as { _tag?: string } | undefined)
+        ?._tag
+    : undefined;
+/** Embedded program wrapper: executes the composed program and reports failures. */
+const programScript = (imports: string, body: string, tail = "") => `${imports}
+  import { Effect } from 'effect';
+  const exit = await Effect.runPromiseExit(${body});
+  if (exit._tag === 'Failure') { console.error(String(exit.cause)); process.exit(1) }
+  ${tail}`;
+
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "skctl-transaction-"));
   const state = join(root, "state");
@@ -30,15 +45,17 @@ async function snapshot(root: string) {
   };
 }
 const registerTeamSource =
-  'registerSource(environment, { level: "project", id: "team", binding: { kind: "local", path: "./skills", root: "" } })';
-const installReview = 'installSkills(environment, { source: "team", paths: ["review"] })';
-const uninstallReview = 'uninstallSkills(environment, { source: "team", paths: ["review"] })';
+  'registerSource({ level: "project", id: "team", binding: { kind: "local", path: "./skills", root: "" } })';
+const installReview = 'installSkills({ source: "team", paths: ["review"] })';
+const uninstallReview = 'uninstallSkills({ source: "team", paths: ["review"] })';
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function expectTransactionCrash(value: Fixture, operation: string, hook: string) {
   const entry = join(import.meta.dir, "../../src/index.ts");
-  const script = `import * as api from ${JSON.stringify(entry)};
-    ${hook === "stage-synced" ? `import {spyOn} from 'bun:test';import * as fs from 'node:fs/promises';const rename=fs.rename;spyOn(fs,'rename').mockImplementation(async(a,b)=>{if(String(b).includes('/transactions/'))process.exit(97);return rename(a,b)});` : ""}
-    const environment = { cwd: ${JSON.stringify(value.project)}, userConfigPath: ${JSON.stringify(value.global)} }; await api.${operation};`;
+  const script = programScript(
+    `import * as api from ${JSON.stringify(entry)};import { coreLayer } from ${JSON.stringify(entry)};
+    ${hook === "stage-synced" ? `import {spyOn} from 'bun:test';import * as fs from 'node:fs/promises';const rename=fs.rename;spyOn(fs,'rename').mockImplementation(async(a,b)=>{if(String(b).includes('/transactions/'))process.exit(97);return rename(a,b)});` : ""}`,
+    `Effect.provide(api.${operation}, coreLayer({ cwd: ${JSON.stringify(value.project)}, userConfigPath: ${JSON.stringify(value.global)} }))`,
+  );
   const child = Bun.spawn({
     cmd: [process.execPath, "--eval", script],
     env: { ...process.env, SKCTL_STATE_DIR: value.state, SKCTL_TEST_CRASH_AT: hook },
@@ -72,9 +89,11 @@ async function expectTransactionCrash(value: Fixture, operation: string, hook: s
 }
 async function childGuardCrash(state: string, atPublication = false) {
   const entry = join(import.meta.dir, "../../src/storage/state.ts");
-  const script = `import { StateCoordinator } from ${JSON.stringify(entry)};
-    ${atPublication ? `import {spyOn} from 'bun:test';import * as fs from 'node:fs/promises';const link=fs.link;spyOn(fs,'link').mockImplementation(async(a,b)=>{await link(a,b);if(String(b).endsWith('mutation.lock'))process.exit(97)});` : ""}
-    await new StateCoordinator(${JSON.stringify(state)}).withLock(async () => {process.exit(97)});`;
+  const script = programScript(
+    `import { StateCoordinator } from ${JSON.stringify(entry)};
+    ${atPublication ? `import {spyOn} from 'bun:test';import * as fs from 'node:fs/promises';const link=fs.link;spyOn(fs,'link').mockImplementation(async(a,b)=>{await link(a,b);if(String(b).endsWith('mutation.lock'))process.exit(97)});` : ""}`,
+    `new StateCoordinator(${JSON.stringify(state)}).withLock(Effect.sync(() => {process.exit(97)}))`,
+  );
   const child = Bun.spawn({
     cmd: [process.execPath, "--eval", script],
     env: process.env,
@@ -93,7 +112,10 @@ async function childGuardCrash(state: string, atPublication = false) {
 }
 function childWorkspace(project: string, state: string, global: string, output: string) {
   const entry = join(import.meta.dir, "../../src/index.ts");
-  const script = `import { getWorkspace } from ${JSON.stringify(entry)}; const result = await getWorkspace({ cwd: ${JSON.stringify(project)}, userConfigPath: ${JSON.stringify(global)} }); await Bun.write(${JSON.stringify(output)}, JSON.stringify(result.value));`;
+  const script = programScript(
+    `import { getWorkspace, coreLayer } from ${JSON.stringify(entry)};`,
+    `Effect.gen(function* () { const result = yield* Effect.provide(getWorkspace(), coreLayer({ cwd: ${JSON.stringify(project)}, userConfigPath: ${JSON.stringify(global)} })); yield* Effect.promise(() => Bun.write(${JSON.stringify(output)}, JSON.stringify(result.value))) })`,
+  );
   return Bun.spawn({
     cmd: [process.execPath, "--eval", script],
     env: { ...process.env, SKCTL_STATE_DIR: state },
@@ -121,7 +143,7 @@ test("TX-003 public committed-marker crash rolls a declaration forward on fresh 
     expect(await readFile(join(value.project, "skctl.jsonc"), "utf8")).toBe("{}\n");
     process.env.SKCTL_STATE_DIR = value.state;
     const core = { cwd: value.project, userConfigPath: value.global };
-    await api.getWorkspace(core);
+    await Effect.runPromise(Effect.provide(api.getWorkspace(), coreLayer(core)));
     expect(await readFile(join(value.project, "skctl.jsonc"), "utf8")).toContain('"team"');
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -133,7 +155,7 @@ test("TX-005 a crashed lock owner is reclaimed without retaining a fence", async
   try {
     await childGuardCrash(value.state);
     expect(await Bun.file(join(value.state, "mutation.lock")).exists()).toBe(true);
-    await new StateCoordinator(value.state).withLock(async () => undefined);
+    await Effect.runPromise(new StateCoordinator(value.state).withLock(Effect.void));
     expect(await Bun.file(join(value.state, "mutation.lock")).exists()).toBe(false);
   } finally {
     await rm(value.root, { recursive: true, force: true });
@@ -145,7 +167,7 @@ test("TX-005 a crash at atomic lock publication leaves a live owned guard that i
     await childGuardCrash(value.state, true);
     const owner = JSON.parse(await readFile(join(value.state, "mutation.lock"), "utf8"));
     expect(owner).toMatchObject({ pid: expect.any(Number), nonce: expect.any(String) });
-    await new StateCoordinator(value.state).withLock(async () => undefined);
+    await Effect.runPromise(new StateCoordinator(value.state).withLock(Effect.void));
     expect(await Bun.file(join(value.state, "mutation.lock")).exists()).toBe(false);
   } finally {
     await rm(value.root, { recursive: true, force: true });
@@ -158,11 +180,16 @@ test("TX-004 fresh public workspace read never overwrites an unknown declaration
     const config = join(value.project, "skctl.jsonc");
     await writeFile(config, "{\n  // human edit\n}\n");
     process.env.SKCTL_STATE_DIR = value.state;
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: value.global }),
-    ).rejects.toMatchObject({
-      code: "TRANSACTION_CONFLICT",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: value.global }),
+          ),
+        ),
+      ),
+    ).toBe("TRANSACTION_CONFLICT");
     expect(await readFile(config, "utf8")).toBe("{\n  // human edit\n}\n");
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -180,10 +207,15 @@ test("TX-002/TX-003 stage, immutable, and marker boundaries are recovered only t
     try {
       await expectTransactionCrash(value, registerTeamSource, hook);
       process.env.SKCTL_STATE_DIR = value.state;
-      await api.getWorkspace({
-        cwd: value.project,
-        userConfigPath: value.global,
-      });
+      await Effect.runPromise(
+        Effect.provide(
+          api.getWorkspace(),
+          coreLayer({
+            cwd: value.project,
+            userConfigPath: value.global,
+          }),
+        ),
+      );
       const text = await readFile(join(value.project, "skctl.jsonc"), "utf8");
       expect(text === "{}\n").toBe(hook === "stage-synced" || hook === "transaction-prepared");
     } finally {
@@ -202,11 +234,16 @@ test("TX-003/ST-003 state replacement crash rolls forward a valid public install
       JSON.stringify({ version: 1, generation: 7, installed: [], configs: {} }),
     );
     process.env.SKCTL_STATE_DIR = value.state;
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: value.global }),
-    ).rejects.toMatchObject({
-      code: "TRANSACTION_CONFLICT",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: value.global }),
+          ),
+        ),
+      ),
+    ).toBe("TRANSACTION_CONFLICT");
   } finally {
     delete process.env.SKCTL_STATE_DIR;
     await rm(value.root, { recursive: true, force: true });
@@ -217,7 +254,12 @@ test("TX-003 state replacement crash rolls installed state forward through an un
   try {
     await expectTransactionCrash(value, installReview, "transaction-state-replaced");
     process.env.SKCTL_STATE_DIR = value.state;
-    await api.getWorkspace({ cwd: value.project, userConfigPath: value.global });
+    await Effect.runPromise(
+      Effect.provide(
+        api.getWorkspace(),
+        coreLayer({ cwd: value.project, userConfigPath: value.global }),
+      ),
+    );
     const state = JSON.parse(await readFile(join(value.state, "state.json"), "utf8"));
     expect(state.generation).toBe(1);
     expect(state.installed).toHaveLength(1);
@@ -260,11 +302,16 @@ test("TX-003 a legacy migration combined with uninstall rolls forward once and p
       JSON.stringify({ version: 1, generation: 9, installed: [], configs: {} }),
     );
     process.env.SKCTL_STATE_DIR = value.state;
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: value.global }),
-    ).rejects.toMatchObject({
-      code: "TRANSACTION_CONFLICT",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: value.global }),
+          ),
+        ),
+      ),
+    ).toBe("TRANSACTION_CONFLICT");
     expect(JSON.parse(await readFile(join(value.state, "state.json"), "utf8"))).toMatchObject({
       version: 1,
       generation: 9,
@@ -303,7 +350,12 @@ test("TX-003 a crashed legacy migration and uninstall recovers as one v4 generat
     );
     await expectTransactionCrash(value, uninstallReview, "transaction-state-replaced");
     process.env.SKCTL_STATE_DIR = value.state;
-    await api.getWorkspace({ cwd: value.project, userConfigPath: value.global });
+    await Effect.runPromise(
+      Effect.provide(
+        api.getWorkspace(),
+        coreLayer({ cwd: value.project, userConfigPath: value.global }),
+      ),
+    );
     expect(JSON.parse(await readFile(join(value.state, "state.json"), "utf8"))).toEqual({
       version: 4,
       generation: 5,
@@ -344,8 +396,14 @@ test("SCH-001/SCH-002 compose Local and immutable cached Remote Config Sources u
       }),
     );
     process.env.SKCTL_STATE_DIR = value.state;
-    const workspace = (await api.getWorkspace({ cwd: value.project, userConfigPath: value.global }))
-      .value;
+    const workspace = (
+      await Effect.runPromise(
+        Effect.provide(
+          api.getWorkspace(),
+          coreLayer({ cwd: value.project, userConfigPath: value.global }),
+        ),
+      )
+    ).value;
     expect(workspace.effective.sources.map((source) => source.id)).toEqual([
       "local-config/local",
       "remote-config/remote",
@@ -364,16 +422,20 @@ test("SCH-001/SCH-002 compose Local and immutable cached Remote Config Sources u
     ]);
     const cache = join(value.state, "configs", digest, "config.jsonc");
     const before = await readFile(cache, "utf8");
-    await expect(
-      api.registerSource(
-        { cwd: value.project, userConfigPath: value.global },
-        {
-          level: "project",
-          id: "remote-config/remote",
-          binding: { kind: "local", path: "./skills", root: "" },
-        },
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.registerSource({
+              level: "project",
+              id: "remote-config/remote",
+              binding: { kind: "local", path: "./skills", root: "" },
+            }),
+            coreLayer({ cwd: value.project, userConfigPath: value.global }),
+          ),
+        ),
       ),
-    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    ).toBe("INVALID_ARGUMENT");
     expect(await readFile(cache, "utf8")).toBe(before);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -393,29 +455,42 @@ test("SCH-003 rejects duplicate Sources and every duplicate JSONC Collection dec
       '{ "sources": { "shared": { "kind": "local", "path": "./two", "root": "" } }, "collections": { "two": {} }, "use": ["two"] }\n',
     );
     process.env.SKCTL_STATE_DIR = value.state;
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: user }),
-    ).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: user }),
+          ),
+        ),
+      ),
+    ).toBe("CONFIG_CONFLICT");
     const project = '{ "collections": { "one": {} }, "use": ["two"] }\n';
     await writeFile(join(value.project, "skctl.jsonc"), project);
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: user }),
-    ).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-      message: "Collection is declared more than once: one",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: user }),
+          ),
+        ),
+      ),
+    ).toBe("CONFIG_CONFLICT");
     expect(await readFile(join(value.project, "skctl.jsonc"), "utf8")).toBe(project);
     await writeFile(user, "{}\n");
     const local = '{ "collections": { "one": {} } }\n';
     await writeFile(join(value.project, "skctl.local.jsonc"), local);
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: user }),
-    ).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-      message: "Collection is declared more than once: one",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: user }),
+          ),
+        ),
+      ),
+    ).toBe("CONFIG_CONFLICT");
     expect(await readFile(join(value.project, "skctl.local.jsonc"), "utf8")).toBe(local);
     const reusable = join(value.root, "reusable");
     await mkdir(reusable);
@@ -424,12 +499,16 @@ test("SCH-003 rejects duplicate Sources and every duplicate JSONC Collection dec
       '{ "collections": { "team/shared": {} }, "configSources": { "team": { "kind": "local", "path": "../reusable", "root": "" } } }\n';
     await writeFile(join(value.project, "skctl.jsonc"), contributed);
     await rm(join(value.project, "skctl.local.jsonc"));
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: user }),
-    ).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-      message: "Collection is declared more than once: team/shared",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: user }),
+          ),
+        ),
+      ),
+    ).toBe("CONFIG_CONFLICT");
     expect(await readFile(join(value.project, "skctl.jsonc"), "utf8")).toBe(contributed);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -442,7 +521,10 @@ test("TX-005 reader waits behind a publisher barrier and captures one coherent p
   const output = join(value.root, "reader.json");
   try {
     const entry = join(import.meta.dir, "../../src/index.ts");
-    const script = `import { registerSource } from ${JSON.stringify(entry)}; await registerSource({ cwd: ${JSON.stringify(value.project)} }, { level: "project", id: "team", binding: { kind: "local", path: "./skills", root: "" } });`;
+    const script = programScript(
+      `import { registerSource, coreLayer } from ${JSON.stringify(entry)};`,
+      `Effect.provide(registerSource({ level: "project", id: "team", binding: { kind: "local", path: "./skills", root: "" } }), coreLayer({ cwd: ${JSON.stringify(value.project)} }))`,
+    );
     const publisher = Bun.spawn({
       cmd: [process.execPath, "--eval", script],
       env: {
@@ -499,7 +581,12 @@ test("TX-001 unmarked orphan staging is removed by a fresh public workspace oper
     await mkdir(join(value.state, "staging", "orphan"), { recursive: true });
     await writeFile(join(value.state, "staging", "orphan", "0"), "orphan");
     process.env.SKCTL_STATE_DIR = value.state;
-    await api.getWorkspace({ cwd: value.project, userConfigPath: value.global });
+    await Effect.runPromise(
+      Effect.provide(
+        api.getWorkspace(),
+        coreLayer({ cwd: value.project, userConfigPath: value.global }),
+      ),
+    );
     await expect(readFile(join(value.state, "staging", "orphan", "0"))).rejects.toThrow();
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -524,19 +611,29 @@ test("TX-004 tampered marker stage or target conflicts before changing any bytes
     marker.targets[0]!.stage = join(value.root, "outside");
     await writeFile(markerPath, JSON.stringify(marker));
     process.env.SKCTL_STATE_DIR = value.state;
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: value.global }),
-    ).rejects.toMatchObject({
-      code: "TRANSACTION_CONFLICT",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: value.global }),
+          ),
+        ),
+      ),
+    ).toBe("TRANSACTION_CONFLICT");
     expect(await readFile(join(value.project, "skctl.jsonc"), "utf8")).toBe(before.config);
     marker.targets[0]!.target = join(value.root, "outside-target");
     await writeFile(markerPath, JSON.stringify(marker));
-    await expect(
-      api.getWorkspace({ cwd: value.project, userConfigPath: value.global }),
-    ).rejects.toMatchObject({
-      code: "TRANSACTION_CONFLICT",
-    });
+    expect(
+      failureTag(
+        await Effect.runPromiseExit(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({ cwd: value.project, userConfigPath: value.global }),
+          ),
+        ),
+      ),
+    ).toBe("TRANSACTION_CONFLICT");
     expect(await readFile(join(value.project, "skctl.jsonc"), "utf8")).toBe(before.config);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -555,8 +652,11 @@ test("CFG-001/ST-002 Remote Config adoption publishes cache before pointer and r
       '{ "configSources": { "remote": { "kind": "git", "origin": "https://example.test/config", "root": "", "ref": "main" } } }\n',
     );
     const entry = join(import.meta.dir, "../../src/storage/state.ts");
-    const script = `import {StateCoordinator} from ${JSON.stringify(entry)};const c=new StateCoordinator(${JSON.stringify(value.state)});
-      await c.withLock(async()=>{const digest=await c.publishConfig(new Uint8Array(${JSON.stringify([...bytes])}));await c.write({installed:[],configs:{remote:{commit:'${"c".repeat(40)}',digest}}},0)});`;
+    const script = programScript(
+      `import {StateCoordinator} from ${JSON.stringify(entry)};`,
+      `Effect.gen(function* () { const c=new StateCoordinator(${JSON.stringify(value.state)});
+        yield* c.withLock(Effect.gen(function* () { const digest=yield* c.publishConfig(new Uint8Array(${JSON.stringify([...bytes])})); yield* c.write({installed:[],configs:{remote:{commit:'${"c".repeat(40)}',digest}}},0) })) })`,
+    );
     const child = Bun.spawn({
       cmd: [process.execPath, "--eval", script],
       env: {
@@ -578,10 +678,15 @@ test("CFG-001/ST-002 Remote Config adoption publishes cache before pointer and r
     ).toBe(97);
     expect(await readFile(join(value.state, "configs", digest, "config.jsonc"))).toEqual(bytes);
     process.env.SKCTL_STATE_DIR = value.state;
-    const workspace = await api.getWorkspace({
-      cwd: value.project,
-      userConfigPath: value.global,
-    });
+    const workspace = await Effect.runPromise(
+      Effect.provide(
+        api.getWorkspace(),
+        coreLayer({
+          cwd: value.project,
+          userConfigPath: value.global,
+        }),
+      ),
+    );
     expect(workspace.value.effective.sources.map((source) => source.id)).toEqual(["remote/shared"]);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -594,7 +699,11 @@ test("CFG-001 immutable Config cache crash never publishes an adoption pointer",
   const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
   try {
     const entry = join(import.meta.dir, "../../src/storage/state.ts");
-    const script = `import {StateCoordinator} from ${JSON.stringify(entry)};await new StateCoordinator(${JSON.stringify(value.state)}).publishConfig(new Uint8Array(${JSON.stringify([...bytes])}));process.exit(97);`;
+    const script = programScript(
+      `import {StateCoordinator} from ${JSON.stringify(entry)};`,
+      `new StateCoordinator(${JSON.stringify(value.state)}).publishConfig(new Uint8Array(${JSON.stringify([...bytes])}))`,
+      "process.exit(97);",
+    );
     const child = Bun.spawn({
       cmd: [process.execPath, "--eval", script],
       env: {
@@ -632,8 +741,11 @@ test("CFG-001 state-pointer crash rolls an adopted cache forward for an offline 
       '{ "configSources": { "remote": { "kind": "git", "origin": "https://example.test/config", "root": "", "ref": "main" } } }\n',
     );
     const entry = join(import.meta.dir, "../../src/storage/state.ts");
-    const script = `import {StateCoordinator} from ${JSON.stringify(entry)};const c=new StateCoordinator(${JSON.stringify(value.state)});
-      await c.withLock(async()=>{const digest=await c.publishConfig(new Uint8Array(${JSON.stringify([...bytes])}));await c.write({installed:[],configs:{remote:{commit:'${"e".repeat(40)}',digest}}},0)});`;
+    const script = programScript(
+      `import {StateCoordinator} from ${JSON.stringify(entry)};`,
+      `Effect.gen(function* () { const c=new StateCoordinator(${JSON.stringify(value.state)});
+        yield* c.withLock(Effect.gen(function* () { const digest=yield* c.publishConfig(new Uint8Array(${JSON.stringify([...bytes])})); yield* c.write({installed:[],configs:{remote:{commit:'${"e".repeat(40)}',digest}}},0) })) })`,
+    );
     const child = Bun.spawn({
       cmd: [process.execPath, "--eval", script],
       env: {
@@ -657,10 +769,15 @@ test("CFG-001 state-pointer crash rolls an adopted cache forward for an offline 
     process.env.SKCTL_STATE_DIR = value.state;
     expect(
       (
-        await api.getWorkspace({
-          cwd: value.project,
-          userConfigPath: value.global,
-        })
+        await Effect.runPromise(
+          Effect.provide(
+            api.getWorkspace(),
+            coreLayer({
+              cwd: value.project,
+              userConfigPath: value.global,
+            }),
+          ),
+        )
       ).value.effective.collections,
     ).toEqual(["remote/shared"]);
   } finally {

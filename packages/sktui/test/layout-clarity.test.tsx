@@ -6,6 +6,7 @@ import { selectScrollOffset } from "../src/select-scroll";
 import { mkdir, writeFile } from "node:fs/promises";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { openMainPage } from "./main-page-controls";
 import { enterLive, parsedEscape, waitForReaderBody } from "./reader-test-controls";
@@ -71,7 +72,13 @@ test.each([43, 80, 100, 120, 144])(
   "main page navigation keeps its position at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(screenshotWorkspace())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(screenshotWorkspace())}
+          exit={() => {}}
+        />
+      ),
       { width, height: width === 43 ? 13 : 24 },
     );
     try {
@@ -118,7 +125,13 @@ test.each([43, 80, 100, 120, 144])(
 for (const width of [144, 120, 100, 80, 43]) {
   test(`Skills names, search and reader fit at ${width} columns`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(screenshotWorkspace())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(screenshotWorkspace())}
+          exit={() => {}}
+        />
+      ),
       { width, height: 24 },
     );
     try {
@@ -158,7 +171,9 @@ for (const width of [144, 120, 100, 80, 43]) {
 
 test("repository Collection keeps member names readable and actions together", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(screenshotWorkspace())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(screenshotWorkspace())} exit={() => {}} />
+    ),
     { width: 144, height: 24 },
   );
   try {
@@ -183,7 +198,9 @@ test("repository Collection keeps member names readable and actions together", a
 
 test("normal-height inventory and Reader separate identity, actions and navigation", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(screenshotWorkspace())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(screenshotWorkspace())} exit={() => {}} />
+    ),
     { width: 144, height: 32 },
   );
   try {
@@ -202,7 +219,9 @@ test("normal-height inventory and Reader separate identity, actions and navigati
 
 test("Skills wheel scrolls its viewport without changing the current Skill", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(screenshotWorkspace())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(screenshotWorkspace())} exit={() => {}} />
+    ),
     { width: 144, height: 32 },
   );
   try {
@@ -236,7 +255,9 @@ test("Skills wheel scrolls its viewport without changing the current Skill", asy
 
 test("Collection filter shows only collection rows with aligned names", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(screenshotWorkspace())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(screenshotWorkspace())} exit={() => {}} />
+    ),
     { width: 144, height: 32 },
   );
   try {

@@ -10,17 +10,23 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 
 test("pointer reads the exact Skill directly and Back retains selection without reloading", async () => {
   const loads: string[] = [];
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment, request) => {
-            loads.push(request.address.path);
-            return request.address.path === "reference" ? readerSecondContent : readerContent;
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              loads.push(address.path);
+              return Effect.succeed(
+                address.path === "reference" ? readerSecondContent : readerContent,
+              );
+            }),
         })}
         exit={() => {}}
       />

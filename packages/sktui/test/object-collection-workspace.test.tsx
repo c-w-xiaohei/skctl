@@ -1,23 +1,22 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { ScrollBoxRenderable, SelectRenderable } from "@opentui/core";
 import { App } from "../src/app";
-import { openMainPage } from "./main-page-controls";
+import { clickOperable, openMainPage } from "./main-page-controls";
 import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { collectionFilterPathKey } from "../src/collections/collection-filter-tree";
 import { parsedEnter, parsedEscape, focusLive } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
+// Pointer presses share the main-page readiness pump: a control that exists but
+// is not yet painted and hit-testable is exactly what real users cannot press.
 async function clickVisible(setup: Setup, id: string) {
-  await setup.waitFor(() => !!setup.renderer.root.findDescendantById(id));
-  const control = setup.renderer.root.findDescendantById(id)!;
-  expect(control.width).toBeGreaterThan(0);
-  expect(control.height).toBeGreaterThan(0);
-  await setup.mockMouse.click(control.screenX + 1, control.screenY);
-  await setup.flush();
+  await clickOperable(setup, id);
 }
 
 async function openCollection(setup: Setup) {
@@ -46,7 +45,7 @@ function projection() {
 
 test("Collection workspace exposes member tasks and stable views without per-row management", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -67,7 +66,7 @@ test("Collection workspace exposes member tasks and stable views without per-row
 
 test("Collection Settings is reachable through its visible tab and exposes declaration management", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 120, height: 30 },
   );
   try {
@@ -116,24 +115,25 @@ test("Settings previews removal of the selected declaration owner", async () => 
   };
   const previews: unknown[] = [];
   const core = directSourceCore(input, {
-    previewCollectionRemoval: async (_environment, request) => {
-      previews.push(request);
-      return {
-        value: {
-          kind: "collection-removal",
-          owner: globalOwner,
-          decision: { kind: "direct", owner: globalOwner },
-          repository: { derived: false, producers: [] },
-          disappearingSelectors: [],
-          retainedSelectors: [],
-          blockers: [],
-          allowed: true,
-        },
-        diagnostics: [],
-      };
-    },
+    previewCollectionRemoval: (request) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed({
+          value: {
+            kind: "collection-removal",
+            owner: globalOwner,
+            decision: { kind: "direct", owner: globalOwner },
+            repository: { derived: false, producers: [] },
+            disappearingSelectors: [],
+            retainedSelectors: [],
+            blockers: [],
+            allowed: true,
+          },
+          diagnostics: [],
+        });
+      }),
   });
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 30,
   });
@@ -154,7 +154,7 @@ test("Settings previews removal of the selected declaration owner", async () => 
 
 test("Settings Actions does not offer commands for an unselected relationship", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 120, height: 30 },
   );
   try {
@@ -174,10 +174,13 @@ test("Settings Actions does not offer commands for an unselected relationship", 
 test("Back from a Settings relationship returns focus to the inspected relationship", async () => {
   const workspace = projection();
   const controlId = "collection-current-details";
-  const setup = await testRender(() => <App core={directSourceCore(workspace)} exit={() => {}} />, {
-    width: 120,
-    height: 30,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(workspace)} exit={() => {}} />,
+    {
+      width: 120,
+      height: 30,
+    },
+  );
   try {
     await openCollection(setup);
     setup.renderer.root.findDescendantById("collection-relationships")!.focus();
@@ -223,10 +226,13 @@ test("Description and Settings restore their own scroll positions after switchin
       ),
     },
   };
-  const setup = await testRender(() => <App core={directSourceCore(input)} exit={() => {}} />, {
-    width: 80,
-    height: 24,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(input)} exit={() => {}} />,
+    {
+      width: 80,
+      height: 24,
+    },
+  );
   try {
     await openCollection(setup);
     await clickVisible(setup, "collection-tabs-tab-description");
@@ -297,10 +303,13 @@ test("Removing a linked member identifies the owning Link and its full scope in 
       ),
     },
   };
-  const setup = await testRender(() => <App core={directSourceCore(input)} exit={() => {}} />, {
-    width: 120,
-    height: 30,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(input)} exit={() => {}} />,
+    {
+      width: 120,
+      height: 30,
+    },
+  );
   try {
     await openCollection(setup);
     expect(setup.captureCharFrame()).not.toContain("Remove Link");

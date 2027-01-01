@@ -199,8 +199,7 @@ export function createUpdatesState(scope: UpdateScope) {
       const original = new Set(scopeSnapshot().addresses.map(key));
       const invalidated: string[] = [];
       for (const source of scopeSnapshot().sources) {
-        // A fulfilled Core batch is a known committed Source result. A later
-        // public-fact drift cannot turn it into a failed/retryable observation.
+        // A committed batch is a completed result; later drift cannot reverse it.
         if (group(source)?.committed) continue;
         const before = checkedScope().observed.filter((skill) => skill.address.source === source);
         if (before.length === 0) continue;

@@ -447,6 +447,9 @@ test.each([
         () => !!setup.renderer.root.findDescendantById("source-operation-search"),
       );
       await focusLive(setup, "source-operation-selection");
+      // OpenTUI 0.9 solves layout inside painted frames: focus settles through
+      // microtasks before the first frame, so geometry reads need a pump.
+      await setup.renderOnce();
       expect(
         setup.renderer.root.findDescendantById("source-operation-selection")!.height,
       ).toBeGreaterThanOrEqual(6);

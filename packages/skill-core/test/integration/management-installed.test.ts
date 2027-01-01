@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { bindingDigest, canonicalLocalOrigin } from "../../src/source/identity";
 import * as service from "../../src/source/service";
 import { snapshotId } from "../snapshot-fixture";
+import { failure, run, runExit } from "../effect-kit";
+import { Effect } from "effect";
 afterEach(() => {
   delete process.env.SKCTL_SOURCE_CACHE_DIR;
 });
@@ -27,15 +29,14 @@ async function fixture() {
   process.env.SKCTL_SOURCE_CACHE_DIR = join(root, "cache");
   return { root, skills, global, core: { cwd: root, userConfigPath: global } };
 }
-async function reviewedRebind(
-  core: Parameters<typeof api.previewRebind>[0],
-  request: Parameters<typeof api.previewRebind>[1],
-) {
-  const reviewedImpact = (await api.previewRebind(core, request)).value;
-  return api.rebindSkill(core, { ...request, reviewedImpact });
+async function reviewedRebind(core: api.CoreEnvironment, request: api.RebindRequest) {
+  const reviewedImpact = (await run(api.previewRebind(request), core)).value;
+  return run(api.rebindSkill({ ...request, reviewedImpact }), core);
 }
 function legacyLocal(root: string, source: string, path: string) {
-  const origin = canonicalLocalOrigin("./skills", root);
+  // canonicalLocalOrigin is an Effect in the source batch; the fixture needs
+  // the same canonical string the product computes for its binding digest.
+  const origin = Effect.runSync(canonicalLocalOrigin("./skills", root));
   return {
     kind: "local" as const,
     source,
@@ -50,29 +51,42 @@ function legacyLocal(root: string, source: string, path: string) {
 test("MGMT-006 Local discovery installs an atomic selected set without an invented revision", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "team/local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await expect(
-      api.registerSource(value.core, {
-        level: "project",
-        id: "team/local",
-        binding: { kind: "local", path: "./other", root: "" },
-      }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
-    await expect(
-      api.registerSource(value.core, {
+    await run(
+      api.registerSource({
         level: "project",
         id: "team/local",
         binding: { kind: "local", path: "./skills", root: "" },
       }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
-    const discovery = await api.discoverSkills(value.core, { source: "team/local" });
+      value.core,
+    );
+    expect(
+      failure(
+        await runExit(
+          api.registerSource({
+            level: "project",
+            id: "team/local",
+            binding: { kind: "local", path: "./other", root: "" },
+          }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(
+          api.registerSource({
+            level: "project",
+            id: "team/local",
+            binding: { kind: "local", path: "./skills", root: "" },
+          }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
+    const discovery = await run(api.discoverSkills({ source: "team/local" }), value.core);
     expect(discovery.value.candidates.map((candidate) => candidate.path)).toEqual(["one", "two"]);
-    await api.installSkills(value.core, { source: "team/local", paths: ["two", "one"] });
-    expect((await api.checkUpdate(value.core, { source: "team/local" })).value).toMatchObject({
+    await run(api.installSkills({ source: "team/local", paths: ["two", "one"] }), value.core);
+    expect((await run(api.checkUpdate({ source: "team/local" }), value.core)).value).toMatchObject({
       source: "team/local",
       kind: "local",
       changed: [],
@@ -83,16 +97,18 @@ test("MGMT-006 Local discovery installs an atomic selected set without an invent
         { path: "two", name: "publish", description: "Publish" },
       ],
     });
-    await api.uninstallSkills(value.core, { source: "team/local", paths: ["two"] });
-    await api.installSkills(value.core, { source: "team/local", paths: ["two"] });
+    await run(api.uninstallSkills({ source: "team/local", paths: ["two"] }), value.core);
+    await run(api.installSkills({ source: "team/local", paths: ["two"] }), value.core);
     expect(
-      (await api.checkUpdate(value.core, { source: "team/local" })).value.unchanged.map(
+      (await run(api.checkUpdate({ source: "team/local" }), value.core)).value.unchanged.map(
         (item) => item.path,
       ),
     ).toEqual(["one", "two"]);
-    expect((await api.getWorkspace(value.core)).value.effective.sources).toHaveLength(1);
+    expect((await run(api.getWorkspace(), value.core)).value.effective.sources).toHaveLength(1);
     expect(
-      (await api.getWorkspace(value.core)).value.installedSkills.map((item) => item.address.path),
+      (await run(api.getWorkspace(), value.core)).value.installedSkills.map(
+        (item) => item.address.path,
+      ),
     ).toEqual(["one", "two"]);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -102,17 +118,25 @@ test("MGMT-006 Local discovery installs an atomic selected set without an invent
 test("MGMT-006 rejects the whole selected Local set when one candidate is invalid", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await expect(
-      api.installSkills(value.core, { source: "local", paths: ["one", "missing"] }),
-    ).rejects.toMatchObject({
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    expect(
+      failure(
+        await runExit(
+          api.installSkills({ source: "local", paths: ["one", "missing"] }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({
       code: "SKILL_NOT_FOUND",
     });
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toEqual([]);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toEqual([]);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
     await rm(value.root, { recursive: true, force: true });
@@ -126,19 +150,25 @@ test("INS-001 permits same frontmatter names for distinct Local identities", asy
       join(value.root, "other", "review", "SKILL.md"),
       "---\nname: review\ndescription: Other\n---\n",
     );
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "second",
-      binding: { kind: "local", path: "./other", root: "" },
-    });
-    await api.installSkills(value.core, { source: "first", paths: ["one"] });
-    await api.installSkills(value.core, { source: "second", paths: ["review"] });
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toHaveLength(2);
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "second",
+        binding: { kind: "local", path: "./other", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "first", paths: ["one"] }), value.core);
+    await run(api.installSkills({ source: "second", paths: ["review"] }), value.core);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toHaveLength(2);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
     await rm(value.root, { recursive: true, force: true });
@@ -147,24 +177,30 @@ test("INS-001 permits same frontmatter names for distinct Local identities", asy
 test("INS-001 rejects a second Source that attempts to install the same Local identity", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "second",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(value.core, { source: "first", paths: ["one"] });
-    await expect(
-      api.installSkills(value.core, { source: "second", paths: ["one"] }),
-    ).rejects.toMatchObject({
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "second",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "first", paths: ["one"] }), value.core);
+    expect(
+      failure(await runExit(api.installSkills({ source: "second", paths: ["one"] }), value.core)),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toHaveLength(1);
-    expect((await api.getWorkspace(value.core)).value.installedSkills[0]).toMatchObject({
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toHaveLength(1);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills[0]).toMatchObject({
       address: { source: "first", path: "one" },
     });
   } finally {
@@ -175,29 +211,34 @@ test("INS-001 rejects a second Source that attempts to install the same Local id
 test("INS-001 rejects a first install whose owner is removed after acquisition", async () => {
   const value = await fixture();
   const prepare = service.withPreparedSkills;
-  const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(async function <T>(
+  const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(function <A, E, R>(
     context: service.SourceContext,
     paths: readonly string[],
     revision: string | undefined,
-    operation: (skills: readonly service.PreparedSkill[]) => Promise<T>,
-  ): Promise<T> {
-    return prepare(context, paths, revision, async (skills) => {
-      await writeFile(join(value.root, "skctl.jsonc"), "{}\n");
-      return operation(skills);
-    });
+    operation: (skills: readonly service.PreparedSkill[]) => Effect.Effect<A, E, R>,
+  ) {
+    return prepare(context, paths, revision, (skills) =>
+      Effect.andThen(
+        Effect.promise(() => writeFile(join(value.root, "skctl.jsonc"), "{}\n")),
+        operation(skills),
+      ),
+    );
   });
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await expect(
-      api.installSkills(value.core, { source: "local", paths: ["one"] }),
-    ).rejects.toMatchObject({
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    expect(
+      failure(await runExit(api.installSkills({ source: "local", paths: ["one"] }), value.core)),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toEqual([]);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toEqual([]);
   } finally {
     acquisition.mockRestore();
     delete process.env.SKCTL_STATE_DIR;
@@ -207,13 +248,16 @@ test("INS-001 rejects a first install whose owner is removed after acquisition",
 test("MGMT-003 Source removal independently rejects every owned Installed address without changing state", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(value.core, { source: "local", paths: ["one", "two"] });
-    const impact = await api.previewSourceRemoval(value.core, { source: "local" });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "local", paths: ["one", "two"] }), value.core);
+    const impact = await run(api.previewSourceRemoval({ source: "local" }), value.core);
     expect(impact.value).toMatchObject({
       allowed: false,
       installed: [
@@ -223,9 +267,11 @@ test("MGMT-003 Source removal independently rejects every owned Installed addres
       repairs: [{ actions: ["rebind", "uninstall"] }, { actions: ["rebind", "uninstall"] }],
     });
     const before = await readFile(join(value.root, "state", "state.json"), "utf8");
-    await expect(api.removeSource(value.core, { source: "local" })).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-    });
+    expect(failure(await runExit(api.removeSource({ source: "local" }), value.core))).toMatchObject(
+      {
+        code: "CONFIG_CONFLICT",
+      },
+    );
     expect(await readFile(join(value.root, "state", "state.json"), "utf8")).toBe(before);
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -235,25 +281,32 @@ test("MGMT-003 Source removal independently rejects every owned Installed addres
 test("MGMT-005 diagnoses missing or drifted owners, keeps content readable, and limits repair to Rebind or Uninstall", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(value.core, { source: "first", paths: ["one"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "first", paths: ["one"] }), value.core);
     await writeFile(
       join(value.root, "skctl.jsonc"),
       '{ "sources": { "first": { "kind": "local", "path": "./other", "root": "" } } }\n',
     );
-    await expect(api.discoverSkills(value.core, { source: "first" })).rejects.toMatchObject({
+    expect(
+      failure(await runExit(api.discoverSkills({ source: "first" }), value.core)),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     expect(
-      (await api.loadInstalledSkill(value.core, { address: { source: "first", path: "one" } }))
+      (await run(api.loadInstalledSkill({ address: { source: "first", path: "one" } }), value.core))
         .name,
     ).toBe("review");
     await writeFile(join(value.root, "skctl.jsonc"), "{}\n");
-    await expect(api.discoverSkills(value.core, { source: "first" })).rejects.toMatchObject({
+    expect(
+      failure(await runExit(api.discoverSkills({ source: "first" }), value.core)),
+    ).toMatchObject({
       code: "CONFIG_CONFLICT",
     });
     await writeFile(
@@ -261,11 +314,11 @@ test("MGMT-005 diagnoses missing or drifted owners, keeps content readable, and 
       '{ "sources": { "first": { "kind": "local", "path": "./skills", "root": "" }, "second": { "kind": "local", "path": "./skills", "root": "" } } }\n',
     );
     await reviewedRebind(value.core, { source: "first", path: "one", owner: "second" });
-    expect((await api.getWorkspace(value.core)).value.installedSkills[0]!.address.source).toBe(
-      "second",
-    );
-    await api.uninstallSkills(value.core, { source: "second", paths: ["one"] });
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toEqual([]);
+    expect(
+      (await run(api.getWorkspace(), value.core)).value.installedSkills[0]!.address.source,
+    ).toBe("second");
+    await run(api.uninstallSkills({ source: "second", paths: ["one"] }), value.core);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toEqual([]);
     expect(await readFile(join(value.root, "skctl.jsonc"), "utf8")).toContain('"second"');
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -280,12 +333,15 @@ test("SRC-003 rebinds same canonical identity through a different binding and re
       join(value.skills, "nested", "one", "SKILL.md"),
       "---\nname: nested\ndescription: Nested\n---\n",
     );
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(value.core, { source: "first", paths: ["nested/one"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "first", paths: ["nested/one"] }), value.core);
     await writeFile(
       join(value.root, "skctl.jsonc"),
       '{ "sources": { "first": { "kind": "local", "path": "./skills", "root": "" }, "second": { "kind": "local", "path": "./skills", "root": "nested" }, "third": { "kind": "local", "path": "./skills", "root": "other" } } }\n',
@@ -300,9 +356,13 @@ test("SRC-003 rebinds same canonical identity through a different binding and re
     const rebound = JSON.parse(await Bun.file(join(value.root, "state", "state.json")).text())
       .installed[0];
     expect(rebound).toMatchObject({ source: "second", path: "one" });
-    await expect(
-      reviewedRebind(value.core, { source: "second", path: "one", owner: "third" }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    {
+      const rebind = { source: "second", path: "one", owner: "third" };
+      const reviewedImpact = (await run(api.previewRebind(rebind), value.core)).value;
+      expect(
+        failure(await runExit(api.rebindSkill({ ...rebind, reviewedImpact }), value.core)),
+      ).toMatchObject({ code: "CONFIG_CONFLICT" });
+    }
     expect(await Bun.file(join(value.root, "state", "state.json")).text()).not.toBe(before);
     expect(
       JSON.parse(await Bun.file(join(value.root, "state", "state.json")).text()).installed[0],
@@ -315,18 +375,21 @@ test("SRC-003 rebinds same canonical identity through a different binding and re
 test("MGMT-009 rebinds a missing legacy owner only when retained identity evidence proves the replacement", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(value.core, { source: "first", paths: ["one"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "first", paths: ["one"] }), value.core);
     await writeFile(
       join(value.root, "skctl.jsonc"),
       '{ "sources": { "second": { "kind": "local", "path": "./skills", "root": "" } } }\n',
     );
     await reviewedRebind(value.core, { source: "first", path: "one", owner: "second" });
-    expect((await api.getWorkspace(value.core)).value.installedSkills[0]!.address).toEqual({
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills[0]!.address).toEqual({
       source: "second",
       path: "one",
     });
@@ -338,23 +401,29 @@ test("MGMT-009 rebinds a missing legacy owner only when retained identity eviden
 test("MGMT-009 preview reports proven, distinct, and unprovable Rebind proof without private state", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "second",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(value.core, { source: "first", paths: ["one"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "second",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "first", paths: ["one"] }), value.core);
     expect(
-      (await api.previewRebind(value.core, { source: "first", path: "one", owner: "second" }))
+      (await run(api.previewRebind({ source: "first", path: "one", owner: "second" }), value.core))
         .value,
     ).toMatchObject({ proof: "proven", allowed: true });
     const serialized = JSON.stringify(
-      (await api.previewRebind(value.core, { source: "first", path: "one", owner: "second" }))
+      (await run(api.previewRebind({ source: "first", path: "one", owner: "second" }), value.core))
         .value,
     );
     for (const field of [
@@ -375,17 +444,22 @@ test("MGMT-009 preview reports proven, distinct, and unprovable Rebind proof wit
       "writable",
     ])
       expect(serialized).not.toContain(`"${field}"`);
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "other",
-      binding: { kind: "local", path: "./other", root: "" },
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "other",
+        binding: { kind: "local", path: "./other", root: "" },
+      }),
+      value.core,
+    );
     expect(
-      (await api.previewRebind(value.core, { source: "first", path: "one", owner: "other" })).value,
+      (await run(api.previewRebind({ source: "first", path: "one", owner: "other" }), value.core))
+        .value,
     ).toMatchObject({ proof: "distinct", allowed: false });
     await writeFile(join(value.root, "skctl.jsonc"), "{}\n");
     expect(
-      (await api.previewRebind(value.core, { source: "first", path: "one", owner: "other" })).value,
+      (await run(api.previewRebind({ source: "first", path: "one", owner: "other" }), value.core))
+        .value,
     ).toMatchObject({ proof: "unprovable", allowed: false });
   } finally {
     delete process.env.SKCTL_STATE_DIR;
@@ -411,9 +485,9 @@ test("MGMT-009 migrates literal v1 Local evidence once, then proves a differentl
       `${JSON.stringify({ version: 1, generation: 4, installed: [legacy], configs: {} })}\n`,
     );
     const before = await readFile(join(value.root, "state", "state.json"), "utf8");
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toHaveLength(1);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toHaveLength(1);
     expect(await readFile(join(value.root, "state", "state.json"), "utf8")).toBe(before);
-    await api.installSkills(value.core, { source: "first", paths: ["two"] });
+    await run(api.installSkills({ source: "first", paths: ["two"] }), value.core);
     const migrated = JSON.parse(await readFile(join(value.root, "state", "state.json"), "utf8"));
     expect(migrated).toMatchObject({ version: 4, generation: 5 });
     expect(migrated.installed[0]).toMatchObject({
@@ -436,7 +510,7 @@ test("MGMT-009 migrates literal v1 Local evidence once, then proves a differentl
       ownerPath: "one",
     });
     expect(
-      (await api.getWorkspace(value.core)).value.installedSkills.map((item) => item.address),
+      (await run(api.getWorkspace(), value.core)).value.installedSkills.map((item) => item.address),
     ).toContainEqual({
       source: "second",
       path: "one",
@@ -465,7 +539,7 @@ test("MGMT-009 degrades an already-missing literal v1 owner without provider acc
         throw new Error("migration must not contact a provider");
       },
     };
-    await api.installSkills(core, { source: "second", paths: ["two"] });
+    await run(api.installSkills({ source: "second", paths: ["two"] }), core);
     const migrated = JSON.parse(await readFile(join(value.root, "state", "state.json"), "utf8"));
     expect(migrated).toMatchObject({ version: 4, generation: 3 });
     expect(migrated.installed[0]).toMatchObject({
@@ -473,17 +547,21 @@ test("MGMT-009 degrades an already-missing literal v1 owner without provider acc
       identityEvidence: { status: "unavailable" },
     });
     expect(
-      (await api.getWorkspace(core)).value.installedSkills.map((item) => item.address),
+      (await run(api.getWorkspace(), core)).value.installedSkills.map((item) => item.address),
     ).toContainEqual({
       source: "missing",
       path: "one",
     });
-    await expect(
-      reviewedRebind(core, { source: "missing", path: "one", owner: "second" }),
-    ).rejects.toMatchObject({ code: "REBIND_UNPROVABLE" });
-    await api.uninstallSkills(core, { source: "missing", paths: ["one"] });
+    {
+      const rebind = { source: "missing", path: "one", owner: "second" };
+      const reviewedImpact = (await run(api.previewRebind(rebind), core)).value;
+      expect(
+        failure(await runExit(api.rebindSkill({ ...rebind, reviewedImpact }), core)),
+      ).toMatchObject({ code: "REBIND_UNPROVABLE" });
+    }
+    await run(api.uninstallSkills({ source: "missing", paths: ["one"] }), core);
     expect(
-      (await api.getWorkspace(core)).value.installedSkills.map((item) => item.address),
+      (await run(api.getWorkspace(), core)).value.installedSkills.map((item) => item.address),
     ).not.toContainEqual({
       source: "missing",
       path: "one",
@@ -532,7 +610,7 @@ test("MGMT-009 derives literal v1 Remote evidence during a state-only uninstall 
         throw new Error("migration must not resolve a remote ref");
       },
     };
-    await api.uninstallSkills(core, { source: "remote", paths: ["review"] });
+    await run(api.uninstallSkills({ source: "remote", paths: ["review"] }), core);
     expect(JSON.parse(await readFile(join(value.root, "state", "state.json"), "utf8"))).toEqual({
       version: 4,
       generation: 9,
@@ -547,26 +625,29 @@ test("MGMT-009 derives literal v1 Remote evidence during a state-only uninstall 
 test("MGMT-029 Rebind rejects a reviewed owner removed after preview without state publication", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(value.core, { source: "first", paths: ["one"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      value.core,
+    );
+    await run(api.installSkills({ source: "first", paths: ["one"] }), value.core);
     await writeFile(
       join(value.root, "skctl.jsonc"),
       '{ "sources": { "first": { "kind": "local", "path": "./skills", "root": "" }, "second": { "kind": "local", "path": "./skills", "root": "" } } }\n',
     );
     const before = await Bun.file(join(value.root, "state", "state.json")).text();
     const request = { source: "first", path: "one", owner: "second" };
-    const reviewedImpact = (await api.previewRebind(value.core, request)).value;
+    const reviewedImpact = (await run(api.previewRebind(request), value.core)).value;
     expect(reviewedImpact).toMatchObject({ proof: "proven", allowed: true });
     const removedOwnerBytes =
       '{ "sources": { "first": { "kind": "local", "path": "./skills", "root": "" } } }\n';
     await writeFile(join(value.root, "skctl.jsonc"), removedOwnerBytes);
-    await expect(api.rebindSkill(value.core, { ...request, reviewedImpact })).rejects.toMatchObject(
-      { code: "CONFIG_CONFLICT" },
-    );
+    expect(
+      failure(await runExit(api.rebindSkill({ ...request, reviewedImpact }), value.core)),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await Bun.file(join(value.root, "state", "state.json")).text()).toBe(before);
     expect(await Bun.file(join(value.root, "skctl.jsonc")).text()).toBe(removedOwnerBytes);
     await writeFile(
@@ -574,9 +655,9 @@ test("MGMT-029 Rebind rejects a reviewed owner removed after preview without sta
       '{ "sources": { "first": { "kind": "local", "path": "./skills", "root": "" }, "second": { "kind": "local", "path": "./skills", "root": "" } } }\n',
     );
     await reviewedRebind(value.core, request);
-    expect((await api.getWorkspace(value.core)).value.installedSkills[0]!.address.source).toBe(
-      "second",
-    );
+    expect(
+      (await run(api.getWorkspace(), value.core)).value.installedSkills[0]!.address.source,
+    ).toBe("second");
   } finally {
     delete process.env.SKCTL_STATE_DIR;
     await rm(value.root, { recursive: true, force: true });
@@ -591,9 +672,13 @@ test("private snapshot fixture publication cannot forge a Remote Installed ident
     const digest = snapshotId();
     const state = Bun.file(join(value.root, "state", "state.json"));
     expect(await state.exists()).toBe(false);
-    await expect(
-      coordinator.publishSnapshot("../escape", join(value.skills, "one")),
-    ).rejects.toMatchObject({
+    expect(
+      failure(
+        await Effect.runPromiseExit(
+          coordinator.publishSnapshot("../escape", join(value.skills, "one")),
+        ),
+      ),
+    ).toMatchObject({
       code: "INVALID_ARGUMENT",
     });
     expect(await state.exists()).toBe(false);
@@ -642,17 +727,20 @@ test("MGMT-006 Remote discovery installs the reviewed exact commit after the tra
         sourceTransport: (url: string) =>
           url === "https://example.test/skills.git" ? bare : undefined,
       };
-      await api.registerSource(core, {
-        level: "project",
-        id: "remote",
-        binding: {
-          kind: "git",
-          origin: "https://example.test/skills.git",
-          root: "skills",
-          ref: "main",
-        },
-      });
-      const observation = await api.discoverSkills(core, { source: "remote" });
+      await run(
+        api.registerSource({
+          level: "project",
+          id: "remote",
+          binding: {
+            kind: "git",
+            origin: "https://example.test/skills.git",
+            root: "skills",
+            ref: "main",
+          },
+        }),
+        core,
+      );
+      const observation = await run(api.discoverSkills({ source: "remote" }), core);
       expect(observation.value.candidates.map((candidate) => candidate.path)).toEqual(["review"]);
       await writeFile(
         join(work, "skills", "review", "SKILL.md"),
@@ -661,11 +749,14 @@ test("MGMT-006 Remote discovery installs the reviewed exact commit after the tra
       await git(work, "add", ".");
       await git(work, "commit", "-m", "moved");
       await git(work, "push", "origin", "HEAD:main");
-      await api.installSkills(core, {
-        source: "remote",
-        paths: ["review"],
-        exactRevision: observation.value.exactRevision,
-      });
+      await run(
+        api.installSkills({
+          source: "remote",
+          paths: ["review"],
+          exactRevision: observation.value.exactRevision,
+        }),
+        core,
+      );
       const state = JSON.parse(await Bun.file(join(root, "state", "state.json")).text());
       expect(state.installed[0]).toMatchObject({
         kind: "remote",
@@ -716,17 +807,20 @@ test("MGMT-034 install rejects foreign paths, duplicate selections, unavailable 
       cwd: root,
       sourceTransport: () => bare,
     };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: {
-        kind: "git",
-        origin: "https://example.test/skills.git",
-        root: "skills",
-        ref: "main",
-      },
-    });
-    const observed = await api.discoverSkills(core, { source: "remote" });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: {
+          kind: "git",
+          origin: "https://example.test/skills.git",
+          root: "skills",
+          ref: "main",
+        },
+      }),
+      core,
+    );
+    const observed = await run(api.discoverSkills({ source: "remote" }), core);
     for (const request of [
       { source: "remote", paths: ["foreign"], exactRevision: observed.value.exactRevision },
       {
@@ -736,35 +830,44 @@ test("MGMT-034 install rejects foreign paths, duplicate selections, unavailable 
       },
       { source: "remote", paths: ["review"], exactRevision: "f".repeat(40) },
     ]) {
-      await expect(api.installSkills(core, request)).rejects.toMatchObject({
+      expect(failure(await runExit(api.installSkills(request), core))).toMatchObject({
         code: expect.stringMatching(/SKILL_NOT_FOUND|INVALID_ARGUMENT|PINNED_COMMIT_UNAVAILABLE/),
       });
       expect(await Bun.file(join(root, "state", "state.json")).exists()).toBe(false);
     }
     const beforeConfig = await Bun.file(join(root, "skctl.jsonc")).text();
     const prepare = service.withPreparedSkills;
-    const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(async function <T>(
+    const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(function <A, E, R>(
       context: service.SourceContext,
       paths: readonly string[],
       revision: string | undefined,
-      operation: (skills: readonly service.PreparedSkill[]) => Promise<T>,
-    ): Promise<T> {
-      return prepare(context, paths, revision, async (skills) => {
-        await writeFile(
-          join(root, "skctl.jsonc"),
-          beforeConfig.replace('"root": "skills"', '"root": "other"'),
-        );
-        return operation(skills);
-      });
+      operation: (skills: readonly service.PreparedSkill[]) => Effect.Effect<A, E, R>,
+    ) {
+      return prepare(context, paths, revision, (skills) =>
+        Effect.andThen(
+          Effect.promise(() =>
+            writeFile(
+              join(root, "skctl.jsonc"),
+              beforeConfig.replace('"root": "skills"', '"root": "other"'),
+            ),
+          ),
+          operation(skills),
+        ),
+      );
     });
     try {
-      await expect(
-        api.installSkills(core, {
-          source: "remote",
-          paths: ["review"],
-          exactRevision: observed.value.exactRevision,
-        }),
-      ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+      expect(
+        failure(
+          await runExit(
+            api.installSkills({
+              source: "remote",
+              paths: ["review"],
+              exactRevision: observed.value.exactRevision,
+            }),
+            core,
+          ),
+        ),
+      ).toMatchObject({ code: "CONFIG_CONFLICT" });
     } finally {
       acquisition.mockRestore();
     }
@@ -872,26 +975,32 @@ test("MGMT-006 GitHub discovery and install use its controlled API at the review
           url === "https://github.com/acme/skills.git" ? bare : undefined,
         githubApiBaseUrl: server.url.toString(),
       };
-      await api.registerSource(core, {
-        level: "project",
-        id: "github",
-        binding: {
-          kind: "github",
-          origin: "https://github.com/acme/skills.git",
-          root: "skills",
-          ref: "main",
-        },
-      });
-      const observation = await api.discoverSkills(core, { source: "github" });
+      await run(
+        api.registerSource({
+          level: "project",
+          id: "github",
+          binding: {
+            kind: "github",
+            origin: "https://github.com/acme/skills.git",
+            root: "skills",
+            ref: "main",
+          },
+        }),
+        core,
+      );
+      const observation = await run(api.discoverSkills({ source: "github" }), core);
       expect(observation.value.candidates.map((candidate) => candidate.path)).toEqual(["review"]);
-      await api.installSkills(core, {
-        source: "github",
-        paths: ["review"],
-        exactRevision: observation.value.exactRevision,
-      });
+      await run(
+        api.installSkills({
+          source: "github",
+          paths: ["review"],
+          exactRevision: observation.value.exactRevision,
+        }),
+        core,
+      );
       const state = JSON.parse(await Bun.file(join(root, "state", "state.json")).text());
       expect(state.installed[0]).toMatchObject({ kind: "remote", adoptedRevision: revision });
-      expect((await api.checkUpdate(core, { source: "github" })).value).toMatchObject({
+      expect((await run(api.checkUpdate({ source: "github" }), core)).value).toMatchObject({
         source: "github",
         kind: "github",
         exactRevision: revision,

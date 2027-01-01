@@ -2,11 +2,27 @@ import { expect, test } from "bun:test";
 import { TextBufferRenderable } from "@opentui/core";
 import { mkdir, writeFile } from "node:fs/promises";
 import { testRender } from "@opentui/solid";
-import { SkctlError } from "@skctl/core";
-import type { WorkspaceView, OperationResult, RebindImpact, UninstallImpact } from "@skctl/core";
+import { Cause, Effect, Schema } from "effect";
+import type { WorkspaceView, OperationResult } from "@skctl/core";
 import { App } from "../src/app";
 import { directSourceCore, openReaderFromInspector } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { enterLive, openAllInstalledSkills, parsedEnter } from "./reader-test-controls";
+
+/** Mirror of Core's state-lock tag, which @skctl/core does not export as a class.
+ *  A locked preview read can genuinely lose the lock race while writing nothing. */
+class LockTimeout extends Schema.TaggedError<LockTimeout>()("LOCK_TIMEOUT", {
+  message: Schema.String,
+}) {}
+
+// The hooks' static contracts are the production functions' inferred success shapes,
+// whose arrays are mutable; the exported schema types carry ReadonlyArray instead.
+type PreviewedUninstallImpact = Effect.Success<
+  ReturnType<typeof import("@skctl/core").previewUninstall>
+>["value"];
+type PreviewedRebindImpact = Effect.Success<
+  ReturnType<typeof import("@skctl/core").previewRebind>
+>["value"];
 const address = { source: "team-main", path: "guide" };
 const membershipOwner = {
   level: "project" as const,
@@ -61,6 +77,7 @@ function projection(): WorkspaceView {
       sources: [source, replacement],
       collections: ["engineering"],
       use: [],
+      useEntries: { collections: [], skills: [] },
       managed: false,
       collectionsView: [
         {
@@ -151,15 +168,15 @@ async function parsedEscape(setup: Awaited<ReturnType<typeof testRender>>) {
 test.each([[120, 40, "Tab controls  Esc close"]] as const)(
   "App gives the executing review overlay Esc cancel at %ix%i",
   async (width, height, expectedHelp) => {
-    const executing = deferred<OperationResult<void>>();
     let executions = 0;
     let aborted = 0;
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection(), {
-            previewUninstall: async (_environment: import("@skctl/core").CoreOptions, request) =>
-              result<UninstallImpact>({
+            previewUninstall: (request) => {
+              const impact: PreviewedUninstallImpact = {
                 kind: "uninstall",
                 installed: request.paths.map((path) => ({ source: request.source, path })),
                 directMemberships: [],
@@ -167,19 +184,24 @@ test.each([[120, 40, "Tab controls  Esc close"]] as const)(
                 retainedSelectors: [],
                 blockers: [],
                 allowed: true,
-              }),
-            uninstallSkills: (
-              _environment: import("@skctl/core").CoreOptions,
-              _request,
-              options,
-            ) => {
-              executions++;
-              options?.signal?.addEventListener("abort", () => {
-                aborted++;
-                executing.reject(new SkctlError("CANCELLED", "cancelled"));
-              });
-              return executing.promise;
+              };
+              return Effect.succeed(result(impact));
             },
+            uninstallSkills: () =>
+              Effect.suspend(() => {
+                executions++;
+                // Mutations run on an uninterruptible fiber: the wait itself is the
+                // provider's interruptible region where cancellation lands. The
+                // interruption propagates as-is, exactly like a provider whose work
+                // stops at the abort — the boundary projects it as the cancellation.
+                return Effect.interruptible(
+                  Effect.callback<never>((_resume, signal) => {
+                    signal.addEventListener("abort", () => {
+                      aborted++;
+                    });
+                  }),
+                );
+              }),
           })}
           exit={() => {}}
         />
@@ -213,9 +235,10 @@ test("App returns an Installed Skill execution failure to its live review and ca
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          previewUninstall: async (_environment: import("@skctl/core").CoreOptions, request) =>
-            result<UninstallImpact>({
+          previewUninstall: (request) => {
+            const impact: PreviewedUninstallImpact = {
               kind: "uninstall",
               installed: request.paths.map((path) => ({ source: request.source, path })),
               directMemberships: [],
@@ -223,12 +246,15 @@ test("App returns an Installed Skill execution failure to its live review and ca
               retainedSelectors: [],
               blockers: [],
               allowed: true,
-            }),
-          uninstallSkills: async () => {
-            executions++;
-            if (executions === 1) throw new Error("disk full");
-            return result(undefined);
+            };
+            return Effect.succeed(result(impact));
           },
+          uninstallSkills: () =>
+            Effect.suspend(() => {
+              executions++;
+              if (executions === 1) return Effect.die(new Error("disk full"));
+              return Effect.succeed(result(undefined));
+            }),
         })}
         exit={() => {}}
       />
@@ -242,7 +268,7 @@ test("App returns an Installed Skill execution failure to its live review and ca
       () => setup.renderer.currentFocusedRenderable?.id === "installed-skill-review-cancel",
     );
     await enterLive(setup, "installed-skill-review-confirm");
-    await setup.waitForFrame((frame) => frame.includes("INTERNAL: disk full"));
+    await setup.waitForFrame((frame) => frame.includes("INTERNAL: Internal error"));
     expect(setup.captureCharFrame()).toContain("Uninstall Skill");
     expect(textIn(setup.renderer.root)).toContain("Tab controls  Esc close");
     await enterLive(setup, "installed-skill-review-confirm");
@@ -252,19 +278,48 @@ test("App returns an Installed Skill execution failure to its live review and ca
   }
 });
 test("App mounts operation-specific preview surfaces and suppresses stale success after cancellation", async () => {
-  const pending = deferred<OperationResult<UninstallImpact>>();
+  const pending = deferred<OperationResult<PreviewedUninstallImpact>>();
   let previews = 0;
   let aborted = 0;
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          previewUninstall: (_environment: import("@skctl/core").CoreOptions, request, options) => {
-            previews++;
-            options?.signal?.addEventListener("abort", () => aborted++);
-            if (previews === 1) return pending.promise;
-            return Promise.reject(new Error("offline"));
-          },
+          previewUninstall: () =>
+            Effect.suspend(() => {
+              previews++;
+              if (previews === 1)
+                // Real Core cannot end an operation in the middle of its
+                // uninterruptible cleanup. Interruption is unrecoverable inside
+                // interruptible regions: the failure propagation scans past every
+                // recovery handler while the fiber is still interruptible, so the
+                // conversion has to sit behind an uninterruptible boundary. Inside
+                // it the interruptible wait is where the cancellation lands and
+                // the only moment an interrupt request is observable — a region
+                // that is uninterruptible outright defers both the abort signal
+                // and every finalizer until it exits — the answer then continues
+                // in the uninterruptible remainder until the pending release
+                // arrives, and the interruption already requested dominates the
+                // late success exactly as the runtime's own redelivery would.
+                return Effect.uninterruptible(
+                  Effect.interruptible(
+                    Effect.callback<OperationResult<PreviewedUninstallImpact>>((resume, signal) => {
+                      signal.addEventListener("abort", () => aborted++);
+                      void pending.promise.then((value) => resume(Effect.succeed(value)));
+                    }),
+                  ).pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterrupts(cause)
+                        ? Effect.callback<OperationResult<PreviewedUninstallImpact>>((resume) => {
+                            void pending.promise.then((value) => resume(Effect.succeed(value)));
+                          }).pipe(Effect.flatMap(() => Effect.interrupt))
+                        : Effect.failCause(cause),
+                    ),
+                  ),
+                );
+              return Effect.die(new Error("offline"));
+            }),
         })}
         exit={() => {}}
       />
@@ -280,17 +335,16 @@ test("App mounts operation-specific preview surfaces and suppresses stale succes
     await parsedEscape(setup);
     expect(aborted).toBe(1);
     expect(setup.captureCharFrame()).toContain("Cancelling preview");
-    pending.resolve(
-      result({
-        kind: "uninstall",
-        installed: [address],
-        directMemberships: [],
-        disappearingSelectors: [],
-        retainedSelectors: [],
-        blockers: [],
-        allowed: true,
-      }),
-    );
+    const lateImpact: PreviewedUninstallImpact = {
+      kind: "uninstall",
+      installed: [address],
+      directMemberships: [],
+      disappearingSelectors: [],
+      retainedSelectors: [],
+      blockers: [],
+      allowed: true,
+    };
+    pending.resolve(result(lateImpact));
     await setup.waitForFrame((frame) => !frame.includes("Cancelling preview"));
     expect(setup.captureCharFrame()).not.toContain("Reviewing Source removal impact");
   } finally {
@@ -298,16 +352,21 @@ test("App mounts operation-specific preview surfaces and suppresses stale succes
   }
 });
 test("App retries an operation-specific Installed Skill preview failure", async () => {
-  const retry = deferred<OperationResult<UninstallImpact>>();
+  const retry = deferred<OperationResult<PreviewedUninstallImpact>>();
   let previews = 0;
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          previewUninstall: () => {
-            previews++;
-            return previews === 1 ? Promise.reject(new Error("offline")) : retry.promise;
-          },
+          previewUninstall: () =>
+            Effect.suspend(() => {
+              previews++;
+              if (previews === 1) return Effect.fail(new LockTimeout({ message: "offline" }));
+              return Effect.callback<OperationResult<PreviewedUninstallImpact>>((resume) => {
+                void retry.promise.then((value) => resume(Effect.succeed(value)));
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -321,17 +380,16 @@ test("App retries an operation-specific Installed Skill preview failure", async 
     expect(textIn(setup.renderer.root)).toContain("Tab controls  Esc close");
     await enterLive(setup, "installed-skill-preview-failure-retry");
     await setup.waitForFrame((frame) => frame.includes("Uninstall Skill preview"));
-    retry.resolve(
-      result({
-        kind: "uninstall",
-        installed: [address],
-        directMemberships: [],
-        disappearingSelectors: [],
-        retainedSelectors: [],
-        blockers: [],
-        allowed: true,
-      }),
-    );
+    const retriedImpact: PreviewedUninstallImpact = {
+      kind: "uninstall",
+      installed: [address],
+      directMemberships: [],
+      disappearingSelectors: [],
+      retainedSelectors: [],
+      blockers: [],
+      allowed: true,
+    };
+    retry.resolve(result(retriedImpact));
     await setup.waitForFrame((frame) => frame.includes("Uninstall Skill"));
     expect(textIn(setup.renderer.root)).toContain("Tab controls  Esc close");
   } finally {
@@ -345,23 +403,26 @@ test.each([120, 43])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection(), {
-            previewRebind: async (_environment: import("@skctl/core").CoreOptions, request) => {
-              requests.push(request);
-              return result<RebindImpact>({
-                kind: "rebind",
-                address,
-                owner: request.owner,
-                ownerPath: request.ownerPath ?? request.path,
-                proof: "proven",
-                scope: "captured-workspace",
-                limitation: "External projects are not observed",
-                baseline: "fixture-baseline",
-                directMemberships: [],
-                blockers: [],
-                allowed: true,
-              });
-            },
+            previewRebind: (request) =>
+              Effect.suspend(() => {
+                requests.push(request);
+                const impact: PreviewedRebindImpact = {
+                  kind: "rebind",
+                  address,
+                  owner: request.owner,
+                  ownerPath: request.ownerPath ?? request.path,
+                  proof: "proven",
+                  scope: "captured-workspace",
+                  limitation: "External projects are not observed",
+                  baseline: "fixture-baseline",
+                  directMemberships: [],
+                  blockers: [],
+                  allowed: true,
+                };
+                return Effect.succeed(result(impact));
+              }),
           })}
           exit={() => {}}
         />
@@ -416,9 +477,10 @@ test("App routes blocked Uninstall reference resolution by Collection ID with ex
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          previewUninstall: async () =>
-            result<UninstallImpact>({
+          previewUninstall: () => {
+            const impact: PreviewedUninstallImpact = {
               kind: "uninstall",
               installed: [address],
               directMemberships: [membershipOwner],
@@ -439,7 +501,9 @@ test("App routes blocked Uninstall reference resolution by Collection ID with ex
               retainedSelectors: [],
               blockers: [{ reason: "membership", owner: membershipOwner }],
               allowed: false,
-            }),
+            };
+            return Effect.succeed(result(impact));
+          },
         })}
         exit={() => {}}
       />
@@ -505,9 +569,10 @@ test("App routes the selected blocked Uninstall owner to its exact selector Memb
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(twoOwnerProjection, {
-          previewUninstall: async () =>
-            result<UninstallImpact>({
+          previewUninstall: () => {
+            const impact: PreviewedUninstallImpact = {
               kind: "uninstall",
               installed: [address],
               directMemberships: [membershipOwner, secondMembershipOwner],
@@ -543,7 +608,9 @@ test("App routes the selected blocked Uninstall owner to its exact selector Memb
                 { reason: "membership", owner: secondMembershipOwner },
               ],
               allowed: false,
-            }),
+            };
+            return Effect.succeed(result(impact));
+          },
         })}
         exit={() => {}}
       />

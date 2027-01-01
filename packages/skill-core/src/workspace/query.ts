@@ -1,12 +1,8 @@
-import type { CoreOptions } from "../shared";
-import type { OperationOptions, OperationResult } from "../shared";
-import type { WorkspaceView } from "./types";
+import { Effect } from "effect";
 import { readWorkspace } from "./capture";
-import { SkctlError } from "../shared";
-export async function getWorkspace(
-  factory: CoreOptions,
-  options?: OperationOptions,
-): Promise<OperationResult<WorkspaceView>> {
-  if (options?.signal?.aborted) throw new SkctlError("CANCELLED", "Operation cancelled");
-  return readWorkspace({ ...factory, signal: options?.signal });
-}
+
+/** The read-only workspace query: one locked capture projected for hosts. */
+export const getWorkspace = Effect.fnUntraced(function* () {
+  const result = yield* readWorkspace();
+  return { value: result.view, diagnostics: result.diagnostics };
+});

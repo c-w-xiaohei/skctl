@@ -5,7 +5,9 @@ import { testRender } from "@opentui/solid";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { Effect } from "effect";
 import { App } from "../src/app";
+import { testCoreRuntime } from "./test-core-runtime";
 import { openMainPage } from "./main-page-controls";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
@@ -88,45 +90,36 @@ test.each([
       release = resolve;
     });
     let checks = 0;
-    let checkStarted!: () => void;
-    const checking = new Promise<void>((resolve) => {
-      checkStarted = resolve;
-    });
     let signal: AbortSignal | undefined;
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection, {
-            getWorkspace: async () => {
-              await loading;
-              return { value: projection, diagnostics: [] };
-            },
-            checkUpdate: async (
-              _environment: import("@skctl/core").CoreOptions,
-              _request,
-              options,
-            ) => {
-              checks++;
-              checkStarted();
-              signal = options?.signal;
-              await new Promise<void>((_resolve, reject) => {
-                const abort = () =>
-                  reject(Object.assign(new Error("cancelled"), { code: "CANCELLED" }));
-                if (signal?.aborted) abort();
-                else signal?.addEventListener("abort", abort, { once: true });
-              });
-              throw new Error("Only cancellation settles this check");
-            },
-            loadInstalledSkill: async (
-              _environment: import("@skctl/core").CoreOptions,
-              { address },
-            ) => ({
-              address,
-              name: address.path,
-              description: "Navigation geometry fixture",
-              rawText: "# Installed instructions\n\nRead without moving navigation.",
-              markdownText: "# Installed instructions\n\nRead without moving navigation.",
-            }),
+            getWorkspace: () =>
+              Effect.callback<{ value: typeof projection; diagnostics: [] }>((resume) => {
+                void loading.then(() =>
+                  resume(Effect.succeed({ value: projection, diagnostics: [] })),
+                );
+              }),
+            checkUpdate: () =>
+              Effect.suspend(() => {
+                checks++;
+                // A real check stops its work at the abort: the callback never
+                // resumes, so fiber interruption is the only settlement and
+                // propagates as-is through the read boundary.
+                return Effect.callback<never>((_resume, updateSignal) => {
+                  signal = updateSignal;
+                });
+              }),
+            loadInstalledSkill: ({ address }) =>
+              Effect.succeed({
+                address,
+                name: address.path,
+                description: "Navigation geometry fixture",
+                rawText: "# Installed instructions\n\nRead without moving navigation.",
+                markdownText: "# Installed instructions\n\nRead without moving navigation.",
+              }),
           })}
           exit={() => {}}
         />
@@ -164,7 +157,7 @@ test.each([
       await capture(setup, `${width}x${height}-loading`);
       release();
       // The check cache loads through filesystem IO, not renderer frames.
-      await checking;
+      await setup.waitFor(() => checks === 1);
       await setup.flush();
       expect(checks).toBe(1);
       await openAllInstalledSkills(setup);
@@ -261,17 +254,16 @@ test.each([144, 80])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(collectionsSourcesProjection(), {
-            loadInstalledSkill: async (
-              _environment: import("@skctl/core").CoreOptions,
-              { address },
-            ) => ({
-              address,
-              name: address.path,
-              description: "Installed object",
-              rawText: "Exact installed object",
-              markdownText: "Exact installed object",
-            }),
+            loadInstalledSkill: ({ address }) =>
+              Effect.succeed({
+                address,
+                name: address.path,
+                description: "Installed object",
+                rawText: "Exact installed object",
+                markdownText: "Exact installed object",
+              }),
           })}
           exit={() => {}}
         />

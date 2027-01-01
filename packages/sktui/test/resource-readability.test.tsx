@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { ScrollBoxRenderable, SelectRenderable, TextRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerProjection } from "./installed-reader.fixture";
 import {
   focusLive,
@@ -40,38 +42,37 @@ async function mount(width: number, height: number) {
   setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => ({
-            address,
-            name: address.path,
-            description: "Guide",
-            rawText: "# Guide",
-            markdownText: "# Guide",
-          }),
-          listInstalledResources: async () => resources,
-          readInstalledResource: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => {
-            reads.push(request.path);
-            return {
-              kind: "text",
-              path: request.path,
-              text: `# Resource heading\n\n${"Resource prose.\n\n".repeat(30)}`,
-              format: "markdown",
-            };
-          },
-          updateSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-            acquisitions.push(source);
-            throw new Error("Resource browsing must not update Skills");
-          },
-          discoverSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-            acquisitions.push(source);
-            throw new Error("Resource browsing must not acquire content");
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed({
+              address,
+              name: address.path,
+              description: "Guide",
+              rawText: "# Guide",
+              markdownText: "# Guide",
+            }),
+          listInstalledResources: () => Effect.succeed(resources),
+          readInstalledResource: (request) =>
+            Effect.suspend(() => {
+              reads.push(request.path);
+              return Effect.succeed({
+                kind: "text" as const,
+                path: request.path,
+                text: `# Resource heading\n\n${"Resource prose.\n\n".repeat(30)}`,
+                format: "markdown" as const,
+              });
+            }),
+          updateSkills: ({ source }) =>
+            Effect.suspend(() => {
+              acquisitions.push(source);
+              return Effect.die(new Error("Resource browsing must not update Skills"));
+            }),
+          discoverSkills: ({ source }) =>
+            Effect.suspend(() => {
+              acquisitions.push(source);
+              return Effect.die(new Error("Resource browsing must not acquire content"));
+            }),
         })}
         exit={() => {}}
       />

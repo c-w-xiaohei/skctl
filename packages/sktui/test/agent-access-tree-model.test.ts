@@ -14,6 +14,7 @@ function projection(): WorkspaceView {
       status: "complete",
       managed: true,
       use: ["root"],
+      useEntries: { collections: [], skills: [] },
       agent: { ...base.effective.agent, status: "available" },
       collectionsView: [
         {

@@ -1,34 +1,54 @@
+import { Effect } from "effect";
 import { assertDeclarationOwner } from "../config/write";
-
-import { parse } from "jsonc-parser";
-
-import type { LinkChangeImpact, MembershipAffected } from "./types";
-import type { OperationOptions, OperationResult } from "../shared";
-import type { WorkspaceView } from "../workspace/types";
-import type { SetLinkRequest } from "./types";
-import { CollectionResolutionError, type MemberOriginPath } from "./graph";
-import { type SkillAddress } from "../source/schema";
-import { SkctlError } from "../shared";
-
+import type {
+  ImpactBlocker,
+  LinkChangeImpact,
+  MembershipAffected,
+  SetLinkRequest,
+} from "./domain.schema";
+import type { OperationResult } from "../shared";
+import type { WorkspaceView } from "../workspace/domain.schema";
+import type { WorkspaceCapture } from "../workspace/capture";
+import type { StateContents } from "../storage/schema";
+import type { ConfigDocument } from "../config/schema";
+import { type ConfigConflict, ConfigInvalid } from "../config/errors";
+import { InvalidArgument } from "../errors";
+import { sameSkillAddress } from "./graph";
+import type { ExposureConflict } from "./errors";
 import { parseQualifiedName } from "./names";
-import { StateCoordinator } from "../storage/state";
-import type { PrivateState } from "../storage/schema";
-import { document, edit } from "../config/document";
-import { type ConfigDocument } from "../config/schema";
-import { configFile, type ReadWorkspaceOptions } from "../config/inputs";
-
+import { State } from "../storage/state";
+import { WorkspaceEnv } from "../runtime/environment";
+import { document } from "../config/document";
+import { configFile, configInputs, type ConfigInput } from "../config/inputs";
 import { readWorkspaceUnlocked } from "../workspace/capture";
 import { resolveEffectiveCollections } from "./resolve";
 
-export async function membershipBatchAffected(
-  options: ReadWorkspaceOptions,
-  workspace: WorkspaceView,
-  state: PrivateState,
-  coordinator: StateCoordinator,
-  proposed: { readonly file: string; readonly value: ConfigDocument },
-): Promise<readonly MembershipAffected[]> {
-  const current = await resolveEffectiveCollections(options, workspace, state, coordinator);
-  const next = await resolveEffectiveCollections(options, workspace, state, coordinator, proposed);
+/** Only structured graph failures describe a cycle or competing member paths. */
+export function resolutionBlocker(
+  error: ConfigConflict | ExposureConflict,
+): ImpactBlocker | undefined {
+  const resolution = error.resolution;
+  if (!resolution) return undefined;
+  return resolution.kind === "cycle"
+    ? { reason: "cycle", collections: resolution.collections }
+    : {
+        reason: "conflict",
+        name: resolution.name,
+        existing: resolution.existing,
+        proposed: resolution.proposed,
+      };
+}
+
+export const membershipBatchAffected = Effect.fnUntraced(function* (input: {
+  readonly workspace: WorkspaceView;
+  readonly capture: WorkspaceCapture;
+  readonly state: StateContents;
+  readonly inputs: readonly ConfigInput[];
+  readonly proposed: { readonly file: string; readonly value: ConfigDocument };
+}) {
+  const { proposed, ...base } = input;
+  const current = yield* resolveEffectiveCollections(base);
+  const next = yield* resolveEffectiveCollections({ ...base, override: proposed });
   const affected: MembershipAffected[] = [];
   const collections = new Set([...current.members.keys(), ...next.members.keys()]);
   for (const collection of [...collections].sort()) {
@@ -41,21 +61,24 @@ export async function membershipBatchAffected(
       const after = next.members.get(collection)?.get(name);
       const beforePaths = current.origins.get(collection)?.get(name) ?? [];
       const afterPaths = next.origins.get(collection)?.get(name) ?? [];
+      const address = after ?? before;
+      if (!address) continue;
       if (
-        (!before && after) ||
-        (before && !after) ||
-        (before && after && (before.source !== after.source || before.path !== after.path)) ||
-        JSON.stringify(beforePaths) !== JSON.stringify(afterPaths)
+        before &&
+        after &&
+        sameSkillAddress(before, after) &&
+        JSON.stringify(beforePaths) === JSON.stringify(afterPaths)
       )
-        affected.push({
-          selector: `${collection}:${name}`,
-          address: after ?? before!,
-          paths: after ? afterPaths : beforePaths,
-        });
+        continue;
+      affected.push({
+        selector: `${collection}:${name}`,
+        address,
+        paths: after ? afterPaths : beforePaths,
+      });
     }
   }
   return affected;
-}
+});
 
 export function sameMembershipAffected(
   left: readonly MembershipAffected[],
@@ -65,7 +88,7 @@ export function sameMembershipAffected(
     Array.isArray(value)
       ? `[${value.map(canonical).sort().join(",")}]`
       : value && typeof value === "object"
-        ? `{${Object.entries(value as Record<string, unknown>)
+        ? `{${Object.entries(value)
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`)
             .join(",")}}`
@@ -73,136 +96,132 @@ export function sameMembershipAffected(
   return canonical(left) === canonical(right);
 }
 
-export function changedLinks(
+export const changedLinks = Effect.fnUntraced(function* (
   current: readonly string[],
   target: string,
   linked: boolean,
-): string[] {
-  parseQualifiedName(target);
+) {
+  yield* parseQualifiedName(target);
   const existing = current.indexOf(target);
   if ((linked && existing >= 0) || (!linked && existing < 0))
-    throw new SkctlError("INVALID_ARGUMENT", linked ? "Link already exists" : "Link not found");
+    return yield* new InvalidArgument({
+      message: linked ? "Link already exists" : "Link not found",
+    });
   const links = [...current];
   if (linked) links.push(target);
   else links.splice(existing, 1);
   return links;
-}
+});
 
-export async function previewLinkChangeImpact(
-  options: ReadWorkspaceOptions,
-  request: SetLinkRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<LinkChangeImpact>> {
-  parseQualifiedName(request.collection);
-  parseQualifiedName(request.target);
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const workspace = await readWorkspaceUnlocked(
-      { ...options, signal: operation?.signal },
-      coordinator,
-    );
-    if (workspace.value.effective.status !== "complete")
-      throw new SkctlError("CONFIG_INVALID", "Configuration is incomplete");
-    const file = configFile(options, request.level, workspace.value.project.root);
-    const host = await document(file, request.level);
-    const declaration = host.collections?.[request.collection];
-    if (declaration)
-      assertDeclarationOwner(
-        { level: request.level, file, pointer: `/collections/${request.collection}` },
-        request.expectedOwner,
-      );
-    if (!declaration) {
-      const view = workspace.value.effective.collectionsView.find(
-        (item) => item.id === request.collection,
-      );
-      return {
+export const previewLinkChangeImpact = Effect.fnUntraced(function* (request: SetLinkRequest) {
+  yield* parseQualifiedName(request.collection);
+  yield* parseQualifiedName(request.target);
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const workspace = yield* readWorkspaceUnlocked();
+      if (workspace.view.effective.status !== "complete")
+        return yield* new ConfigInvalid({ message: "Configuration is incomplete" });
+      const env = yield* WorkspaceEnv;
+      const file = configFile(env, request.level, workspace.view.project.root);
+      const host = yield* document(file, request.level);
+      const declaration = host.collections?.[request.collection];
+      const blocked = (
+        blocker: ImpactBlocker,
+        owner?: LinkChangeImpact["owner"],
+      ): OperationResult<LinkChangeImpact> => ({
         value: {
           kind: "link-change",
           collection: request.collection,
           target: request.target,
+          ...(owner ? { owner } : {}),
           linked: request.linked,
           members: [],
           disappearingSelectors: [],
           retainedSelectors: [],
-          blockers: [{ reason: "link", owner: view?.declared.find((owner) => owner.contribution) }],
+          blockers: [blocker],
           allowed: false,
         },
         diagnostics: workspace.diagnostics,
+      });
+      if (!declaration) {
+        const view = workspace.view.effective.collectionsView.find(
+          (item) => item.id === request.collection,
+        );
+        return blocked({
+          reason: "link",
+          owner: view?.declared.find((owner) => owner.contribution),
+        });
+      }
+      const collectionOwner = {
+        level: request.level,
+        file,
+        pointer: `/collections/${request.collection}`,
       };
-    }
-    const existingIndex = (declaration.links ?? []).indexOf(request.target);
-    const owner = {
-      level: request.level,
-      file,
-      pointer: `/collections/${request.collection}/links/${
-        request.linked
-          ? (declaration.links ?? []).filter((link) => link !== request.target).length
-          : existingIndex
-      }`,
-    } as const;
-    if ((request.linked && existingIndex >= 0) || (!request.linked && existingIndex < 0))
-      return {
-        value: {
-          kind: "link-change",
-          collection: request.collection,
-          target: request.target,
-          owner,
-          linked: request.linked,
-          members: [],
-          disappearingSelectors: [],
-          retainedSelectors: [],
-          blockers: [{ reason: "link", owner }],
-          allowed: false,
-        },
-        diagnostics: workspace.diagnostics,
+      yield* assertDeclarationOwner(collectionOwner, request.expectedOwner);
+      const existingIndex = (declaration.links ?? []).indexOf(request.target);
+      const owner = {
+        ...collectionOwner,
+        pointer: `${collectionOwner.pointer}/links/${
+          request.linked
+            ? (declaration.links ?? []).filter((link) => link !== request.target).length
+            : existingIndex
+        }`,
       };
-    const state = await coordinator.read();
-    const current = await resolveEffectiveCollections(options, workspace.value, state, coordinator);
-    const links = changedLinks(declaration.links ?? [], request.target, request.linked);
-    const proposedHost = parse(
-      edit(JSON.stringify(host), ["collections", request.collection, "links"], links),
-      [],
-      { allowTrailingComma: true },
-    ) as ConfigDocument;
-    try {
-      const proposed = await resolveEffectiveCollections(
-        options,
-        workspace.value,
-        state,
-        coordinator,
-        { file, value: proposedHost },
+      if ((request.linked && existingIndex >= 0) || (!request.linked && existingIndex < 0))
+        return blocked({ reason: "link", owner }, owner);
+      const contents = yield* state.read();
+      const inputs = configInputs(
+        env,
+        workspace.view.project.resolution === "global-only"
+          ? undefined
+          : workspace.view.project.root,
       );
-      const currentMembers = current.members.get(request.collection) ?? new Map();
-      const proposedMembers = proposed.members.get(request.collection) ?? new Map();
-      const members = [...proposedMembers.entries()].map(([name, address]) => ({
+      const base = {
+        workspace: workspace.view,
+        capture: workspace.capture,
+        state: contents,
+        inputs,
+      };
+      const current = yield* resolveEffectiveCollections(base);
+      const links = yield* changedLinks(declaration.links ?? [], request.target, request.linked);
+      const proposed = yield* resolveEffectiveCollections({
+        ...base,
+        override: {
+          file,
+          value: {
+            ...host,
+            collections: { ...host.collections, [request.collection]: { ...declaration, links } },
+          },
+        },
+      }).pipe(
+        Effect.catchTag(["CONFIG_CONFLICT", "EXPOSURE_CONFLICT"], (error) => {
+          const blocker = resolutionBlocker(error);
+          return blocker ? Effect.succeed(blocker) : Effect.fail(error);
+        }),
+      );
+      if ("reason" in proposed) return blocked(proposed, owner);
+      const proposedMembers = proposed.members.get(request.collection);
+      const members = [...(proposedMembers ?? [])].map(([name, address]) => ({
         name,
         address,
         paths: proposed.origins.get(request.collection)?.get(name) ?? [],
       }));
-      const selector = (
-        name: string,
-        address: SkillAddress,
-        paths: readonly MemberOriginPath[],
-      ) => ({
-        selector: `${request.collection}:${name}`,
-        address,
-        paths,
-      });
-      const disappearingSelectors = request.linked
-        ? []
-        : [...currentMembers.entries()]
-            .filter(([name]) => !proposedMembers.has(name))
-            .map(([name, address]) =>
-              selector(name, address, current.origins.get(request.collection)?.get(name) ?? []),
-            );
-      const retainedSelectors = request.linked
-        ? []
-        : [...currentMembers.entries()]
-            .filter(([name]) => proposedMembers.has(name))
-            .map(([name, address]) =>
-              selector(name, address, proposed.origins.get(request.collection)?.get(name) ?? []),
-            );
-      return {
+      const disappearingSelectors: MembershipAffected[] = [];
+      const retainedSelectors: MembershipAffected[] = [];
+      if (!request.linked) {
+        for (const [name, address] of current.members.get(request.collection) ?? []) {
+          const retained = proposedMembers?.has(name);
+          const origins = retained ? proposed.origins : current.origins;
+          const selectors = retained ? retainedSelectors : disappearingSelectors;
+          selectors.push({
+            selector: `${request.collection}:${name}`,
+            address,
+            paths: origins.get(request.collection)?.get(name) ?? [],
+          });
+        }
+      }
+      const result: OperationResult<LinkChangeImpact> = {
         value: {
           kind: "link-change",
           collection: request.collection,
@@ -217,32 +236,7 @@ export async function previewLinkChangeImpact(
         },
         diagnostics: workspace.diagnostics,
       };
-    } catch (error) {
-      if (!(error instanceof CollectionResolutionError)) throw error;
-      const blocker =
-        error.details.kind === "cycle"
-          ? { reason: "cycle" as const, collections: error.details.collections }
-          : {
-              reason: "conflict" as const,
-              name: error.details.name,
-              existing: error.details.existing,
-              proposed: error.details.proposed,
-            };
-      return {
-        value: {
-          kind: "link-change",
-          collection: request.collection,
-          target: request.target,
-          owner,
-          linked: request.linked,
-          members: [],
-          disappearingSelectors: [],
-          retainedSelectors: [],
-          blockers: [blocker],
-          allowed: false,
-        },
-        diagnostics: workspace.diagnostics,
-      };
-    }
-  });
-}
+      return result;
+    }),
+  );
+});

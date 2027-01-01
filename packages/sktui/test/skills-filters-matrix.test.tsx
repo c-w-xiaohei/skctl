@@ -7,6 +7,7 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { focusLive, openAllInstalledSkills, parsedEscape } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 function filterProjection(agentStatus: "available" | "unavailable" = "available"): WorkspaceView {
   const base = readerProjection();
@@ -207,7 +208,9 @@ async function chooseByKeyboard(setup: Setup, dimension: string, value: string) 
 
 test("RENDER Skills filter keyboard flow searches native stages and applies Collection", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(filterProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(filterProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -231,7 +234,9 @@ test.each([120, 43])(
   "RENDER Skills filter Escape returns from search to values, then closes at width %i",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(filterProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(filterProjection())} exit={() => {}} />
+      ),
       { width, height: 40 },
     );
     try {
@@ -265,7 +270,9 @@ test.each([120, 43])(
 
 test("RENDER Skills filter mouse selects the exact mounted Collection value", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(filterProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(filterProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -290,7 +297,9 @@ test("RENDER Skills filter mouse selects the exact mounted Collection value", as
 
 test("RENDER Skills filter mouse does not infer a Collection value from row position", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(filterProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(filterProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -318,7 +327,13 @@ test("RENDER Skills filter physically distinguishes every semantic dimension", a
   ] as const;
   for (const [dimension, value, agentStatus, count, row] of cases) {
     const setup = await testRender(
-      () => <App core={directSourceCore(filterProjection(agentStatus))} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(filterProjection(agentStatus))}
+          exit={() => {}}
+        />
+      ),
       { width: 120, height: 40 },
     );
     try {

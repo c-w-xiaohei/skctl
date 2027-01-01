@@ -9,10 +9,13 @@ import { openSettingsCategory } from "./settings-test-controls";
 import { ConfigPage } from "../src/config-page";
 import { createConfigState } from "../src/config/state";
 import { SelectRenderable, ScrollBoxRenderable } from "@opentui/core";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("Settings breadcrumbs return through declarations and categories", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     { width: 144, height: 24 },
   );
   try {
@@ -59,7 +62,7 @@ test("Settings Scope restores each declaration layer, selection and object scrol
     })),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   const scope = async (value: string) => {
@@ -200,7 +203,7 @@ test("Settings contribution Back returns to its exact Config Source instead of c
     ),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -230,6 +233,7 @@ test.each([43, 80, 100, 132])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore({
             ...base,
             configs: base.configs.map((config) =>

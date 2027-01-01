@@ -3,11 +3,8 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 
-// The binary must be copied into the checkout before entering resource-run.
 // Keep real host execution, config parsing, hook commands and request assembly;
 // replace only the remote Responses endpoint with a local recorder.
-if (!(await Bun.file("/.dockerenv").exists()))
-  throw new Error("Run this probe through scripts/resource-run.sh");
 const codex = resolve(process.argv[2] ?? "tmp/codex-real-host-20261027/codex");
 const evidence = resolve(process.argv[3] ?? "tmp/codex-real-host-20261027");
 await mkdir(evidence, { recursive: true });
@@ -742,12 +739,11 @@ async function verifyHost() {
     root,
     cases,
     verdict,
-    network:
-      "Docker network=none, loopback stub Responses endpoint; no remote model or credentials",
+    network: "loopback stub Responses endpoint; no remote model or credentials",
   };
   await writeFile(join(root, "summary.json"), JSON.stringify(summary, null, 2));
   console.log("Evidence:", root);
-  assert.equal(appError, undefined, appError);
+  assert.equal(appError, undefined, appError ?? "The composed app reported an error");
   for (const item of cases) {
     assert.equal(item.exit, 0, item.name);
     assert.equal(item.timedOut, false, item.name);

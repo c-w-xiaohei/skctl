@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerContent, readerProjection } from "./installed-reader.fixture";
@@ -13,6 +14,7 @@ import {
   selectedReaderTab,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 for (const view of ["content", "resources", "installation"] as const) {
   test(`switching from Reader ${view} to Agent access and back retains cached content and view`, async () => {
@@ -21,11 +23,13 @@ for (const view of ["content", "resources", "installation"] as const) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => {
-              loads++;
-              return readerContent;
-            },
+            loadInstalledSkill: () =>
+              Effect.suspend(() => {
+                loads++;
+                return Effect.succeed(readerContent);
+              }),
           })}
           exit={() => {}}
         />

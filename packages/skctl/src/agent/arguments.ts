@@ -13,3 +13,8 @@ export function skillSelector(value: string): string {
     );
   return value;
 }
+
+export function skillSelectors(value: string, selectors: string[] = []): string[] {
+  selectors.push(skillSelector(value));
+  return selectors;
+}

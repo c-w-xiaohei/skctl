@@ -1,13 +1,18 @@
 import { expect, test } from "bun:test";
+import { Command } from "commander";
+import { Effect } from "effect";
+import { ResourceNotFound } from "@skctl/core";
 import type * as api from "@skctl/core";
 import { runMain } from "../src/main";
+import { agentFailure, createCommandContext } from "../src/command-context";
 import { unavailableCatalogPrompt } from "../src/agent-prompt";
-async function command(argv: string[], core?: Partial<typeof api>) {
+async function command(argv: string[], core?: Partial<typeof api>, signal?: AbortSignal) {
   let stdout = "",
     stderr = "";
   const code = await runMain(["agent", ...argv], {
     cwd: "/project",
-    api: core as typeof api,
+    api: core,
+    signal,
     stdout: { write: (value) => (stdout += value) },
     stderr: { write: (value) => (stderr += value) },
   });
@@ -21,21 +26,14 @@ test("search bounds results and only discloses truncation when it actually occur
     description: "Review",
   }));
   const core: Partial<typeof api> = {
-    browseCatalog: async (_environment) => {
-      throw new Error("not used");
-    },
-    searchSkills: async (
-      _environment,
-      request: {
-        limit?: number;
-      },
-    ) => {
-      requested = request.limit;
-      return {
-        value: { results, truncated: request.limit === 10 },
-        diagnostics: [],
-      };
-    },
+    searchSkills: (request) =>
+      Effect.sync(() => {
+        requested = request.limit;
+        return {
+          value: { results, truncated: request.limit === 10 },
+          diagnostics: [],
+        };
+      }),
   };
   const response = await command(["search", "review"], core);
   expect(requested).toBe(10);
@@ -46,12 +44,20 @@ test("search bounds results and only discloses truncation when it actually occur
   const bounded = await command(["search", "review", "--limit=20"], core);
   expect(JSON.parse(bounded.stdout)).not.toHaveProperty("truncated");
 });
+const skill: api.LoadedSkill = {
+  selector: "team:quoted",
+  name: "quoted",
+  description: "Review",
+  path: "SKILL.md",
+  text: '---\nname: quoted\ndescription: "Review"\n---\nNo final newline',
+  provenance: { source: "team", origin: "local", stability: "mutable-local" },
+};
 test("content reads preserve bytes without metadata, wrapping, or added newlines", async () => {
-  const text = '---\nname: quoted\ndescription: "Review"\n---\nNo final newline';
-  const content = {
-    loadSkill: async () => ({ text }),
-    readResource: async () => ({ text }),
-  } as unknown as Partial<typeof api>;
+  const { text, provenance } = skill;
+  const content: Partial<typeof api> = {
+    loadSkill: () => Effect.succeed(skill),
+    readResource: (request) => Effect.succeed({ ...request, text, provenance }),
+  };
   for (const argv of [
     ["load", "team:quoted"],
     ["read", "team:quoted", "references/a.md"],
@@ -60,12 +66,12 @@ test("content reads preserve bytes without metadata, wrapping, or added newlines
   }
 });
 test("batch loading escapes Skill content and returns no partial output on failure", async () => {
-  const content = {
-    loadSkill: async (_environment: api.CoreOptions, { selector }: { selector: string }) => {
-      if (selector === "team:missing") throw new Error("missing");
-      return { selector, text: `text <tag> & ${selector}` };
-    },
-  } as unknown as Partial<typeof api>;
+  const content: Partial<typeof api> = {
+    loadSkill: ({ selector }) =>
+      selector === "team:missing"
+        ? Effect.fail(new ResourceNotFound({ message: "missing" }))
+        : Effect.succeed({ ...skill, selector, text: `text <tag> & ${selector}` }),
+  };
   expect(await command(["load", "team:a", "team:b"], content)).toEqual({
     code: 0,
     stdout:
@@ -76,17 +82,39 @@ test("batch loading escapes Skill content and returns no partial output on failu
   const failed = await command(["load", "team:a", "team:missing"], content);
   expect(failed.code).toBe(1);
   expect(failed.stdout).toBe("");
-  const invalid = await command(["load", "team:a", "bad"], content);
-  expect(invalid.code).toBe(1);
-  expect(invalid.stdout).toBe("");
+  expect(failed.stderr).toBe("missing\n");
+});
+test("load validates the entire batch before reading any Skill", async () => {
+  const requested: string[] = [];
+  const response = await command(["load", "team:a", "bad"], {
+    loadSkill: ({ selector }) => {
+      requested.push(selector);
+      return Effect.succeed(skill);
+    },
+  });
+  expect(response.code).toBe(1);
+  expect(response.stdout).toBe("");
+  expect(response.stderr).toContain(
+    "Expected Skill Selector in <collection-id>:<entry-name> format",
+  );
+  expect(requested).toEqual([]);
+});
+test("a tagged defect never discloses its message as an agent failure", async () => {
+  const defect = Object.assign(new Error("private provider details"), { _tag: "INVALID_ARGUMENT" });
+  expect(await command(["load", "team:a"], { loadSkill: () => Effect.die(defect) })).toEqual({
+    code: 1,
+    stdout: "",
+    stderr: "Internal error\n",
+  });
 });
 test("unavailable browse provides fallback instructions for system injection", async () => {
-  const catalog = {
-    browseCatalog: async () => ({
-      value: { status: "unavailable", reason: "Collection Use is incomplete" },
-      diagnostics: [],
-    }),
-  } as unknown as Partial<typeof api>;
+  const catalog: Partial<typeof api> = {
+    browseCatalog: () =>
+      Effect.succeed({
+        value: { status: "unavailable" as const, reason: "Collection Use is incomplete" },
+        diagnostics: [],
+      }),
+  };
   expect(await command(["browse"], catalog)).toEqual({
     code: 0,
     stdout: `${unavailableCatalogPrompt}\n`,
@@ -95,23 +123,109 @@ test("unavailable browse provides fallback instructions for system injection", a
 });
 test("run propagates child status and cleans up its own signal listeners without a JSON suffix", async () => {
   const before = process.listenerCount("SIGTERM");
-  const argv = ["command", "agent", "--help", "--project", "child-path", "--", "-x"];
-  const content = {
-    runSkill: async (
-      _environment: api.CoreOptions,
-      request: {
-        argv: string[];
-      },
-    ) => {
+  const argv: api.RunSkillRequest["argv"] = [
+    "command",
+    "agent",
+    "--help",
+    "--project",
+    "child-path",
+    "--",
+    "-x",
+  ];
+  const content: Partial<typeof api> = {
+    runSkill: (request) => {
       expect(request.argv).toEqual(argv);
-      return { selector: "team:run", exitCode: 7, signal: null, cancelled: false };
+      return Effect.succeed({ selector: "team:run", exitCode: 7, signal: null, cancelled: false });
     },
-  } as unknown as Partial<typeof api>;
+  };
   expect(await command(["run", "team:run", "--", ...argv], content)).toEqual({
     code: 7,
     stdout: "",
     stderr: "",
   });
+  expect(process.listenerCount("SIGTERM")).toBe(before);
+});
+test("run distinguishes cancellation during cleanup from a child killed by SIGTERM", async () => {
+  if (process.platform === "win32") return;
+  const run = (cancelled: boolean) =>
+    command(["run", "team:run", "--", "child"], {
+      runSkill: ({ selector }) =>
+        Effect.succeed({ selector, exitCode: 143, signal: "SIGTERM", cancelled }),
+    });
+  expect(await run(true)).toEqual({ code: 1, stdout: "", stderr: "Operation cancelled\n" });
+  expect(await run(false)).toEqual({ code: 143, stdout: "", stderr: "" });
+});
+test("an abort without an OS termination signal stays a visible cancellation, not 143", async () => {
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => (started = resolve));
+  const content: Partial<typeof api> = {
+    runSkill: () => Effect.andThen(Effect.sync(started), Effect.never),
+  };
+  const controller = new AbortController();
+  const pending = command(["run", "team:run", "--", "child"], content, controller.signal);
+  await begun;
+  controller.abort("SIGTERM");
+  const response = await pending;
+  expect(response.code).toBe(1);
+  expect(response.stdout).toBe("");
+  expect(response.stderr).toBe("Operation cancelled\n");
+});
+test("a real OS termination signal exits silently with 128+n", async () => {
+  if (process.platform === "win32") return;
+  let started!: () => void;
+  const begun = new Promise<void>((resolve) => (started = resolve));
+  const content: Partial<typeof api> = {
+    runSkill: () => Effect.andThen(Effect.sync(started), Effect.never),
+  };
+  const pending = command(["run", "team:run", "--", "child"], content);
+  await begun;
+  process.kill(process.pid, "SIGTERM");
+  const response = await pending;
+  expect(response.code).toBe(143);
+  expect(response.stdout).toBe("");
+  expect(response.stderr).toBe("");
+});
+test("a cleanup failure takes precedence over a termination signal", async () => {
+  if (process.platform === "win32") return;
+  const before = process.listenerCount("SIGTERM");
+  let code = 0;
+  const errors: string[] = [];
+  const context = createCommandContext(
+    { cwd: "/project", stderr: { write: (message) => errors.push(message) } },
+    (status) => {
+      code = status;
+    },
+  );
+  const program = Effect.acquireUseRelease(
+    Effect.void,
+    () =>
+      Effect.andThen(
+        Effect.sync(() => process.kill(process.pid, "SIGTERM")),
+        Effect.never,
+      ),
+    () => Effect.fail({ _tag: "CLEANUP_FAILED" as const, message: "Child did not exit" }),
+  );
+  await context.execute(new Command("run"), agentFailure, program, { interactive: true });
+  expect(code).toBe(1);
+  expect(errors).toEqual(["Child did not exit\n"]);
+  expect(process.listenerCount("SIGTERM")).toBe(before);
+});
+test("a pre-cancelled agent request is rejected without running Core", async () => {
+  const before = process.listenerCount("SIGTERM");
+  let invoked = false;
+  const unexpected = () => {
+    invoked = true;
+    return Effect.die(new Error("Core ran despite pre-cancellation"));
+  };
+  for (const argv of [["browse"], ["run", "team:run", "--", "child"]]) {
+    const response = await command(
+      argv,
+      { browseCatalog: unexpected, runSkill: unexpected },
+      AbortSignal.abort("SIGTERM"),
+    );
+    expect(response).toEqual({ code: 1, stdout: "", stderr: "Operation cancelled\n" });
+  }
+  expect(invoked).toBe(false);
   expect(process.listenerCount("SIGTERM")).toBe(before);
 });
 test("help aliases and argument positions do not consume child help", async () => {

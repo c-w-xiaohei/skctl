@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Effect } from "effect";
 import {
   BoxRenderable,
   ScrollBoxRenderable,
@@ -21,6 +22,7 @@ import {
   parsedEnter,
   parsedEscape,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 test("Reader discovery facts stay inline and the exposure action returns to the same Skill", async () => {
   const base = readerProjection();
   const effective = base.effective;
@@ -86,11 +88,13 @@ test("Reader discovery facts stay inline and the exposure action returns to the 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: async () => {
-            contentReads++;
-            return readerContent;
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              contentReads++;
+              return Effect.succeed(readerContent);
+            }),
         })}
         exit={() => {}}
       />

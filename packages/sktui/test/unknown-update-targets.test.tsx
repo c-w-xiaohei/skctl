@@ -1,15 +1,24 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
-import { SkctlError, type WorkspaceView } from "@skctl/core";
+import {
+  ConfigInvalid,
+  ProviderUnavailable,
+  WriteFailed,
+  type OperationResult,
+  type UpdateRequest,
+  type WorkspaceView,
+} from "@skctl/core";
 import { SelectRenderable, TextRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { ButtonRenderable } from "@tuiparts/core/button";
+import { Effect } from "effect";
 import { createRoot, createSignal } from "solid-js";
 import { CommandPalette } from "../src/command-palette";
 import { createCommandRegistry } from "../src/commands";
 import { createFocusRegistry } from "../src/focus";
-import { createTuiSession } from "../src/session";
+import { createTuiSession, type TuiCore } from "../src/session";
 import { createOperationState } from "../src/operation-state";
+import { testCoreRuntime } from "./test-core-runtime";
 import { updateFeedback } from "../src/updates/feedback";
 import { SourceUpdatesPage, UpdatesPage } from "../src/updates/page";
 import type { UpdateAddress } from "../src/updates/scope";
@@ -22,6 +31,7 @@ const second = { source, path: "guides/bravo" };
 const other = { source: "other", path: "guides/alpha" };
 const key = (address: UpdateAddress) => `${address.source}\0${address.path}`;
 type Setup = Awaited<ReturnType<typeof testRender>>;
+const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
 function fixture(
   paths = [first.path, second.path],
   failure: "unknown" | "check" | "metadata" | "ownership" = "unknown",
@@ -44,56 +54,73 @@ function fixture(
       })),
     };
     const checks: string[] = [];
-    const updates: Parameters<typeof import("@skctl/core").updateSkills>[1][] = [];
+    const updates: UpdateRequest[] = [];
+    const host = testCoreRuntime();
     const controller = createTuiSession(
       directSourceCore(projection, {
-        getWorkspace: async () => ({
-          value:
-            failure === "ownership"
-              ? {
-                  ...projection,
-                  installedSkills: projection.installedSkills.map((skill, index) =>
-                    index
-                      ? skill
-                      : { ...skill, owner: { ...skill.owner, health: "drifted" as const } },
-                  ),
-                }
-              : projection,
-          diagnostics: [],
-        }),
-        checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-          checks.push(source);
-          if (failure === "check") throw new Error("Source unavailable");
-          return {
-            value: {
-              source,
-              kind: "github",
-              exactRevision: "a".repeat(40),
-              baseline: "checked-baseline",
-              changed: paths.map((path) => ({ path, name: "Guide", description: "Changed" })),
-              unchanged: [],
-              removed: [],
-              added: [],
+        getWorkspace: () =>
+          Effect.succeed(
+            result(
+              failure === "ownership"
+                ? {
+                    ...projection,
+                    installedSkills: projection.installedSkills.map((skill, index) =>
+                      index
+                        ? skill
+                        : { ...skill, owner: { ...skill.owner, health: "drifted" as const } },
+                    ),
+                  }
+                : projection,
+            ),
+          ),
+        checkUpdate: ({ source }) =>
+          Effect.suspend(() => {
+            checks.push(source);
+            if (failure === "check")
+              return Effect.fail(new ProviderUnavailable({ message: "Source unavailable" }));
+            return Effect.succeed(
+              result({
+                source,
+                kind: "github" as const,
+                exactRevision: "a".repeat(40),
+                baseline: "checked-baseline",
+                changed: paths.map((path) => ({ path, name: "Guide", description: "Changed" })),
+                unchanged: [],
+                removed: [],
+                added: [],
+              }),
+            );
+          }),
+        updateSkills: (request) =>
+          Effect.suspend(
+            (): Effect.Effect<
+              OperationResult<undefined>,
+              Effect.Error<ReturnType<TuiCore["updateSkills"]>>
+            > => {
+              updates.push(request);
+              if (failure === "metadata")
+                // Core attaches the UPDATE_NOT_APPLIED evidence on ConfigInvalid.
+                return Effect.fail(
+                  new ConfigInvalid({
+                    message: "Invalid SKILL.md",
+                    diagnostics: [
+                      {
+                        code: "UPDATE_NOT_APPLIED",
+                        severity: "warning",
+                        message: "Rejected before publication",
+                        subject: { kind: "installed-skill", address: { source, path: paths[0]! } },
+                      },
+                    ],
+                  }),
+                );
+              return Effect.fail(new WriteFailed({ message: "Publication receipt unavailable" }));
             },
-            diagnostics: [],
-          };
-        },
-        updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-          updates.push(request);
-          if (failure === "metadata")
-            throw new SkctlError("INVALID_ARGUMENT", "Invalid SKILL.md", [
-              {
-                code: "UPDATE_NOT_APPLIED",
-                severity: "warning",
-                message: "Rejected before publication",
-                subject: { kind: "installed-skill", address: { source, path: paths[0]! } },
-              },
-            ]);
-          throw new Error("Publication receipt unavailable");
-        },
+          ),
       }),
       createOperationState(),
       testProjection().projection.outcomes,
+      host.boundary,
+      host.environment,
     );
     const state = controller.selectUpdatesScope({ kind: "workspace" }, projection)!;
     return {
@@ -195,6 +222,7 @@ async function mountPage(
   const [query, setQuery] = createSignal("");
   const [filter, setFilter] = createSignal<"all" | "updates">("all");
   const common = {
+    boundary: testCoreRuntime().boundary,
     state: data.state,
     skills: data.skills,
     run: options.run ?? data.controller.updateRun,

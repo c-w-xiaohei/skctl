@@ -1,95 +1,102 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import { skillAddressSchema } from "../source/schema";
 import { skillProvenanceSchema } from "../source/domain.schema";
 import { nameSegmentSchema } from "../collection/schema";
 
-export const skillMetadataSchema = v.object({
-  name: v.pipe(
-    v.string(),
-    v.trim(),
-    v.minLength(1, "SKILL.md name must be a non-empty string"),
-    nameSegmentSchema,
-  ),
-  description: v.pipe(
-    v.string(),
-    v.trim(),
-    v.minLength(1, "SKILL.md description must be a non-empty string"),
+export const skillMetadataSchema = Schema.Struct({
+  name: Schema.Trim.check(
+    Schema.isMinLength(1, { message: "SKILL.md name must be a non-empty string" }),
+  ).pipe(Schema.decodeTo(nameSegmentSchema)),
+  description: Schema.Trim.check(
+    Schema.isMinLength(1, { message: "SKILL.md description must be a non-empty string" }),
   ),
 });
-export const resourcePathSchema = v.pipe(
-  v.string(),
-  v.minLength(1),
-  v.check(
+
+export const resourcePathSchema = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.makeFilter(
     (value) =>
       !value.includes("\\") &&
       !value.includes("\0") &&
       !value.startsWith("/") &&
       !value.split("/").some((part) => !part || part === "." || part === ".."),
-    "Invalid resource path",
+    { message: "Invalid resource path" },
   ),
 );
-export const loadSkillRequestSchema = v.object({ selector: v.string() });
-export const readResourceRequestSchema = v.object({
-  ...loadSkillRequestSchema.entries,
+export const loadSkillRequestSchema = Schema.Struct({ selector: Schema.String });
+export const readResourceRequestSchema = Schema.Struct({
+  ...loadSkillRequestSchema.fields,
   path: resourcePathSchema,
 });
-export const downloadResourceRequestSchema = v.object({
-  ...readResourceRequestSchema.entries,
-  output: v.string(),
-  force: v.boolean(),
+export const downloadResourceRequestSchema = Schema.Struct({
+  ...readResourceRequestSchema.fields,
+  output: Schema.String,
+  force: Schema.Boolean,
 });
-export const runSkillRequestSchema = v.object({
-  ...loadSkillRequestSchema.entries,
-  argv: v.pipe(v.tupleWithRest([v.string()], v.string()), v.readonly()),
+export const runSkillRequestSchema = Schema.Struct({
+  ...loadSkillRequestSchema.fields,
+  argv: Schema.TupleWithRest(Schema.Tuple([Schema.String]), [Schema.String]),
 });
-export const loadedSkillSchema = v.object({
-  ...loadSkillRequestSchema.entries,
-  ...skillMetadataSchema.entries,
-  path: v.literal("SKILL.md"),
-  text: v.string(),
+export const loadedSkillSchema = Schema.Struct({
+  ...loadSkillRequestSchema.fields,
+  ...skillMetadataSchema.fields,
+  path: Schema.Literal("SKILL.md"),
+  text: Schema.String,
   provenance: skillProvenanceSchema,
 });
-export const resourceDescriptorSchema = v.object({
-  path: v.string(),
-  kind: v.picklist(["file", "symlink", "gitlink", "directory"]),
-  size: v.optional(v.number()),
-  executable: v.optional(v.boolean()),
-  gitlinkCommit: v.optional(v.string()),
+export const resourceDescriptorSchema = Schema.Struct({
+  path: Schema.String,
+  kind: Schema.Literals(["file", "symlink", "gitlink", "directory"]),
+  size: Schema.optionalKey(Schema.Number),
+  executable: Schema.optionalKey(Schema.Boolean),
+  gitlinkCommit: Schema.optionalKey(Schema.String),
 });
-export const readResourceResultSchema = v.object({
-  ...readResourceRequestSchema.entries,
-  text: v.string(),
+export const readResourceResultSchema = Schema.Struct({
+  ...readResourceRequestSchema.fields,
+  text: Schema.String,
   provenance: skillProvenanceSchema,
 });
-export const downloadResourceResultSchema = v.object({
-  ...readResourceRequestSchema.entries,
-  output: v.string(),
-  bytesWritten: v.number(),
+export const downloadResourceResultSchema = Schema.Struct({
+  ...readResourceRequestSchema.fields,
+  output: Schema.String,
+  bytesWritten: Schema.Number,
   provenance: skillProvenanceSchema,
 });
-export const runSkillResultSchema = v.object({
-  ...loadSkillRequestSchema.entries,
-  exitCode: v.nullable(v.number()),
-  signal: v.nullable(v.string()),
-  cancelled: v.boolean(),
+export const runSkillResultSchema = Schema.Struct({
+  ...loadSkillRequestSchema.fields,
+  exitCode: Schema.NullOr(Schema.Number),
+  signal: Schema.NullOr(Schema.String),
+  cancelled: Schema.Boolean,
 });
-export const loadedInstalledSkillSchema = v.object({
-  ...skillMetadataSchema.entries,
+export const loadedInstalledSkillSchema = Schema.Struct({
+  ...skillMetadataSchema.fields,
   address: skillAddressSchema,
-  rawText: v.string(),
-  markdownText: v.string(),
+  rawText: Schema.String,
+  markdownText: Schema.String,
 });
-export const installedResourceResultSchema = v.variant("kind", [
-  v.object({
-    kind: v.literal("text"),
-    path: v.string(),
-    text: v.string(),
-    format: v.picklist(["markdown", "text"]),
+export const installedResourceResultSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("text"),
+    path: Schema.String,
+    text: Schema.String,
+    format: Schema.Literals(["markdown", "text"]),
   }),
-  v.object({
-    kind: v.literal("not-text"),
-    path: v.string(),
-    reason: v.picklist(["binary", "too-large", "unsupported"]),
+  Schema.Struct({
+    kind: Schema.Literal("not-text"),
+    path: Schema.String,
+    reason: Schema.Literals(["binary", "too-large", "unsupported"]),
     metadata: resourceDescriptorSchema,
   }),
 ]);
+
+export type LoadSkillRequest = typeof loadSkillRequestSchema.Type;
+export type ReadResourceRequest = typeof readResourceRequestSchema.Type;
+export type DownloadResourceRequest = typeof downloadResourceRequestSchema.Type;
+export type RunSkillRequest = typeof runSkillRequestSchema.Type;
+export type LoadedSkill = typeof loadedSkillSchema.Type;
+export type ResourceDescriptor = typeof resourceDescriptorSchema.Type;
+export type ReadResourceResult = typeof readResourceResultSchema.Type;
+export type DownloadResourceResult = typeof downloadResourceResultSchema.Type;
+export type RunSkillResult = typeof runSkillResultSchema.Type;
+export type LoadedInstalledSkill = typeof loadedInstalledSkillSchema.Type;
+export type InstalledResourceResult = typeof installedResourceResultSchema.Type;

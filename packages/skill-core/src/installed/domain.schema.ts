@@ -1,4 +1,4 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import { skillAddressSchema as address } from "../source/schema";
 import { configDeclarationOwnerSchema as owner } from "../config/schema";
 import {
@@ -12,98 +12,112 @@ import {
   sourceFileChangeSchema,
 } from "../source/domain.schema";
 
-export const uninstallImpactSchema = v.object({
-  kind: v.literal("uninstall"),
-  installed: v.pipe(v.array(address), v.readonly()),
-  directMemberships: v.pipe(v.array(owner), v.readonly()),
-  disappearingSelectors: v.pipe(v.array(membershipAffectedSchema), v.readonly()),
-  retainedSelectors: v.pipe(v.array(membershipAffectedSchema), v.readonly()),
-  blockers: v.pipe(v.array(impactBlockerSchema), v.readonly()),
-  allowed: v.boolean(),
+export const uninstallImpactSchema = Schema.Struct({
+  kind: Schema.Literal("uninstall"),
+  installed: Schema.Array(address),
+  directMemberships: Schema.Array(owner),
+  disappearingSelectors: Schema.Array(membershipAffectedSchema),
+  retainedSelectors: Schema.Array(membershipAffectedSchema),
+  blockers: Schema.Array(impactBlockerSchema),
+  allowed: Schema.Boolean,
 });
-export const rebindImpactSchema = v.object({
-  ...identityWorkspaceSchema.entries,
-  kind: v.literal("rebind"),
+export const rebindImpactSchema = Schema.Struct({
+  ...identityWorkspaceSchema.fields,
+  kind: Schema.Literal("rebind"),
   address,
-  owner: v.string(),
-  ownerPath: v.string(),
-  proof: v.picklist(["proven", "distinct", "unprovable"]),
-  identity: v.optional(
-    v.variant("kind", [
-      v.object({
-        kind: v.literal("local"),
-        canonicalOrigin: v.string(),
-        originRelativeSkillRoot: v.string(),
-        localRoot: v.string(),
+  owner: Schema.String,
+  ownerPath: Schema.String,
+  proof: Schema.Literals(["proven", "distinct", "unprovable"]),
+  identity: Schema.optionalKey(
+    Schema.Union([
+      Schema.Struct({
+        kind: Schema.Literal("local"),
+        canonicalOrigin: Schema.String,
+        originRelativeSkillRoot: Schema.String,
+        localRoot: Schema.String,
       }),
-      v.object({
-        kind: v.literal("remote"),
-        canonicalOrigin: v.string(),
-        originRelativeSkillRoot: v.string(),
+      Schema.Struct({
+        kind: Schema.Literal("remote"),
+        canonicalOrigin: Schema.String,
+        originRelativeSkillRoot: Schema.String,
       }),
     ]),
   ),
-  directMemberships: v.pipe(
-    v.array(
-      v.object({
-        collection: v.string(),
-        name: v.string(),
-        owner,
-        before: address,
-        after: address,
-      }),
-    ),
-    v.readonly(),
+  directMemberships: Schema.Array(
+    Schema.Struct({
+      collection: Schema.String,
+      name: Schema.String,
+      owner,
+      before: address,
+      after: address,
+    }),
   ),
-  blockers: v.pipe(
-    v.array(v.object({ reason: v.picklist(["immutable", "collision"]), owner: v.optional(owner) })),
-    v.readonly(),
+  blockers: Schema.Array(
+    Schema.Struct({
+      reason: Schema.Literals(["immutable", "collision"]),
+      owner: Schema.optionalKey(owner),
+    }),
   ),
-  allowed: v.boolean(),
+  allowed: Schema.Boolean,
 });
-const candidates = v.pipe(v.array(discoveredSkillCandidateSchema), v.readonly());
-export const updateObservationSchema = v.object({
-  source: v.string(),
-  kind: sourceBindingViewSchema.entries.kind,
-  baseline: v.string(),
-  exactRevision: v.optional(v.string()),
-  observedAt: v.optional(v.number()),
-  refreshError: v.optional(v.string()),
+const candidates = Schema.Array(discoveredSkillCandidateSchema);
+export const updateObservationSchema = Schema.Struct({
+  source: Schema.String,
+  kind: sourceBindingViewSchema.fields.kind,
+  baseline: Schema.String,
+  exactRevision: Schema.optionalKey(Schema.String),
+  observedAt: Schema.optionalKey(Schema.Number),
+  refreshError: Schema.optionalKey(Schema.String),
   changed: candidates,
   added: candidates,
   removed: candidates,
   unchanged: candidates,
 });
-export const updatePreviewSchema = v.variant("status", [
-  v.object({ address, status: v.literal("unavailable"), reason: v.literal("local-live-content") }),
-  v.object({
+export const updatePreviewSchema = Schema.Union([
+  Schema.Struct({
     address,
-    status: v.literal("ready"),
-    installedRevision: v.optional(v.string()),
-    targetRevision: v.string(),
-    removed: v.boolean(),
-    files: v.pipe(v.array(sourceFileChangeSchema), v.readonly()),
+    status: Schema.Literal("unavailable"),
+    reason: Schema.Literal("local-live-content"),
+  }),
+  Schema.Struct({
+    address,
+    status: Schema.Literal("ready"),
+    installedRevision: Schema.optionalKey(Schema.String),
+    targetRevision: Schema.String,
+    removed: Schema.Boolean,
+    files: Schema.Array(sourceFileChangeSchema),
   }),
 ]);
-export const rebindRequestSchema = v.object({
-  ...address.entries,
-  owner: v.string(),
-  ownerPath: v.optional(v.string()),
+export const rebindRequestSchema = Schema.Struct({
+  ...address.fields,
+  owner: Schema.String,
+  ownerPath: Schema.optional(Schema.String),
 });
-export const reviewedRebindRequestSchema = v.object({
-  ...rebindRequestSchema.entries,
+export const reviewedRebindRequestSchema = Schema.Struct({
+  ...rebindRequestSchema.fields,
   reviewedImpact: rebindImpactSchema,
 });
-export const installedSelectionSchema = v.object({
-  source: v.string(),
-  paths: v.pipe(v.array(v.string()), v.readonly()),
+export const installedSelectionSchema = Schema.Struct({
+  source: Schema.String,
+  paths: Schema.Array(Schema.String),
 });
-export const installRequestSchema = v.object({
-  ...installedSelectionSchema.entries,
-  exactRevision: v.optional(v.string()),
+export const installRequestSchema = Schema.Struct({
+  ...installedSelectionSchema.fields,
+  exactRevision: Schema.optional(Schema.String),
 });
-export const updateRequestSchema = v.object({
-  ...installRequestSchema.entries,
-  remove: v.optional(installedSelectionSchema.entries.paths),
-  expectedBaseline: v.optional(v.string()),
+export const updateRequestSchema = Schema.Struct({
+  ...installRequestSchema.fields,
+  remove: Schema.optional(installedSelectionSchema.fields.paths),
+  expectedBaseline: Schema.optional(Schema.String),
 });
+
+export type UninstallImpact = typeof uninstallImpactSchema.Type;
+export type RebindImpact = typeof rebindImpactSchema.Type;
+export type UpdateObservation = typeof updateObservationSchema.Type;
+export type UpdateFileChange = typeof sourceFileChangeSchema.Type;
+export type UpdatePreview = typeof updatePreviewSchema.Type;
+export type RebindRequest = typeof rebindRequestSchema.Type;
+export type ReviewedRebindRequest = typeof reviewedRebindRequestSchema.Type;
+export type InstalledSelection = typeof installedSelectionSchema.Type;
+export type InstallRequest = typeof installRequestSchema.Type;
+export type UpdateRequest = typeof updateRequestSchema.Type;

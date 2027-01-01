@@ -22,6 +22,8 @@ import {
   parsedEnter,
   parsedEscape,
 } from "./reader-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 const owner = { level: "project" as const, file: "/project.jsonc", pointer: "/collections/root" };
 function projection() {
   const base = readerProjection();
@@ -91,7 +93,7 @@ async function choosePaletteAction(setup: Setup, choices: SelectRenderable, id: 
 }
 test("populated Agent access offers catalog selection and Agent connections directly", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection())} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -116,11 +118,13 @@ test("RENDER Agent access Reference full text is adjacent and scrollable; global
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          loadInstalledSkill: async () => {
-            contentLoads++;
-            throw new Error("Agent access browsing must not read SKILL.md");
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              contentLoads++;
+              return Effect.die(new Error("Agent access browsing must not read SKILL.md"));
+            }),
         })}
         exit={() => {}}
       />
@@ -177,11 +181,13 @@ test("Agent Reference Enter enters its preview and Open Collection follows its e
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          loadInstalledSkill: async () => {
-            contentLoads++;
-            throw new Error("Agent access browsing must not read SKILL.md");
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              contentLoads++;
+              return Effect.die(new Error("Agent access browsing must not read SKILL.md"));
+            }),
         })}
         exit={() => {}}
       />
@@ -237,11 +243,13 @@ test("RENDER Collection instructions follow the selected target and remain reada
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(snapshot, {
-          loadInstalledSkill: async () => {
-            contentLoads++;
-            throw new Error("Collection previews must not load member instructions");
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              contentLoads++;
+              return Effect.die(new Error("Collection previews must not load member instructions"));
+            }),
         })}
         exit={() => {}}
       />
@@ -287,52 +295,54 @@ test("RENDER Collection instructions follow the selected target and remain reada
 test("RENDER Agent access Reader Update submits only its current Skill despite other changed Source paths", async () => {
   let snapshot = skillProjection();
   const revision = "d".repeat(40);
-  const updates: Parameters<TuiCore["updateSkills"]>[1][] = [];
+  const updates: Parameters<TuiCore["updateSkills"]>[0][] = [];
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(snapshot, {
-          getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => ({
-            address,
-            name: address.path,
-            description: "",
-            rawText: `Body ${address.path}`,
-            markdownText: `# ${address.path}\n\nBody ${address.path}`,
-          }),
-          getUpdateBaseline: async () => ({ value: "agent-reader-baseline", diagnostics: [] }),
-          checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-            value: {
-              source,
-              kind: "github",
-              exactRevision: revision,
-              baseline: "agent-reader-baseline",
-              changed: snapshot.installedSkills.map((skill) => ({
-                path: skill.address.path,
-                name: skill.name,
-                description: "",
-              })),
-              unchanged: [],
-              removed: [],
-              added: [],
-            },
-            diagnostics: [],
-          }),
-          updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            updates.push(request);
-            snapshot = {
-              ...snapshot,
-              installedSkills: snapshot.installedSkills.map((skill) =>
-                request.paths.includes(skill.address.path)
-                  ? { ...skill, owner: { ...skill.owner, relevantRemoteRevision: revision } }
-                  : skill,
-              ),
-            };
-            return { value: undefined, diagnostics: [] };
-          },
+          getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed({
+              address,
+              name: address.path,
+              description: "",
+              rawText: `Body ${address.path}`,
+              markdownText: `# ${address.path}\n\nBody ${address.path}`,
+            }),
+          getUpdateBaseline: () =>
+            Effect.succeed({ value: "agent-reader-baseline", diagnostics: [] }),
+          checkUpdate: ({ source }) =>
+            Effect.succeed({
+              value: {
+                source,
+                kind: "github",
+                exactRevision: revision,
+                baseline: "agent-reader-baseline",
+                changed: snapshot.installedSkills.map((skill) => ({
+                  path: skill.address.path,
+                  name: skill.name,
+                  description: "",
+                })),
+                unchanged: [],
+                removed: [],
+                added: [],
+              },
+              diagnostics: [],
+            }),
+          updateSkills: (request) =>
+            Effect.suspend(() => {
+              updates.push(request);
+              snapshot = {
+                ...snapshot,
+                installedSkills: snapshot.installedSkills.map((skill) =>
+                  request.paths.includes(skill.address.path)
+                    ? { ...skill, owner: { ...skill.owner, relevantRemoteRevision: revision } }
+                    : skill,
+                ),
+              };
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -405,68 +415,68 @@ test("RENDER Agent access Reader Details targets current B while global batch Ac
     source: string;
     paths: readonly string[];
   }[] = [];
-  const batches: Parameters<TuiCore["previewMembershipBatch"]>[1][] = [];
+  const batches: Parameters<TuiCore["previewMembershipBatch"]>[0][] = [];
   let mutations = 0;
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(skillProjection(), {
-          editMembers: async () => {
-            mutations++;
-            return {
-              value: { level: "project", file: "skctl.jsonc", changed: true },
-              diagnostics: [],
-            };
-          },
-          previewMembershipBatch: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => {
-            batches.push(request);
-            return {
-              value: {
-                kind: "membership-batch",
-                collection: request.collection,
-                decision: { kind: "direct", owner },
-                additions: request.additions,
-                removals: request.removals,
-                affected: [],
-                blockers: [],
-                effectful: true,
-                allowed: true,
-              },
-              diagnostics: [],
-            };
-          },
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => ({
-            address,
-            name: address.path,
-            description: "",
-            rawText: `Body ${address.path}`,
-            markdownText: `# ${address.path}\n\nBody ${address.path}`,
-          }),
-          previewUninstall: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            previews.push(request);
-            return {
-              value: {
-                kind: "uninstall",
-                installed: request.paths.map((path) => ({ source: request.source, path })),
-                directMemberships: [],
-                disappearingSelectors: [],
-                retainedSelectors: [],
-                blockers: [],
-                allowed: true,
-              },
-              diagnostics: [],
-            };
-          },
-          uninstallSkills: async () => {
-            mutations++;
-            return { value: undefined, diagnostics: [] };
-          },
+          editMembers: () =>
+            Effect.suspend(() => {
+              mutations++;
+              return Effect.succeed({
+                value: { level: "project", file: "skctl.jsonc", changed: true },
+                diagnostics: [],
+              });
+            }),
+          previewMembershipBatch: (request) =>
+            Effect.suspend(() => {
+              batches.push(request);
+              return Effect.succeed({
+                value: {
+                  kind: "membership-batch",
+                  collection: request.collection,
+                  decision: { kind: "direct", owner },
+                  additions: request.additions,
+                  removals: request.removals,
+                  affected: [],
+                  blockers: [],
+                  effectful: true,
+                  allowed: true,
+                },
+                diagnostics: [],
+              });
+            }),
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed({
+              address,
+              name: address.path,
+              description: "",
+              rawText: `Body ${address.path}`,
+              markdownText: `# ${address.path}\n\nBody ${address.path}`,
+            }),
+          previewUninstall: (request) =>
+            Effect.suspend(() => {
+              previews.push(request);
+              return Effect.succeed({
+                value: {
+                  kind: "uninstall",
+                  installed: request.paths.map((path) => ({ source: request.source, path })),
+                  directMemberships: [],
+                  disappearingSelectors: [],
+                  retainedSelectors: [],
+                  blockers: [],
+                  allowed: true,
+                },
+                diagnostics: [],
+              });
+            }),
+          uninstallSkills: () =>
+            Effect.suspend(() => {
+              mutations++;
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -594,7 +604,7 @@ test("RENDER Agent access Reader Details targets current B while global batch Ac
   }
 });
 test("RENDER Agent access late A content cannot replace selected B or B's Reader action target", async () => {
-  type LoadResult = Awaited<ReturnType<TuiCore["loadInstalledSkill"]>>;
+  type LoadResult = Effect.Success<ReturnType<TuiCore["loadInstalledSkill"]>>;
   let resolveFirst!: (result: LoadResult) => void;
   const first = new Promise<LoadResult>((resolve) => {
     resolveFirst = resolve;
@@ -603,30 +613,30 @@ test("RENDER Agent access late A content cannot replace selected B or B's Reader
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(skillProjection(), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => {
-            reads.push(address.path);
-            if (address.path === "guide") {
-              if (reads.filter((path) => path === "guide").length === 1) return first;
-              return {
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              reads.push(address.path);
+              if (address.path === "guide") {
+                if (reads.filter((path) => path === "guide").length === 1)
+                  return Effect.promise(() => first);
+                return Effect.succeed({
+                  address,
+                  name: address.path,
+                  description: "",
+                  rawText: "Fresh A instructions",
+                  markdownText: "# A\n\nFresh A instructions",
+                });
+              }
+              return Effect.succeed({
                 address,
                 name: address.path,
                 description: "",
-                rawText: "Fresh A instructions",
-                markdownText: "# A\n\nFresh A instructions",
-              };
-            }
-            return {
-              address,
-              name: address.path,
-              description: "",
-              rawText: "Current B instructions",
-              markdownText: "# B\n\nCurrent B instructions",
-            };
-          },
+                rawText: "Current B instructions",
+                markdownText: "# B\n\nCurrent B instructions",
+              });
+            }),
         })}
         exit={() => {}}
       />

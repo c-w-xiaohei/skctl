@@ -3,6 +3,7 @@ import type { testRender } from "@opentui/solid";
 import {
   CodeRenderable,
   SelectRenderable,
+  TextBufferRenderable,
   type BaseRenderable,
   type Renderable,
 } from "@opentui/core";
@@ -136,27 +137,38 @@ export async function waitForReaderBody(setup: ReaderSetup, text: string, visibl
     node,
     ...node.getChildren().flatMap(descendants),
   ];
-  await setup.waitFor(() =>
-    descendants(setup.renderer.root).some(
-      (node) => node instanceof CodeRenderable && node.plainText.includes(text),
-    ),
+  // 0.9 renders prose as TextRenderable and fenced code as CodeRenderable;
+  // both extend the public TextBufferRenderable, so matching it covers every
+  // body text node.
+  await setup.waitFor(
+    () =>
+      descendants(setup.renderer.root).some(
+        (node) => node instanceof TextBufferRenderable && node.plainText.includes(text),
+      ),
+    { maxPasses: 200 },
   );
   for (const node of descendants(setup.renderer.root))
     if (node instanceof CodeRenderable) await node.highlightingDone;
+  // Painting the tree content is a separate native frame step; force one
+  // render after readiness before settling, or an idle renderer never paints it.
+  await setup.renderOnce();
   await setup.flush();
   if (visible) {
     if (!setup.captureCharFrame().includes(text))
       console.error(
         "Reader native body geometry",
         descendants(setup.renderer.root)
-          .filter((node): node is CodeRenderable => node instanceof CodeRenderable)
-          .map((node) => ({
-            id: node.id,
-            width: node.width,
-            height: node.height,
-            y: node.screenY,
-            text: node.plainText,
-          })),
+          .filter((node) => node instanceof CodeRenderable)
+          .map((node) => {
+            const code = node as CodeRenderable;
+            return {
+              id: code.id,
+              width: code.width,
+              height: code.height,
+              y: code.screenY,
+              text: code.plainText,
+            };
+          }),
       );
     expect(setup.captureCharFrame()).toContain(text);
   }

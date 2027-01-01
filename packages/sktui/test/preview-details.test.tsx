@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { ScrollBoxRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
+import { testCoreRuntime } from "./test-core-runtime";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection, sourceFilteredReaderProjection } from "./installed-reader.fixture";
 import { openMainPage } from "./main-page-controls";
@@ -32,20 +34,19 @@ test("All Skills selection keeps a persistent Reader, loads its exact address, a
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async (
-              _environment: import("@skctl/core").CoreOptions,
-              { address },
-            ) => {
-              reads.push(`${address.source}/${address.path}`);
-              return {
-                address,
-                name: address.path,
-                description: "Loaded from the selected address",
-                rawText: `Body ${address.path}`,
-                markdownText: `# ${address.path}\n\nBody ${address.path}`,
-              };
-            },
+            loadInstalledSkill: ({ address }) =>
+              Effect.suspend(() => {
+                reads.push(`${address.source}/${address.path}`);
+                return Effect.succeed({
+                  address,
+                  name: address.path,
+                  description: "Loaded from the selected address",
+                  rawText: `Body ${address.path}`,
+                  markdownText: `# ${address.path}\n\nBody ${address.path}`,
+                });
+              }),
           })}
           exit={() => {}}
         />
@@ -91,7 +92,7 @@ test("Installation details disclose the exact address and keep update commands r
     ],
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 16 },
   );
   try {
@@ -114,7 +115,9 @@ test("Installation details disclose the exact address and keep update commands r
 });
 test("compact Skills defaults to installed inventory and Agent catalog remains separately reachable", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 16 },
   );
   try {
@@ -128,7 +131,9 @@ test("compact Skills defaults to installed inventory and Agent catalog remains s
 });
 test("Source details disclose management actions and provenance only on request", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 24 },
   );
   try {
@@ -149,7 +154,9 @@ test("Source details disclose management actions and provenance only on request"
 });
 test("Source action/detail disclosures return to the originating Skill relationship", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 30 },
   );
   try {
@@ -171,7 +178,7 @@ test("Source action/detail disclosures return to the originating Skill relations
 test("Source installed-Skills handoff keeps its source filter and Back returns to that source", async () => {
   const projection = sourceFilteredReaderProjection();
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {

@@ -13,8 +13,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
+import { Effect } from "effect";
+import { ProviderUnavailable, type OperationResult } from "@skctl/core";
+import { testCoreRuntime } from "./test-core-runtime";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEscape } from "./reader-test-controls";
+const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
+
 const revision = "e".repeat(40);
 type Setup = Awaited<ReturnType<typeof testRender>>;
 function projection(sourceCount: number, skillCount = 1) {
@@ -58,7 +63,10 @@ async function renderApp(
   let setup: Setup | undefined;
   return {
     async mount() {
-      setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+      setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+        width,
+        height,
+      });
       await setup.waitFor(() => reads.length === 1);
       await openMainPage(setup, "updates");
       return setup;
@@ -84,28 +92,30 @@ test.each([
     const fixture = projection(12);
     const mounted = await renderApp(
       directSourceCore(fixture, {
-        getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-        checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-          calls.push(source);
-          if (source === "source-12") throw new Error(failure);
-          return {
-            value: {
-              source,
-              kind: "github",
-              baseline: "baseline:test",
-              exactRevision: revision,
-              changed: [],
-              removed: [],
-              added: [],
-              unchanged: [{ path: "skill-0", name: "Skill 0", description: "Installed Skill 0" }],
-            },
-            diagnostics: [],
-          };
-        },
-        loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-          reads.push(request);
-          throw new Error("The update table must not read Skill content");
-        },
+        getUpdateBaseline: () => Effect.succeed(result("baseline:test")),
+        checkUpdate: ({ source }) =>
+          Effect.suspend(() => {
+            calls.push(source);
+            if (source === "source-12")
+              return Effect.fail(new ProviderUnavailable({ message: failure }));
+            return Effect.succeed(
+              result({
+                source,
+                kind: "github" as const,
+                baseline: "baseline:test",
+                exactRevision: revision,
+                changed: [],
+                removed: [],
+                added: [],
+                unchanged: [{ path: "skill-0", name: "Skill 0", description: "Installed Skill 0" }],
+              }),
+            );
+          }),
+        loadInstalledSkill: (request) =>
+          Effect.suspend(() => {
+            reads.push(request);
+            return Effect.die(new Error("The update table must not read Skill content"));
+          }),
       }),
       width,
       height,
@@ -186,35 +196,37 @@ test("RENDER App Source table submits one selected Skill once at the checked exa
   const fixture = projection(1, 120);
   const mounted = await renderApp(
     directSourceCore(fixture, {
-      getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-      checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-        checks.push(source);
-        return {
-          value: {
-            source,
-            kind: "github",
-            baseline: "baseline:test",
-            exactRevision: revision,
-            changed: fixture.installedSkills.map((skill) => ({
-              path: skill.address.path,
-              name: skill.name,
-              description: skill.description,
-            })),
-            removed: [],
-            added: [],
-            unchanged: [],
-          },
-          diagnostics: [],
-        };
-      },
-      updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        requests.push(request);
-        return { value: undefined, diagnostics: [] };
-      },
-      loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-        reads.push(request);
-        throw new Error("Table navigation and submit must not read Skill content");
-      },
+      getUpdateBaseline: () => Effect.succeed(result("baseline:test")),
+      checkUpdate: ({ source }) =>
+        Effect.suspend(() => {
+          checks.push(source);
+          return Effect.succeed(
+            result({
+              source,
+              kind: "github" as const,
+              baseline: "baseline:test",
+              exactRevision: revision,
+              changed: fixture.installedSkills.map((skill) => ({
+                path: skill.address.path,
+                name: skill.name,
+                description: skill.description,
+              })),
+              removed: [],
+              added: [],
+              unchanged: [],
+            }),
+          );
+        }),
+      updateSkills: (request) =>
+        Effect.suspend(() => {
+          requests.push(request);
+          return Effect.succeed(result(undefined));
+        }),
+      loadInstalledSkill: (request) =>
+        Effect.suspend(() => {
+          reads.push(request);
+          return Effect.die(new Error("Table navigation and submit must not read Skill content"));
+        }),
     }),
     80,
     24,

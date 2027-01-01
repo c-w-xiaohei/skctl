@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 import { testRender } from "@opentui/solid";
 import type { MutationRequest, IntegrationTarget } from "@skctl/integrations";
 import { App } from "../src/app";
@@ -8,6 +10,7 @@ import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
 import { mkdir, writeFile } from "node:fs/promises";
+import { ConfigInvalid } from "@skctl/core";
 
 test.each([
   [100, 24],
@@ -54,6 +57,7 @@ test.each([
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime({ cwd: "/project" })}
           core={directSourceCore(readerProjection())}
           integrations={integrations}
           environment={{ cwd: "/project" }}
@@ -154,13 +158,18 @@ for (const brokenWorkspace of [false, true]) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime({ cwd: "/project" })}
           core={{
             ...core,
-            getWorkspace: async (...args) => {
-              reads++;
-              if (brokenWorkspace) throw new Error("Fixture workspace is unavailable");
-              return core.getWorkspace(...args);
-            },
+            getWorkspace: () =>
+              Effect.suspend(() => {
+                reads++;
+                if (brokenWorkspace)
+                  return Effect.fail(
+                    new ConfigInvalid({ message: "Fixture workspace is unavailable" }),
+                  );
+                return core.getWorkspace();
+              }),
           }}
           environment={{ cwd: "/project" }}
           integrations={integrations}
@@ -245,6 +254,7 @@ test.each(["enter", "tab"])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime({ cwd: "/project" })}
           core={directSourceCore(readerProjection())}
           integrations={integrations}
           environment={{ cwd: "/project" }}

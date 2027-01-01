@@ -6,6 +6,8 @@ import { join } from "node:path";
 import * as service from "../../src/source/service";
 import { networkFixture } from "../provider/network-fixture";
 import { command } from "../provider/network-fixture";
+import { failure, run, runExit } from "../effect-kit";
+import { Effect, Exit } from "effect";
 afterEach(() => {
   mock.restore();
   delete process.env.SKCTL_SOURCE_CACHE_DIR;
@@ -38,22 +40,28 @@ test("W3 actual management Git acquisition uses frozen user proxy through instal
     await writeFile(user, JSON.stringify({ network: { proxy: fixture.proxyUrl } }));
     await writeFile(join(fixture.root, "skctl.jsonc"), "{}\n");
     const core = { cwd: fixture.root, userConfigPath: user };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
+      }),
+      core,
+    );
     const prepare = service.withPreparedSkills;
-    const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(function <T>(
+    const acquisition = spyOn(service, "withPreparedSkills").mockImplementation(function <A, E, R>(
       context: service.SourceContext,
       paths: readonly string[],
       revision: string | undefined,
-      operation: (skills: readonly service.PreparedSkill[]) => Promise<T>,
-    ): Promise<T> {
+      operation: (skills: readonly service.PreparedSkill[]) => Effect.Effect<A, E, R>,
+    ) {
       writeFileSync(user, "{}\n");
       return prepare(context, paths, revision, operation);
     });
-    await api.installSkills(core, { source: "remote", paths: [""], exactRevision: fixture.commit });
+    await run(
+      api.installSkills({ source: "remote", paths: [""], exactRevision: fixture.commit }),
+      core,
+    );
     expect(fixture.routes.length).toBeGreaterThan(0);
     expect(fixture.direct).toBe(0);
     const state = JSON.parse(await readFile(join(fixture.root, "state", "state.json"), "utf8"));
@@ -61,10 +69,12 @@ test("W3 actual management Git acquisition uses frozen user proxy through instal
     acquisition.mockRestore();
     await writeFile(user, JSON.stringify({ network: { proxy: fixture.proxyUrl } }));
     const before = fixture.routes.length;
-    expect((await api.checkUpdate(core, { source: "remote" })).value.unchanged).toHaveLength(1);
+    expect((await run(api.checkUpdate({ source: "remote" }), core)).value.unchanged).toHaveLength(
+      1,
+    );
     expect(fixture.routes.length).toBeGreaterThan(before);
     await writeFile(user, JSON.stringify({ network: { proxy: fixture.proxyUrl } }));
-    expect((await api.discoverSkills(core, { source: "remote" })).value.exactRevision).toBe(
+    expect((await run(api.discoverSkills({ source: "remote" }), core)).value.exactRevision).toBe(
       fixture.commit,
     );
     const work = join(fixture.root, "work");
@@ -77,7 +87,7 @@ test("W3 actual management Git acquisition uses frozen user proxy through instal
       await command(work, ["/usr/bin/git", ...args]);
     const revision = await command(work, ["/usr/bin/git", "rev-parse", "HEAD"]);
     await writeFile(user, JSON.stringify({ network: { proxy: fixture.proxyUrl } }));
-    await api.updateSkills(core, { source: "remote", paths: [""], exactRevision: revision });
+    await run(api.updateSkills({ source: "remote", paths: [""], exactRevision: revision }), core);
     expect(
       JSON.parse(await readFile(join(fixture.root, "state", "state.json"), "utf8")).installed[0],
     ).toMatchObject({ name: "network", adoptedRevision: revision });
@@ -108,15 +118,23 @@ test("W3 invalid user network and user read errors fail before provider acquisit
         return join(fixture.root, "remote.git");
       },
     };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
+      }),
+      core,
+    );
     await writeFile(user, '{"network":{"proxy":"socks://invalid"}}');
-    await expect(
-      api.installSkills(core, { source: "remote", paths: [""], exactRevision: fixture.commit }),
-    ).rejects.toMatchObject({ code: "CONFIG_INVALID" });
+    expect(
+      failure(
+        await runExit(
+          api.installSkills({ source: "remote", paths: [""], exactRevision: fixture.commit }),
+          core,
+        ),
+      ),
+    ).toMatchObject({ code: "CONFIG_INVALID" });
     expect(opens).toBe(0);
     const blocked = join(fixture.root, "blocked");
     await mkdir(blocked);
@@ -128,7 +146,11 @@ test("W3 invalid user network and user read errors fail before provider acquisit
         cwd: fixture.root,
         userConfigPath: join(blocked, "config.jsonc"),
       };
-      await expect(api.discoverSkills(inaccessible, { source: "remote" })).rejects.toThrow();
+      const inaccessibleRead = await runExit(
+        api.discoverSkills({ source: "remote" }),
+        inaccessible,
+      );
+      expect(Exit.isFailure(inaccessibleRead)).toBe(true);
       expect(opens).toBe(0);
     } finally {
       await chmod(blocked, 0o700);
@@ -158,11 +180,14 @@ test("W3 Config observe, preview and adoption share actual user-proxy acquisitio
     await writeFile(user, JSON.stringify({ network: { proxy: fixture.proxyUrl } }));
     await writeFile(join(fixture.root, "skctl.jsonc"), "{}\n");
     const core = { cwd: fixture.root, userConfigPath: user };
-    await api.registerConfigSource(core, {
-      level: "project",
-      id: "shared",
-      binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
-    });
+    await run(
+      api.registerConfigSource({
+        level: "project",
+        id: "shared",
+        binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
+      }),
+      core,
+    );
     const read = service.readSourceConfig;
     let acquisitions = 0;
     spyOn(service, "readSourceConfig").mockImplementation((...args) => {
@@ -170,16 +195,16 @@ test("W3 Config observe, preview and adoption share actual user-proxy acquisitio
       writeFileSync(user, "{}\n");
       return read(...args);
     });
-    const observation = await api.observeConfigSource(core, { id: "shared" });
+    const observation = await run(api.observeConfigSource({ id: "shared" }), core);
     expect(observation.value.exactRevision).toBe(revision);
     await writeFile(user, JSON.stringify({ network: { proxy: fixture.proxyUrl } }));
     expect(
-      (await api.previewConfigAdoption(core, { id: "shared", exactRevision: revision })).value
+      (await run(api.previewConfigAdoption({ id: "shared", exactRevision: revision }), core)).value
         .allowed,
     ).toBe(true);
     await writeFile(user, JSON.stringify({ network: { proxy: fixture.proxyUrl } }));
     const beforeAdoption = fixture.routes.length;
-    await api.adoptConfigSource(core, { id: "shared", exactRevision: revision });
+    await run(api.adoptConfigSource({ id: "shared", exactRevision: revision }), core);
     expect(acquisitions).toBe(3);
     expect(beforeAdoption).toBe(fixture.routes.length);
     expect(fixture.direct).toBe(0);
@@ -256,16 +281,22 @@ test("W3 check deadline covers delayed ref plus acquisition, drains cancellation
       ...options,
       sourceTransport: () => join(fixture.root, "remote.git"),
     };
-    await api.registerSource(initial, {
-      level: "project",
-      id: "remote",
-      binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
-    });
-    await api.installSkills(initial, {
-      source: "remote",
-      paths: [""],
-      exactRevision: fixture.commit,
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: { kind: "git", origin: fixture.targetUrl, root: "", ref: "main" },
+      }),
+      initial,
+    );
+    await run(
+      api.installSkills({
+        source: "remote",
+        paths: [""],
+        exactRevision: fixture.commit,
+      }),
+      initial,
+    );
     const stateFile = join(fixture.root, "state", "state.json");
     const state = JSON.parse(await readFile(stateFile, "utf8"));
     for (const item of state.installed) {
@@ -282,7 +313,7 @@ test("W3 check deadline covers delayed ref plus acquisition, drains cancellation
     );
     const core = options;
     const start = Date.now();
-    const timedOut = await api.checkUpdate(core, { source: "remote" }).catch((error) => error);
+    const timedOut = failure(await runExit(api.checkUpdate({ source: "remote" }), core));
     expect(timedOut).toMatchObject({ code: "PROVIDER_TIMEOUT" });
     expect(timedOut.message).toContain("Git fetch");
     expect(Date.now() - start).toBeGreaterThan(29000);
@@ -296,9 +327,8 @@ test("W3 check deadline covers delayed ref plus acquisition, drains cancellation
     const ready = new Promise<void>((resolve) => {
       admitted = resolve;
     });
-    const pending = api.checkUpdate(core, { source: "remote" }, { signal: abort.signal }).then(
-      () => ({ code: "unexpected-success" }),
-      (error: unknown) => error,
+    const pending = runExit(api.checkUpdate({ source: "remote" }), core, abort.signal).then(
+      (exit) => (Exit.isFailure(exit) ? failure(exit) : { code: "unexpected-success" }),
     );
     const reached = await Promise.race([ready.then(() => "ready"), pending]);
     expect(reached).toBe("ready");
@@ -310,7 +340,9 @@ test("W3 check deadline covers delayed ref plus acquisition, drains cancellation
     mode = "fast";
     for (const item of state.installed) item.adoptedRevision = fixture.commit;
     await writeFile(stateFile, JSON.stringify(state));
-    expect((await api.checkUpdate(core, { source: "remote" })).value.unchanged).toHaveLength(1);
+    expect((await run(api.checkUpdate({ source: "remote" }), core)).value.unchanged).toHaveLength(
+      1,
+    );
     expect(fixture.direct).toBe(0);
   } finally {
     await proxy.stop(true);

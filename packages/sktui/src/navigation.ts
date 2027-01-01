@@ -193,7 +193,7 @@ export type NavDecision =
   | { readonly kind: "effect"; readonly effect: NavEffect }
   | null;
 
-const QUERY_INPUT_OWNERS: readonly FocusOwner[] = ["skills-query", "collections-query"];
+export const QUERY_INPUT_OWNERS: readonly FocusOwner[] = ["skills-query", "collections-query"];
 
 const CTRL_GUARD_OWNERS: readonly FocusOwner[] = [
   "input",

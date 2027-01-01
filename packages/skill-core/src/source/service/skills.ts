@@ -1,104 +1,144 @@
-import { SkctlError } from "../../shared";
+import { Effect, Result } from "effect";
+import { InvalidArgument, TextTooLarge } from "../../errors";
 import { decodeStrictText, parseSkillMetadata } from "../../content/text";
 import { parseResourcePath } from "../../content/path";
-import type { RepositoryReader } from "./remote/types";
+import type { InvalidResourcePath } from "../../content/errors";
+import type { Diagnostic } from "../../shared";
+import type { DiscoveredSkillCandidate } from "../domain.schema";
+import { ProviderIntegrityFailed } from "../errors";
+import type { RepositoryReader, RevisionError } from "./remote/types";
 import type { TreeEntry } from "isomorphic-git";
 
 export const joinSourcePath = (...parts: readonly string[]) => parts.filter(Boolean).join("/");
-export function validateSkillPaths(paths: readonly string[]) {
+
+/** Invalid member paths are caller errors; the resource-path detail stays internal. */
+export const validateSkillPaths = Effect.fnUntraced(function* (paths: readonly string[]) {
   if (new Set(paths).size !== paths.length)
-    throw new SkctlError("INVALID_ARGUMENT", "Skill paths must be unique");
+    return yield* new InvalidArgument({ message: "Skill paths must be unique" });
   for (const path of paths) {
-    try {
-      if (path) parseResourcePath(path);
-    } catch {
-      throw new SkctlError("INVALID_ARGUMENT", "Invalid Skill path");
-    }
+    if (!path) continue;
+    yield* parseResourcePath(path).pipe(
+      Effect.mapError(() => new InvalidArgument({ message: "Invalid Skill path" })),
+    );
   }
-}
-export function skillMetadata(bytes: Uint8Array) {
-  return parseSkillMetadata(decodeStrictText(bytes));
-}
+});
+
+export const skillMetadata = (bytes: Uint8Array) =>
+  Effect.flatMap(decodeStrictText(bytes), parseSkillMetadata);
+
+export const requiredBlob = (blobs: ReadonlyMap<string, Uint8Array>, oid: string) => {
+  const bytes = blobs.get(oid);
+  return bytes
+    ? Effect.succeed(bytes)
+    : Effect.fail(new ProviderIntegrityFailed({ message: "Missing blob object" }));
+};
+
+/** Only metadata failures become discovery warnings. Reading the marker must succeed. */
+export const collectCandidate = Effect.fnUntraced(function* (
+  candidates: DiscoveredSkillCandidate[],
+  diagnostics: Diagnostic[],
+  path: string,
+  file: string,
+  bytes: Uint8Array,
+) {
+  const parsed = yield* Effect.result(skillMetadata(bytes));
+  if (Result.isSuccess(parsed)) candidates.push({ path, ...parsed.success });
+  else
+    diagnostics.push({
+      code: "SKILL_FRONTMATTER_INVALID",
+      severity: "warning",
+      message: parsed.failure.message,
+      location: { file },
+    });
+});
 
 export interface FileEntry extends TreeEntry {
   readonly size?: number;
 }
-export async function sourceTree(reader: RepositoryReader, root: string) {
-  if (root) parseResourcePath(root);
+
+export const sourceTree = Effect.fnUntraced(function* (reader: RepositoryReader, root: string) {
+  if (root) yield* parseResourcePath(root);
   let tree = reader.version.tree;
   for (const part of root.split("/").filter(Boolean)) {
-    const entry = (await reader.readTree(tree)).find((item) => item.path === part);
+    const entry = (yield* reader.readTree(tree)).find((item) => item.path === part);
     if (!entry || entry.type !== "tree") return undefined;
     tree = entry.oid;
   }
   return tree;
-}
+});
+
+const isMarker = (entry: TreeEntry) =>
+  entry.path === "SKILL.md" && (entry.mode === "100644" || entry.mode === "100755");
 
 /** Only an ordinary SKILL.md at the exact unshadowed Root yields a tree. */
-export async function skillTree(
+export const skillTree = Effect.fnUntraced(function* (
   reader: RepositoryReader,
   boundary: string | undefined,
   path: string,
-): Promise<string | undefined> {
-  if (path) parseResourcePath(path);
+) {
+  if (path) yield* parseResourcePath(path);
   if (!boundary) return undefined;
   let tree = boundary;
   for (const part of path.split("/").filter(Boolean)) {
-    const entries = await reader.readTree(tree);
-    if (
-      entries.some((item) => item.path === "SKILL.md" && ["100644", "100755"].includes(item.mode))
-    )
-      return undefined;
+    const entries = yield* reader.readTree(tree);
+    if (entries.some(isMarker)) return undefined;
     const next = entries.find((item) => item.path === part);
     if (!next || next.type !== "tree") return undefined;
     tree = next.oid;
   }
-  return (await reader.readTree(tree)).some(
-    (item) => item.path === "SKILL.md" && ["100644", "100755"].includes(item.mode),
-  )
-    ? tree
-    : undefined;
-}
+  return (yield* reader.readTree(tree)).some(isMarker) ? tree : undefined;
+});
 
-export async function listFiles(
+export const listFiles = Effect.fnUntraced(function* (
   reader: RepositoryReader,
   tree: string,
   prefix = "",
-): Promise<readonly FileEntry[]> {
+) {
   const files: FileEntry[] = [];
-  const walk = async (id: string, path: string, depth: number) => {
-    if (depth > 32) throw new SkctlError("TEXT_TOO_LARGE", "Source directory depth exceeded");
-    for (const entry of await reader.readTree(id)) {
+  const walk = Effect.fnUntraced(function* (
+    id: string,
+    path: string,
+    depth: number,
+  ): Effect.fn.Return<void, RevisionError | InvalidResourcePath> {
+    if (depth > 32) return yield* new TextTooLarge({ message: "Source directory depth exceeded" });
+    for (const entry of yield* reader.readTree(id)) {
       const full = joinSourcePath(path, entry.path);
-      parseResourcePath(full);
-      if (entry.type === "tree") await walk(entry.oid, full, depth + 1);
-      else {
+      yield* parseResourcePath(full);
+      if (entry.type === "tree") {
+        yield* walk(entry.oid, full, depth + 1);
+      } else {
         if (files.length >= 10_000)
-          throw new SkctlError("TEXT_TOO_LARGE", "Source file count exceeded");
+          return yield* new TextTooLarge({ message: "Source file count exceeded" });
         files.push({ ...entry, path: full, size: reader.blobSize(entry.oid) });
       }
     }
-  };
-  await walk(tree, prefix, 0);
+  });
+  yield* walk(tree, prefix, 0);
   return files;
-}
+});
 
-export async function candidateMarkers(reader: RepositoryReader, boundary: string | undefined) {
+export const candidateMarkers = Effect.fnUntraced(function* (
+  reader: RepositoryReader,
+  boundary: string | undefined,
+) {
   const markers: { path: string; oid: string }[] = [];
-  const walk = async (tree: string, path: string, depth: number): Promise<void> => {
+  const walk = Effect.fnUntraced(function* (
+    tree: string,
+    path: string,
+    depth: number,
+  ): Effect.fn.Return<void, RevisionError> {
     if (depth > 32 || markers.length > 10_000)
-      throw new SkctlError("TEXT_TOO_LARGE", "Discovery limit exceeded");
-    const entries = await reader.readTree(tree);
-    const marker = entries.find(
-      (entry) => entry.path === "SKILL.md" && ["100644", "100755"].includes(entry.mode),
-    );
+      return yield* new TextTooLarge({ message: "Discovery limit exceeded" });
+    const entries = yield* reader.readTree(tree);
+    const marker = entries.find(isMarker);
     if (marker) {
       markers.push({ path, oid: marker.oid });
       return;
     }
     for (const entry of entries)
-      if (entry.type === "tree") await walk(entry.oid, joinSourcePath(path, entry.path), depth + 1);
-  };
-  if (boundary) await walk(boundary, "", 0);
+      if (entry.type === "tree")
+        yield* walk(entry.oid, joinSourcePath(path, entry.path), depth + 1);
+  });
+  if (boundary) yield* walk(boundary, "", 0);
   return markers;
-}
+});

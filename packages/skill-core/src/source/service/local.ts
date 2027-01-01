@@ -1,98 +1,104 @@
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { SkctlError, type Diagnostic } from "../../shared";
+import { Effect, Result } from "effect";
+import { TextTooLarge } from "../../errors";
+import { ProviderIntegrityFailed, ProviderUnavailable, SourceNotFound } from "../errors";
 import { assertPath } from "../../storage/files";
-import type { SourceBindingView } from "../types";
-import { joinSourcePath, skillMetadata, validateSkillPaths } from "./skills";
+import { TransactionConflict, describeErrno } from "../../storage/errors";
+import type { DiscoveredSkillCandidate, SourceBindingView } from "../domain.schema";
+import type { Diagnostic } from "../../shared";
+import { collectCandidate, joinSourcePath, skillMetadata, validateSkillPaths } from "./skills";
 
-async function stat(path: string) {
-  return lstat(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return undefined;
-    throw error;
+const unavailable = (path: string) => (error: unknown) => {
+  const reason = describeErrno(error);
+  return new ProviderUnavailable({
+    message: `Local Source cannot be read: ${path}${reason ? ` (${reason})` : ""}`,
   });
-}
+};
 
-export async function localBoundary(binding: SourceBindingView) {
+export const readLocalFile = (path: string) =>
+  Effect.tryPromise({ try: (signal) => readFile(path, { signal }), catch: unavailable(path) });
+
+export const localStat = (path: string) =>
+  Effect.tryPromise({
+    try: () =>
+      lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      }),
+    catch: unavailable(path),
+  });
+
+export const localBoundary = Effect.fnUntraced(function* (binding: SourceBindingView) {
   let root = resolve(binding.origin);
-  await assertPath(root, "directory", true);
+  yield* assertPath(root, "directory", true);
   for (const part of ["", ...binding.root.split("/").filter(Boolean)]) {
     if (part) root = join(root, part);
-    const value = await stat(root);
+    const value = yield* localStat(root);
     if (!value) return undefined;
     if (!value.isDirectory() || value.isSymbolicLink())
-      throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Local Source prefix is unsafe");
+      return yield* new ProviderIntegrityFailed({ message: "Local Source prefix is unsafe" });
   }
   return root;
-}
+});
 
-export async function inspectLocal(binding: SourceBindingView, path: string) {
-  validateSkillPaths([path]);
-  let root = await localBoundary(binding);
-  if (!root) return { status: "missing" as const };
+export const inspectLocal = Effect.fnUntraced(function* (binding: SourceBindingView, path: string) {
+  yield* validateSkillPaths([path]);
+  let root = yield* localBoundary(binding);
+  if (!root) return { status: "missing" } as const;
   const parts = path.split("/").filter(Boolean);
-  for (let index = 0; index <= parts.length; index++) {
-    const value = await stat(root);
-    if (!value) return { status: "missing" as const };
+  for (let index = 0; ; index++) {
+    const value = yield* localStat(root);
+    if (!value) return { status: "missing" } as const;
     if (!value.isDirectory() || value.isSymbolicLink())
-      return { status: "not-skill-root" as const };
-    const marker = await stat(join(root, "SKILL.md"));
+      return { status: "not-skill-root" } as const;
+    const file = join(root, "SKILL.md");
+    const marker = yield* localStat(file);
     if (index < parts.length) {
       if (marker?.isFile() && !marker.isSymbolicLink())
-        return { status: "not-skill-root" as const };
+        return { status: "not-skill-root" } as const;
       root = join(root, parts[index]!);
       continue;
     }
-    if (!marker?.isFile() || marker.isSymbolicLink()) return { status: "not-skill-root" as const };
-    if (await stat(join(root, ".git")))
-      throw new SkctlError("PROVIDER_INTEGRITY_FAILED", "Local Skill contains a gitlink");
-    const bytes = await readFile(join(root, "SKILL.md"));
-    let metadata;
-    try {
-      metadata = skillMetadata(bytes);
-    } catch (error) {
-      if (!(error instanceof SkctlError)) throw error;
-      return {
-        status: "malformed" as const,
-        marker: bytes.toString("utf8"),
-      };
-    }
-    if (!bytes.equals(await readFile(join(root, "SKILL.md"))))
-      throw new SkctlError("TRANSACTION_CONFLICT", "Local marker changed during inspection");
-    return { status: "present" as const, path, root, ...metadata };
+    if (!marker?.isFile() || marker.isSymbolicLink()) return { status: "not-skill-root" } as const;
+    if (yield* localStat(join(root, ".git")))
+      return yield* new ProviderIntegrityFailed({ message: "Local Skill contains a gitlink" });
+    const bytes = yield* readLocalFile(file);
+    const parsed = yield* Effect.result(skillMetadata(bytes));
+    if (Result.isFailure(parsed))
+      return { status: "malformed" as const, marker: bytes.toString("utf8") };
+    if (!bytes.equals(yield* readLocalFile(file)))
+      return yield* new TransactionConflict({ message: "Local marker changed during inspection" });
+    return { status: "present" as const, path, root, ...parsed.success };
   }
-  throw new SkctlError("INTERNAL", "Unreachable Local inspection");
-}
+});
 
-export async function discoverLocal(binding: SourceBindingView) {
-  const boundary = await localBoundary(binding);
-  if (!boundary) throw new SkctlError("SOURCE_NOT_FOUND", "Local Source is missing");
-  const candidates: { path: string; name: string; description: string }[] = [];
+export const discoverLocal = Effect.fnUntraced(function* (binding: SourceBindingView) {
+  const boundary = yield* localBoundary(binding);
+  if (!boundary) return yield* new SourceNotFound({ message: "Local Source is missing" });
+  const candidates: DiscoveredSkillCandidate[] = [];
   const diagnostics: Diagnostic[] = [];
-  const walk = async (root: string, path: string, depth: number) => {
+  const walk = Effect.fnUntraced(function* (
+    root: string,
+    path: string,
+    depth: number,
+  ): Effect.fn.Return<void, ProviderUnavailable | TextTooLarge> {
     if (depth > 32 || candidates.length > 10_000)
-      throw new SkctlError("TEXT_TOO_LARGE", "Discovery limit exceeded");
-    const marker = join(root, "SKILL.md"),
-      value = await stat(marker);
+      return yield* new TextTooLarge({ message: "Discovery limit exceeded" });
+    const marker = join(root, "SKILL.md");
+    const value = yield* localStat(marker);
     if (value?.isFile() && !value.isSymbolicLink()) {
-      try {
-        candidates.push({ path, ...skillMetadata(await readFile(marker)) });
-      } catch (error) {
-        if (!(error instanceof SkctlError)) throw error;
-        diagnostics.push({
-          code: "SKILL_FRONTMATTER_INVALID",
-          severity: "warning",
-          message: error.message,
-          location: { file: marker },
-        });
-      }
+      yield* collectCandidate(candidates, diagnostics, path, marker, yield* readLocalFile(marker));
       return;
     }
-    for (const entry of (await readdir(root, { withFileTypes: true })).sort((a, b) =>
-      Buffer.from(a.name).compare(Buffer.from(b.name)),
-    ))
+    const entries = yield* Effect.tryPromise({
+      try: () => readdir(root, { withFileTypes: true }),
+      catch: unavailable(root),
+    });
+    for (const entry of entries.sort((a, b) => Buffer.from(a.name).compare(Buffer.from(b.name))))
       if (entry.isDirectory() && !entry.isSymbolicLink())
-        await walk(join(root, entry.name), joinSourcePath(path, entry.name), depth + 1);
-  };
-  await walk(boundary, "", 0);
+        yield* walk(join(root, entry.name), joinSourcePath(path, entry.name), depth + 1);
+  });
+  yield* walk(boundary, "", 0);
   return { candidates, diagnostics };
-}
+});

@@ -1,6 +1,10 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import { diagnosticSchema } from "../shared";
-import { configDeclarationOwnerSchema as owner, configLevelSchema } from "../config/schema";
+import {
+  configDeclarationOwnerSchema as owner,
+  configLevelSchema,
+  discloseLevelSchema,
+} from "../config/schema";
 import { configSourceViewSchema } from "../config/domain.schema";
 import { sourceBindingViewSchema, skillSourceRefSchema } from "../source/domain.schema";
 import { skillAddressSchema } from "../source/schema";
@@ -8,121 +12,141 @@ import { skillMetadataSchema } from "../content/domain.schema";
 import { collectionViewSchema, memberOriginPathSchema } from "../collection/domain.schema";
 import { managedAgentViewSchema } from "../catalog/domain.schema";
 
-const strings = v.pipe(v.array(v.string()), v.readonly()),
-  owners = v.pipe(v.array(owner), v.readonly()),
-  diagnostics = v.pipe(v.array(diagnosticSchema), v.readonly()),
-  paths = v.pipe(v.array(memberOriginPathSchema), v.readonly());
-export const configFileViewSchema = v.object({
-  status: v.picklist(["missing", "valid", "invalid", "unreadable"]),
-  file: v.string(),
-  problem: v.optional(diagnosticSchema),
+const strings = Schema.Array(Schema.String);
+const owners = Schema.Array(owner);
+const diagnostics = Schema.Array(diagnosticSchema);
+const paths = Schema.Array(memberOriginPathSchema);
+const directSourceBinding = sourceBindingViewSchema.mapFields((fields) => {
+  const { ref: _ref, ...rest } = fields;
+  return rest;
 });
-export const configLevelViewSchema = v.object({
+export const configFileViewSchema = Schema.Struct({
+  status: Schema.Literals(["missing", "valid", "invalid", "unreadable"]),
+  file: Schema.String,
+  problem: Schema.optionalKey(diagnosticSchema),
+});
+export const configLevelViewSchema = Schema.Struct({
   level: configLevelSchema,
   file: configFileViewSchema,
-  direct: v.object({
-    sources: v.pipe(
-      v.array(
-        v.object({
-          ...v.omit(sourceBindingViewSchema, ["ref"]).entries,
-          ref: skillSourceRefSchema,
-          trackedRef: v.optional(v.string()),
-        }),
-      ),
-      v.readonly(),
+  direct: Schema.Struct({
+    sources: Schema.Array(
+      Schema.Struct({
+        ...directSourceBinding.fields,
+        ref: skillSourceRefSchema,
+        trackedRef: Schema.optionalKey(Schema.String),
+      }),
     ),
-    configSources: v.pipe(v.array(configSourceViewSchema), v.readonly()),
-    collections: configSourceViewSchema.entries.contributed.entries.collections,
-    collectionUse: v.pipe(v.array(v.object({ collection: v.string(), owner })), v.readonly()),
-    integrations: v.pipe(v.array(v.object({ kind: v.literal("opencode"), owner })), v.readonly()),
+    configSources: Schema.Array(configSourceViewSchema),
+    collections: configSourceViewSchema.fields.contributed.fields.collections,
+    collectionUse: Schema.Array(Schema.Struct({ collection: Schema.String, owner })),
+    integrations: Schema.Array(Schema.Struct({ kind: Schema.Literal("opencode"), owner })),
   }),
-  contributed: v.object({
-    sources: v.pipe(v.array(sourceBindingViewSchema), v.readonly()),
+  contributed: Schema.Struct({
+    sources: Schema.Array(sourceBindingViewSchema),
     collections: strings,
   }),
 });
-export const installedSkillSelectorViewsSchema = v.variant("status", [
-  v.object({
-    status: v.literal("complete"),
-    values: v.pipe(
-      v.array(
-        v.object({
-          selector: v.string(),
-          collection: v.string(),
-          entry: v.string(),
-          paths,
-          exposurePaths: v.optional(
-            v.pipe(
-              v.array(
-                v.object({
-                  owner,
-                  segments: v.pipe(
-                    v.array(
-                      v.object({
-                        collection: v.string(),
-                        reference: v.optional(v.object({ name: v.string(), target: v.string() })),
-                      }),
-                    ),
-                    v.readonly(),
+export const installedSkillSelectorViewsSchema = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("complete"),
+    values: Schema.Array(
+      Schema.Struct({
+        selector: Schema.String,
+        collection: Schema.String,
+        entry: Schema.String,
+        paths,
+        exposurePaths: Schema.optionalKey(
+          Schema.Array(
+            Schema.Struct({
+              owner,
+              segments: Schema.Array(
+                Schema.Struct({
+                  collection: Schema.String,
+                  reference: Schema.optionalKey(
+                    Schema.Struct({ name: Schema.String, target: Schema.String }),
                   ),
                 }),
               ),
-              v.readonly(),
-            ),
+            }),
           ),
-          useOwners: owners,
-        }),
-      ),
-      v.readonly(),
+        ),
+        useOwners: owners,
+      }),
     ),
   }),
-  v.object({ status: v.literal("unavailable") }),
+  Schema.Struct({ status: Schema.Literal("unavailable") }),
 ]);
+// Null when the value is the object default: a default has no configuration-file source.
+const fieldSourcesSchema = Schema.Struct({
+  disclose: Schema.NullOr(owner),
+  description: Schema.NullOr(owner),
+});
+export const useEntriesSchema = Schema.Struct({
+  collections: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      disclose: discloseLevelSchema,
+      description: Schema.optionalKey(Schema.String),
+      declared: owners,
+      sources: fieldSourcesSchema,
+    }),
+  ),
+  skills: Schema.Array(
+    Schema.Struct({
+      alias: Schema.String,
+      target: skillAddressSchema,
+      disclose: discloseLevelSchema,
+      description: Schema.optionalKey(Schema.String),
+      declared: owners,
+      sources: fieldSourcesSchema,
+    }),
+  ),
+});
 const effective = {
-  sources: v.pipe(v.array(sourceBindingViewSchema), v.readonly()),
+  sources: Schema.Array(sourceBindingViewSchema),
   collections: strings,
   agent: managedAgentViewSchema,
 };
-export const workspaceViewSchema = v.object({
-  project: v.object({
-    root: v.string(),
-    resolution: v.picklist(["explicit", "nearest-config", "git-root", "global-only"]),
+export const workspaceViewSchema = Schema.Struct({
+  project: Schema.Struct({
+    root: Schema.String,
+    resolution: Schema.Literals(["explicit", "nearest-config", "git-root", "global-only"]),
   }),
-  configs: v.pipe(v.array(configLevelViewSchema), v.readonly()),
-  effective: v.variant("status", [
-    v.object({
+  configs: Schema.Array(configLevelViewSchema),
+  effective: Schema.Union([
+    Schema.Struct({
       ...effective,
-      status: v.literal("complete"),
+      status: Schema.Literal("complete"),
       use: strings,
-      managed: v.boolean(),
-      collectionsView: v.pipe(v.array(collectionViewSchema), v.readonly()),
+      useEntries: useEntriesSchema,
+      managed: Schema.Boolean,
+      collectionsView: Schema.Array(collectionViewSchema),
     }),
-    v.object({ ...effective, status: v.literal("unavailable"), reasons: diagnostics }),
+    Schema.Struct({ ...effective, status: Schema.Literal("unavailable"), reasons: diagnostics }),
   ]),
-  installedSkills: v.pipe(
-    v.array(
-      v.object({
-        ...skillMetadataSchema.entries,
-        address: skillAddressSchema,
-        owner: v.object({
-          source: v.string(),
-          health: v.picklist(["healthy", "missing", "drifted", "unresolved-config"]),
-          relevantLocalRoot: v.optional(v.string()),
-          relevantRemoteRevision: v.optional(v.string()),
-        }),
-        source: v.optional(sourceBindingViewSchema),
-        collections: v.pipe(
-          v.array(v.object({ id: v.string(), entry: v.string(), paths })),
-          v.readonly(),
-        ),
-        selectors: strings,
-        selectorViews: installedSkillSelectorViewsSchema,
-        primary: v.optional(v.string()),
-        aliases: strings,
-        problems: diagnostics,
+  installedSkills: Schema.Array(
+    Schema.Struct({
+      ...skillMetadataSchema.fields,
+      address: skillAddressSchema,
+      owner: Schema.Struct({
+        source: Schema.String,
+        health: Schema.Literals(["healthy", "missing", "drifted", "unresolved-config"]),
+        relevantLocalRoot: Schema.optionalKey(Schema.String),
+        relevantRemoteRevision: Schema.optionalKey(Schema.String),
       }),
-    ),
-    v.readonly(),
+      source: Schema.optionalKey(sourceBindingViewSchema),
+      collections: Schema.Array(Schema.Struct({ id: Schema.String, entry: Schema.String, paths })),
+      selectors: strings,
+      selectorViews: installedSkillSelectorViewsSchema,
+      primary: Schema.optionalKey(Schema.String),
+      aliases: strings,
+      problems: diagnostics,
+    }),
   ),
   diagnostics,
 });
+
+export type ConfigFileView = typeof configFileViewSchema.Type;
+export type ConfigLevelView = typeof configLevelViewSchema.Type;
+export type InstalledSkillSelectorViews = typeof installedSkillSelectorViewsSchema.Type;
+export type WorkspaceView = typeof workspaceViewSchema.Type;

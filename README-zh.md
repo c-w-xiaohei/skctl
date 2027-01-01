@@ -52,7 +52,9 @@ Agent Skill 管理器，提供命令行工具与终端工作台。
 
 skctl 通过 integration 把一条很短的入口写进 coding agent 的 system prompt：需要找 Skill 时，先调用 `skctl agent browse`。这个命令返回当前披露的 Skill 目录和一段简短的使用方法，Agent 之后每次要加载内容，都从这份目录里找地址。
 
-目录里有哪些条目，由 `use` 声明决定：启用了几个 Collection，目录里就有几条，每条只有一段入口描述。这是第一层披露。任务对得上，Agent 就调用 `skctl agent browse <collection>`，看到这个 Collection 自定义的 instructions 和直属成员的描述；确定要用某个成员，再用 `skctl agent load <collection>:<member>` 读完整指令。脚本、参考资料等文件用 `agent ls` 列出，需要哪份再用 `agent read` 读哪份。每一层都等上一层不够用时才展开，Skill 正文留在磁盘上，不会一开始就进上下文。
+目录里有哪些条目，由 `use` 声明决定：启用了几个 Collection，目录里就有几条，每条只有一段入口描述。这是第一层披露。一个单独的 Skill 也可以用稳定的 `:别名` 直接注册成自己的入口，不必为它包一层 Collection。条目还能按项目进一步展开：披露程度默认是 `description`，需要把指令和成员描述直接铺开时设为 `body`；最终生效的是最内层作用域的设置，逐字段继承。项目或本地作用域的 body 展开需要先在交互终端里对确切内容做一次确认（`skctl use approve <地址>`），因为指令会原样进入 Agent 上下文；完全由全局配置控制的条目无需确认即可展开。
+
+任务对得上，Agent 就调用 `skctl agent browse <collection>`，看到这个 Collection 自定义的 instructions 和直属成员的描述；确定要用某个成员，再用 `skctl agent load <collection>:<member>` 读完整指令。脚本、参考资料等文件用 `agent ls` 列出，需要哪份再用 `agent read` 读哪份。每一层都等上一层不够用时才展开，Skill 正文留在磁盘上，不会一开始就进上下文。
 
 举个例子：项目启用了 `frontend` 和 `docs` 两个 Collection，你让 Agent 改一个按钮的样式。Agent 从目录里看到 `frontend` 的入口描述，browse 进去，发现里面有个 `css-conventions` 成员，load 它的完整指令再动手。`docs` 跟这个任务无关，Agent 不会进去，里面的成员和正文都不会进上下文。
 
@@ -111,6 +113,24 @@ skctl use add task-review -g
 
 `use add` 的作用是把 Collection 放进 Agent 目录。
 
+条目可以携带自己的披露设置，单独的 Skill 也可以直接注册：
+
+```sh
+skctl use add opencli --scope project --disclose body
+skctl use add opencli --description "本项目的网站自动化工具"
+skctl use add --skill team skills/review --as review
+skctl use remove :review
+skctl use list --effective
+```
+
+- `--disclose` 取 `description` 或 `body`；`--description` 只替换这个条目的介绍文本。两者按作用域记录，内层作用域逐字段继承。
+- `--skill` 在写入前解析并校验唯一的已安装目标，保存精确的 `{source, path}`；`--as` 设定稳定别名，默认用 Skill 名称。
+- `use remove :review` 撤销一个独立入口；Collection 仍按普通 ID 移除。
+- `use list` 查看一个作用域的直接声明；`--effective` 显示最终生效的条目：请求展开与实际展开的程度、最终介绍，以及每项设置来自哪个文件。配置问题会在 stderr 中列出。
+- 项目或本地作用域的 body 展开，需在交互终端运行 `skctl use approve <地址>` 确认确切内容后才生效；`skctl use revoke <地址>` 撤销该授权。
+- 全局配置中声明 body 的条目不经 `skctl use approve` 直接展开，之后的内容变化也直接生效，所以只用于自己信任的来源。
+- 全局条目若用到 Config Source 提供的内容，正文需项目目录内授权，项目外只显示介绍。
+
 ### 3. 连接 Agent 宿主
 
 按宿主和作用域配置一次即可：
@@ -129,7 +149,13 @@ skctl agent browse                  # 目录根与各条目的描述
 skctl agent browse task-review      # 自定义指令与成员描述
 skctl agent load task-review:review # 选中 Skill 的完整指令
 skctl agent ls task-review:review   # 支撑资源清单，不加载内容
+skctl agent read task-review:review # 一次统一读取 Skill 的原文
+skctl agent read :review            # 独立入口用同样的方式读取
+skctl agent read :review references/checklist.md  # 读取 Skill 根目录下的一份资源
+skctl agent search review --recursive # 沿 Reference 继续查找，不止直属成员
 ```
+
+一个读取地址有三种不会混淆的形式：裸词是 Collection（`agent read opencli` 返回与 browse 相同的内容），`<collection>:<entry>` 是成员 Skill，`:别名` 是独立入口。Collection ID 不允许含冒号，三种形式因此始终可分。双参数的 `read` 仍然要求 Skill 地址加根目录相对路径。默认搜索覆盖根条目的有效直属成员和独立 Skill，`--in <collection>` 指定起点，`--recursive` 才沿 Reference 继续查找。browse 和 search 给出的地址都可以直接传给 `read`。
 
 ## 概念
 
@@ -139,6 +165,8 @@ skctl agent ls task-review:review   # 支撑资源清单，不加载内容
 | **已安装 Skill**     | 本机实际安装的一份 Skill；远程来源的 Skill 会固定到精确修订。                      |
 | **Collection**       | 已安装 Skills 的命名分组，用一段描述说明 Agent 何时应当进入。                      |
 | **Use**              | 把 Collection 放进 Agent 目录的声明，可以位于 global、project 或 local 作用域。    |
+| **独立入口**         | 把一个已安装 Skill 以稳定 `:别名` 注册的 Use 条目，不经 Collection 直接披露。      |
+| **披露程度**         | `description` 或 `body`：条目在目录中展开多少，跨作用域逐字段合并。                |
 | **Reference / Link** | Collection 之间的关系：Reference 指向另一个 Collection 的条目，Link 则实时包含它。 |
 
 一个 Skill 只需安装一次，可以属于任意多个 Collection。成员关系、可发现性与上下文加载互相独立，因此不同项目可以启用不同的 Collection，而它们使用的是同一份安装。
@@ -211,7 +239,7 @@ skctl rebind apply rebind-review.json
 - **Collections**：每个 Collection 包含 **Members**、**Description & instructions** 与 **Settings**。
 - **Sources**：每个 Source 包含 **Installed** 与 **Source settings**。
 - **Updates**：检查并应用更新。
-- **Agent**：目录与宿主连接分开显示，可以连接、检查或断开 Codex 与 OpenCode。
+- **Agent**：目录与宿主连接分开显示，可以连接、检查或断开 Codex 与 OpenCode。独立入口以自己的 `:别名` 行与 Use 的 Collection 并列显示，可直接进入读取真实的安装目标。卸载 Skill 或移除来源被这样的入口阻止时，评审会给出入口地址和登记它的文件，便于先删除依赖。
 - **Settings**：选择 Global、Project 或 Local 配置作用域。
 
 ## Agent 集成
@@ -250,6 +278,8 @@ Codex 0.164.0 使用原生适配器，0.118.0 使用指令指引，其他版本�
 - 配置文件可以声明 `"$schema": "https://skctl.dev/schema.json"`。
 - Agent 的入口文件归 Codex 或 OpenCode 所有，由 `skctl integration` 管理，只有 `global` 与 `project` 两种作用域；`local` 仅用于 skctl 自身的内容配置。
 
+条目的披露设置与独立 Skill 注册写在与宿主配置同级的 Agent 配置文件里：全局配置旁边是 `agent.jsonc`，项目作用域是 `skctl.agent.jsonc`，本地作用域是 `skctl.agent.local.jsonc`。宿主配置只保存纯字符串形式的 `use` 选择，Agent 配置只承载逐条目的字段。两类文件在同一事务中写入，因此重新添加条目不会复活它的旧设置，保留的条目设置在 `use set` 后原样幸存。旧版本会忽略这些附加文件，旧版本写出的配置新版本仍能读取。
+
 <details>
 <summary>代理</summary>
 
@@ -276,21 +306,20 @@ Codex 0.164.0 使用原生适配器，0.118.0 使用指令指引，其他版本�
 
 ## 开发
 
-开发需要 Bun **1.4.3** 与 Docker。先准备依赖和运行器镜像：
+开发需要 Bun **1.5.0**。先安装依赖：
 
 ```sh
 bun install --frozen-lockfile
-docker pull node:22.23.2-bookworm
 ```
 
-验证与构建都通过受限的 [Docker 运行器](scripts/resource-run.md) 执行：
+验证与构建：
 
 ```sh
 bun run typecheck
-scripts/resource-run.sh bun node_modules/typescript/bin/tsc -p packages/integrations/tsconfig.json --noEmit
-scripts/resource-run.sh bun run lint
-scripts/resource-run.sh bun run schema:check
-scripts/resource-run.sh --timeout 300 bun scripts/build.ts native
+bun node_modules/typescript/bin/tsc -p packages/integrations/tsconfig.json --noEmit
+bun run lint
+bun run schema:check
+bun run build:native
 ```
 
 构建命令：
@@ -303,8 +332,8 @@ scripts/resource-run.sh --timeout 300 bun scripts/build.ts native
 
 ```sh
 bun run pack:plugin
-scripts/resource-run.sh bun test packages/integrations/test packages/opencode-adapter/test
-scripts/resource-run.sh bun test packages/skctl/test
+bun test packages/integrations/test packages/opencode-adapter/test
+bun test packages/skctl/test
 bun run test:tui
 ```
 

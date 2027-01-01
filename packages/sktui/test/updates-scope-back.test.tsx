@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
-import { SkctlError } from "@skctl/core";
 import { SelectRenderable } from "@opentui/core";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import {
   enterLive,
@@ -46,21 +47,23 @@ test("RENDER Source Updates retains an exclusion after a cancelled Skill-scoped 
   };
   const checks: string[] = [],
     completed: string[] = [];
-  const updates: Parameters<typeof import("@skctl/core").updateSkills>[1][] = [];
+  const updates: Parameters<typeof import("@skctl/core").updateSkills>[0][] = [];
   let updateSignal: AbortSignal | undefined;
   const core = directSourceCore(projection, {
-    loadInstalledSkill: async (_environment, { address }) => ({
-      address,
-      name: address.path,
-      description: address.path,
-      rawText: `Installed ${address.path}`,
-      markdownText: `Installed ${address.path}`,
-    }),
-    getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks.push(source);
-      try {
-        return {
+    loadInstalledSkill: ({ address }) =>
+      Effect.succeed({
+        address,
+        name: address.path,
+        description: address.path,
+        rawText: `Installed ${address.path}`,
+        markdownText: `Installed ${address.path}`,
+      }),
+    getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        completed.push(source);
+        return Effect.succeed({
           value: {
             source,
             kind: "github" as const,
@@ -72,29 +75,30 @@ test("RENDER Source Updates retains an exclusion after a cancelled Skill-scoped 
             unchanged: [],
           },
           diagnostics: [],
-        };
-      } finally {
-        completed.push(source);
-      }
-    },
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request, options) => {
-      updates.push(request);
-      updateSignal = options?.signal;
-      await new Promise<never>((_resolve, reject) => {
-        const abort = () =>
-          reject(new SkctlError("CANCELLED", "Stopped before fixture publication"));
-        if (updateSignal?.aborted) abort();
-        else updateSignal?.addEventListener("abort", abort, { once: true });
-      });
-      throw new Error("The cancelled fixture must never publish an update");
-    },
+        });
+      }),
+    updateSkills: (request) =>
+      Effect.suspend((): Effect.Effect<{ value: undefined; diagnostics: [] }> => {
+        updates.push(request);
+        // The mutation never publishes: its only exit is the interruption of
+        // its pre-commit region. Production mutations wrap that same region in
+        // Effect.interruptible on an uninterruptible host fiber.
+        return Effect.interruptible(
+          Effect.callback<{ value: undefined; diagnostics: [] }>((_resume, signal) => {
+            updateSignal = signal;
+          }),
+        );
+      }),
   });
   const cacheKey = await mkdtemp(join(tmpdir(), "source-scope-back-"));
   const priorCacheKey = process.env.SKTUI_UPDATE_SCHEDULE_DIR;
   process.env.SKTUI_UPDATE_SCHEDULE_DIR = cacheKey;
   let setup: Awaited<ReturnType<typeof testRender>> | undefined;
   try {
-    setup = await testRender(() => <App core={core} exit={() => {}} />, { width: 80, height: 24 });
+    setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+      width: 80,
+      height: 24,
+    });
     await openMainPage(setup, "updates");
     await setup.waitFor(() => completed.length === 1);
     await enterLive(setup, "updates-browser");

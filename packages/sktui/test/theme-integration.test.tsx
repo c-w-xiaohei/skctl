@@ -3,6 +3,10 @@ import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
 import { terminal, theme } from "../src/ui/theme";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
+import type { OperationResult } from "@skctl/core";
+const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
 test("RENDER App follows the renderer theme and loads the initial Workspace once", async () => {
   let loads = 0;
   theme.register("theme-integration", {
@@ -14,11 +18,13 @@ test("RENDER App follows the renderer theme and loads the initial Workspace once
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          getWorkspace: async () => {
-            loads += 1;
-            return { value: workspaceProjection(), diagnostics: [] };
-          },
+          getWorkspace: () =>
+            Effect.sync(() => {
+              loads += 1;
+              return result(workspaceProjection());
+            }),
         })}
         exit={() => {}}
       />

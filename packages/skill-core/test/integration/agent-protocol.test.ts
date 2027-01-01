@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMain } from "../../../skctl/src/main";
+import { Effect } from "effect";
 import { installSkills } from "../../src/index";
+import { run } from "../effect-kit";
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "skctl-agent-reference-"));
   const state = join(root, "state");
@@ -41,10 +43,10 @@ async function fixture() {
       use: ["gingiris"],
     }),
   );
-  await installSkills(
-    { cwd: root, userConfigPath: global },
-    { source: "source", paths: ["router", "specialist", "private"] },
-  );
+  await run(installSkills({ source: "source", paths: ["router", "specialist", "private"] }), {
+    cwd: root,
+    userConfigPath: global,
+  });
   return { root, state, global };
 }
 async function command(
@@ -176,10 +178,10 @@ test("agent browse uses a global catalog outside a project", async () => {
         use: ["catalog"],
       }),
     );
-    await installSkills(
-      { cwd: outside, userConfigPath: global },
-      { source: "source", paths: ["router"] },
-    );
+    await run(installSkills({ source: "source", paths: ["router"] }), {
+      cwd: outside,
+      userConfigPath: global,
+    });
     const result = await command(outside, global, ["browse", "catalog"]);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
@@ -389,10 +391,10 @@ test("agent loads a ready child Skill without requiring unrelated child members"
         use: ["root"],
       }),
     );
-    await installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["ready"] },
-    );
+    await run(installSkills({ source: "source", paths: ["ready"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
     const browsed = await command(root, global, ["browse", "child"]);
     expect(browsed.stdout).toContain('<managed_skill_catalog scope="collection" id="child">');
     expect(browsed.stdout).toContain("<selector>child:ready</selector>");
@@ -436,10 +438,10 @@ test("agent refuses content when the host Use is incomplete", async () => {
         use: ["root"],
       }),
     );
-    await installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["ready"] },
-    );
+    await run(installSkills({ source: "source", paths: ["ready"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
     expect((await command(root, global, ["browse"])).stdout).toContain(
       "managed catalog is unavailable",
     );
@@ -474,10 +476,10 @@ test("agent search includes each Use-root selector for one installed Skill", asy
         use: ["alpha", "beta"],
       }),
     );
-    await installSkills(
-      { cwd: root, userConfigPath: global },
-      { source: "source", paths: ["review"] },
-    );
+    await run(installSkills({ source: "source", paths: ["review"] }), {
+      cwd: root,
+      userConfigPath: global,
+    });
     expect(JSON.parse((await command(root, global, ["search", "beta:second"])).stdout)).toEqual({
       results: [
         {
@@ -514,9 +516,9 @@ test("agent reports an empty catalog when no Collections are exposed", async () 
 });
 test("agent rejects collection IDs and Skill Selectors in the wrong address positions before Core", async () => {
   let created = 0;
-  const unexpected = async (): Promise<never> => {
+  const unexpected = () => {
     created++;
-    throw new Error("Core must not be called");
+    return Effect.die(new Error("Core must not be called"));
   };
   const options = {
     cwd: "/tmp",

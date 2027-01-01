@@ -6,11 +6,18 @@ import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { openMainPage } from "./main-page-controls";
 import { enterLive, openAllInstalledSkills } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 for (const height of [13, 18, 20, 23, 24, 40]) {
   test(`workspace tools are contiguous with one body gap only at normal height ${height}`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(collectionsSourcesProjection())}
+          exit={() => {}}
+        />
+      ),
       { width: 144, height },
     );
     const node = (id: string) => {

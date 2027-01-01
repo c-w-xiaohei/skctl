@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 import { ScrollBoxRenderable, SelectRenderable, TextRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
-import { SkctlError } from "@skctl/core";
+import { ResourceNotFound, TextTooLarge } from "@skctl/core";
+import type { TuiCore } from "../src/session";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { openMainPage } from "./main-page-controls";
 import { selectScrollOffset } from "../src/select-scroll";
 import {
@@ -31,12 +34,20 @@ test("resource breadcrumbs return to Resources and Content without rereading a f
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          listInstalledResources: async () => [{ path: "config.json", kind: "file" }],
-          readInstalledResource: async (_environment, request) => {
-            reads++;
-            return { kind: "text", path: request.path, format: "text", text: "configuration" };
-          },
+          listInstalledResources: () =>
+            Effect.succeed([{ path: "config.json", kind: "file" as const }]),
+          readInstalledResource: (request) =>
+            Effect.suspend(() => {
+              reads++;
+              return Effect.succeed({
+                kind: "text" as const,
+                path: request.path,
+                format: "text" as const,
+                text: "configuration",
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -69,9 +80,15 @@ test("Resource list restores its viewport independently from the selected row", 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          listInstalledResources: async () =>
-            Array.from({ length: 60 }, (_, index) => ({ path: `file-${index}.txt`, kind: "file" })),
+          listInstalledResources: () =>
+            Effect.succeed(
+              Array.from({ length: 60 }, (_, index) => ({
+                path: `file-${index}.txt`,
+                kind: "file" as const,
+              })),
+            ),
         })}
         exit={() => {}}
       />
@@ -99,7 +116,9 @@ test("Resource list restores its viewport independently from the selected row", 
 
 test("Installation information survives switching pages and returns to Content", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 24 },
   );
   try {
@@ -127,26 +146,29 @@ test.each([43, 120])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async () => [
-              { path: "docs", kind: "directory" },
-              { path: "docs/guide.md", kind: "file" },
-              { path: "docs/config.json", kind: "file" },
-              { path: "outside.txt", kind: "file" },
-            ],
-            readInstalledResource: async (_environment, request) => {
-              reads.push(request);
-              return {
-                kind: "text",
-                path: request.path,
-                format: "text",
-                text: Array.from(
-                  { length: 100 },
-                  (_, index) => `${request.path} line ${index}`,
-                ).join("\n"),
-              };
-            },
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: () =>
+              Effect.succeed([
+                { path: "docs", kind: "directory" as const },
+                { path: "docs/guide.md", kind: "file" as const },
+                { path: "docs/config.json", kind: "file" as const },
+                { path: "outside.txt", kind: "file" as const },
+              ]),
+            readInstalledResource: (request) =>
+              Effect.suspend(() => {
+                reads.push(request);
+                return Effect.succeed({
+                  kind: "text" as const,
+                  path: request.path,
+                  format: "text" as const,
+                  text: Array.from(
+                    { length: 100 },
+                    (_, index) => `${request.path} line ${index}`,
+                  ).join("\n"),
+                });
+              }),
           })}
           exit={() => {}}
         />
@@ -261,21 +283,17 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-              options,
-            ) => {
-              calls.push(request);
-              listSignal = options?.signal;
-              if (calls.length > 1)
-                throw new Error("Pending Resources entry started a second list request");
-              return new Promise((resolve) => {
-                resolveList = resolve;
-              });
-            },
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: (request) =>
+              Effect.callback<typeof readerResources>((resume, signal) => {
+                calls.push(request);
+                listSignal = signal;
+                if (calls.length > 1)
+                  throw new Error("Pending Resources entry started a second list request");
+                resolveList = (value) => resume(Effect.succeed(value));
+              }),
           })}
           exit={() => {}}
         />
@@ -324,9 +342,10 @@ test.serial(
     const empty = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async () => [],
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: () => Effect.succeed([]),
           })}
           exit={() => {}}
         />
@@ -349,38 +368,38 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async () => [
-              ...readerResources,
-              { path: "guide", kind: "file" },
-            ],
-            readInstalledResource: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              calls.push(request);
-              if (request.path === "docs/guide.md" || request.path === "guide")
-                return {
-                  kind: "text",
-                  path: request.path,
-                  text: "# Resource heading",
-                  format: "markdown",
-                };
-              if (request.path === "bin/run")
-                return {
-                  kind: "text",
-                  path: request.path,
-                  text: "#!/bin/sh\necho hi",
-                  format: "text",
-                };
-              return {
-                kind: "not-text",
-                path: request.path,
-                reason: "binary",
-                metadata: { path: request.path, kind: "file", size: 8 },
-              };
-            },
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: () =>
+              Effect.succeed([...readerResources, { path: "guide", kind: "file" as const }]),
+            readInstalledResource: (request) =>
+              Effect.suspend(() => {
+                calls.push(request);
+                let result: Effect.Success<ReturnType<TuiCore["readInstalledResource"]>>;
+                if (request.path === "docs/guide.md" || request.path === "guide")
+                  result = {
+                    kind: "text" as const,
+                    path: request.path,
+                    text: "# Resource heading",
+                    format: "markdown" as const,
+                  };
+                else if (request.path === "bin/run")
+                  result = {
+                    kind: "text" as const,
+                    path: request.path,
+                    text: "#!/bin/sh\necho hi",
+                    format: "text" as const,
+                  };
+                else
+                  result = {
+                    kind: "not-text" as const,
+                    path: request.path,
+                    reason: "binary" as const,
+                    metadata: { path: request.path, kind: "file" as const, size: 8 },
+                  };
+                return Effect.succeed(result);
+              }),
           })}
           exit={() => {}}
         />
@@ -435,20 +454,25 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async () => readerResources,
-            readInstalledResource: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              calls.push(request);
-              attempts++;
-              if (attempts === 1) throw new SkctlError("RESOURCE_NOT_FOUND", "resource moved");
-              return new Promise((resolve) => {
-                resolveRetry = resolve;
-              });
-            },
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: () => Effect.succeed(readerResources),
+            readInstalledResource: (request) =>
+              Effect.suspend(() => {
+                calls.push(request);
+                attempts++;
+                if (attempts === 1)
+                  return Effect.fail(new ResourceNotFound({ message: "resource moved" }));
+                return Effect.callback<{
+                  kind: "text";
+                  path: string;
+                  text: string;
+                  format: "text";
+                }>((resume) => {
+                  resolveRetry = (value) => resume(Effect.succeed(value));
+                });
+              }),
           })}
           exit={() => {}}
         />
@@ -498,24 +522,24 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              calls.push(request);
-              attempts++;
-              if (attempts === 1) throw new SkctlError("RESOURCE_NOT_FOUND", "list moved");
-              return readerResources;
-            },
-            readInstalledResource: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              reads.push(request);
-              throw new Error("list retry must not read content");
-            },
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: (request) =>
+              Effect.suspend(() => {
+                calls.push(request);
+                attempts++;
+                if (attempts === 1)
+                  // The list lane cannot produce ResourceNotFound; TextTooLarge is
+                  // its closest real union member, the message is unchanged.
+                  return Effect.fail(new TextTooLarge({ message: "list moved" }));
+                return Effect.succeed(readerResources);
+              }),
+            readInstalledResource: (request) =>
+              Effect.suspend(() => {
+                reads.push(request);
+                return Effect.die(new Error("list retry must not read content"));
+              }),
           })}
           exit={() => {}}
         />
@@ -526,7 +550,7 @@ test.serial(
       await openResources(setup);
       await setup.flush();
       await setup.waitFor(() => !!setup.renderer.root.findDescendantById("resource-retry"));
-      await setup.waitForFrame((frame) => frame.includes("RESOURCE_NOT_FOUND: list moved"));
+      await setup.waitForFrame((frame) => frame.includes("TEXT_TOO_LARGE: list moved"));
       await focusLive(setup, "resource-retry");
       await parsedEnter(setup);
       await setup.waitFor(() => calls.length === 2);
@@ -551,29 +575,30 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async () => resources,
-            readInstalledResource: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              reads.push(request);
-              const descriptor = resources.find((resource) => resource.path === request.path)!;
-              if (descriptor.kind !== "file")
-                return {
-                  kind: "not-text" as const,
-                  path: request.path,
-                  reason: "unsupported" as const,
-                  metadata: descriptor,
-                };
-              return {
-                kind: "text" as const,
-                path: request.path,
-                text: "plain text",
-                format: "text" as const,
-              };
-            },
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: () => Effect.succeed(resources),
+            readInstalledResource: (request) =>
+              Effect.suspend(() => {
+                reads.push(request);
+                const descriptor = resources.find((resource) => resource.path === request.path)!;
+                const result: Effect.Success<ReturnType<TuiCore["readInstalledResource"]>> =
+                  descriptor.kind !== "file"
+                    ? {
+                        kind: "not-text" as const,
+                        path: request.path,
+                        reason: "unsupported" as const,
+                        metadata: descriptor,
+                      }
+                    : {
+                        kind: "text" as const,
+                        path: request.path,
+                        text: "plain text",
+                        format: "text" as const,
+                      };
+                return Effect.succeed(result);
+              }),
           })}
           exit={() => {}}
         />
@@ -619,30 +644,29 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
-            listInstalledResources: async () => readerResources,
-            readInstalledResource: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              reads.push(request);
-              if (request.path === "docs/guide.md")
-                return {
+            loadInstalledSkill: () => Effect.succeed(readerContent),
+            listInstalledResources: () => Effect.succeed(readerResources),
+            readInstalledResource: (request) =>
+              Effect.suspend(() => {
+                reads.push(request);
+                if (request.path === "docs/guide.md")
+                  return Effect.succeed({
+                    kind: "text" as const,
+                    path: request.path,
+                    text: "old resource",
+                    format: "text" as const,
+                  });
+                if (reads.length === 2)
+                  return Effect.fail(new ResourceNotFound({ message: "new resource moved" }));
+                return Effect.succeed({
                   kind: "text" as const,
                   path: request.path,
-                  text: "old resource",
+                  text: "retried",
                   format: "text" as const,
-                };
-              if (reads.length === 2)
-                throw new SkctlError("RESOURCE_NOT_FOUND", "new resource moved");
-              return {
-                kind: "text" as const,
-                path: request.path,
-                text: "retried",
-                format: "text" as const,
-              };
-            },
+                });
+              }),
           })}
           exit={() => {}}
         />
@@ -685,35 +709,34 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) =>
-              request.address.path === "reference"
-                ? {
-                    ...readerContent,
-                    address: request.address,
-                    name: "reference",
-                    markdownText: "# Reference",
-                  }
-                : readerContent,
-            listInstalledResources: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              lists.push(request);
-              return [{ path: "guide", kind: "file" }];
-            },
-            readInstalledResource: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              reads.push(request);
-              return {
-                kind: "text" as const,
-                path: request.path,
-                text: `# ${request.address.path} resource`,
-                format: "markdown" as const,
-              };
-            },
+            loadInstalledSkill: (request) =>
+              Effect.succeed(
+                request.address.path === "reference"
+                  ? {
+                      ...readerContent,
+                      address: request.address,
+                      name: "reference",
+                      markdownText: "# Reference",
+                    }
+                  : readerContent,
+              ),
+            listInstalledResources: (request) =>
+              Effect.suspend(() => {
+                lists.push(request);
+                return Effect.succeed([{ path: "guide", kind: "file" as const }]);
+              }),
+            readInstalledResource: (request) =>
+              Effect.suspend(() => {
+                reads.push(request);
+                return Effect.succeed({
+                  kind: "text" as const,
+                  path: request.path,
+                  text: `# ${request.address.path} resource`,
+                  format: "markdown" as const,
+                });
+              }),
           })}
           exit={() => {}}
         />

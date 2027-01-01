@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
-import type { WorkspaceView, UpdateObservation } from "@skctl/core";
+import { WriteFailed, type WorkspaceView, type UpdateObservation } from "@skctl/core";
 import {
   BoxRenderable,
   ScrollBoxRenderable,
@@ -8,6 +8,7 @@ import {
   TextRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Cause, Effect } from "effect";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,9 +16,21 @@ import { App } from "../src/app";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { enterLive, parsedEnter } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
+
 type Setup = Awaited<ReturnType<typeof testRender>>;
 const revision = "c".repeat(40);
-function bounds(target: ReturnType<Setup["renderer"]["root"]["findDescendantById"]>) {
+// ScrollBox bars are native geometry facades rather than renderables since
+// OpenTUI 0.9; both shapes expose the measured cells this diagnostic prints.
+type Measurable = {
+  readonly isDestroyed: boolean;
+  readonly screenX: number;
+  readonly screenY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly id?: string;
+};
+function bounds(target: Measurable | null | undefined) {
   return target && !target.isDestroyed
     ? {
         id: target.id,
@@ -77,7 +90,7 @@ test("App Updates keeps Source results above actions after Stop removes the acti
   };
   const checks: string[] = [];
   const completedChecks: string[] = [];
-  const updates: Parameters<typeof import("@skctl/core").updateSkills>[1][] = [];
+  const updates: Parameters<typeof import("@skctl/core").updateSkills>[0][] = [];
   let updateAborts = 0;
   const observation = (source: string, path: string): UpdateObservation => ({
     source,
@@ -96,29 +109,41 @@ test("App Updates keeps Source results above actions after Stop removes the acti
       })),
   });
   const core = directSourceCore(projection, {
-    getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks.push(source);
-      const result = {
-        value: observation(source, source === "team-main" ? "guide" : "other"),
-        diagnostics: [],
-      };
-      completedChecks.push(source);
-      return result;
-    },
-    updateSkills: (_environment: import("@skctl/core").CoreOptions, request, options) => {
-      updates.push(request);
-      return new Promise((_, reject) =>
-        options?.signal?.addEventListener(
-          "abort",
-          () => {
-            updateAborts++;
-            reject(new Error("stopped"));
-          },
-          { once: true },
-        ),
-      );
-    },
+    getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        completedChecks.push(source);
+        return Effect.succeed({
+          value: observation(source, source === "team-main" ? "guide" : "other"),
+          diagnostics: [],
+        });
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        updates.push(request);
+        // Mutations start uninterruptible at the boundary; the abort can only land
+        // inside this interruptible region, exactly where the mutation decides it is
+        // still safe to stop. Stopping there leaves the write outcome unconfirmed,
+        // which is WriteFailed's real meaning in updateSkills' own error union.
+        return Effect.interruptible(
+          Effect.callback<never>((_resume, signal) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                updateAborts++;
+              },
+              { once: true },
+            );
+          }),
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.fail(new WriteFailed({ message: "stopped" }))
+              : Effect.failCause(cause),
+          ),
+        );
+      }),
   });
   const priorCachePath = process.env.SKTUI_UPDATE_SCHEDULE_DIR;
   const cacheDirectory = await mkdtemp(join(tmpdir(), "skctl-stop-layout-"));
@@ -126,7 +151,7 @@ test("App Updates keeps Source results above actions after Stop removes the acti
   let setup: Setup | undefined;
   let stage = "boot";
   try {
-    setup = await testRender(() => <App core={core} exit={() => {}} />, {
+    setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
       width: 120,
       height: 40,
     });

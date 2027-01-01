@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
 import { ScrollBoxRenderable, SelectRenderable } from "@opentui/core";
+import { Effect } from "effect";
 import type { WorkspaceView, SkillAddress } from "@skctl/core";
 import { testRender } from "@opentui/solid";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -11,6 +12,7 @@ import { openMainPage } from "./main-page-controls";
 import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 import {
   collectionFilterPathKey,
   deriveCollectionFilterTree,
@@ -27,21 +29,20 @@ async function mount(
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => {
-            reads.push(address);
-            const text = "# guide\n\nScoped installed instructions.";
-            return {
-              address,
-              name: "guide",
-              description: "Scoped instructions",
-              rawText: text,
-              markdownText: text,
-            };
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              reads.push(address);
+              const text = "# guide\n\nScoped installed instructions.";
+              return Effect.succeed({
+                address,
+                name: "guide",
+                description: "Scoped instructions",
+                rawText: text,
+                markdownText: text,
+              });
+            }),
         })}
         exit={() => {}}
       />

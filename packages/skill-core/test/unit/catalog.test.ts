@@ -1,8 +1,29 @@
 import * as api from "../../src/index";
+import { coreLayer, type CoreEnvironment } from "../../src/index";
 import { expect, test } from "bun:test";
+import { Cause, Effect, Exit, Option } from "effect";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+/**
+ * One execution boundary per test host: the environment composes once into
+ * `coreLayer`, and every operation runs as its lazy Effect through it.
+ */
+const execute = (environment: CoreEnvironment) => {
+  const layer = coreLayer(environment);
+  return <A, E>(program: Effect.Effect<A, E, import("effect").Layer.Success<typeof layer>>) =>
+    Effect.runPromise(Effect.provide(program, layer));
+};
+const executeExit = (environment: CoreEnvironment) => {
+  const layer = coreLayer(environment);
+  return <A, E>(program: Effect.Effect<A, E, import("effect").Layer.Success<typeof layer>>) =>
+    Effect.runPromiseExit(Effect.provide(program, layer));
+};
+/** The first typed failure's tag in a Cause, for assertions that were `.rejects code` before. */
+const failureTag = <E>(cause: Cause.Cause<E>): string | undefined =>
+  (Option.getOrUndefined(Cause.findErrorOption(cause)) as { _tag?: string } | undefined)?._tag;
+
 test("empty Use is an available empty catalog; incomplete Use remains unavailable", async () => {
   const root = await mkdtemp(join(tmpdir(), "skctl-catalog-"));
   const state = join(root, "state");
@@ -10,7 +31,8 @@ test("empty Use is an available empty catalog; incomplete Use remains unavailabl
     process.env.SKCTL_STATE_DIR = state;
     await writeFile(join(root, "skctl.jsonc"), JSON.stringify({ use: [] }));
     const core = { cwd: root };
-    await expect(api.browseCatalog(core, {})).resolves.toMatchObject({
+    const run = execute(core);
+    expect(await run(api.browseCatalog({}))).toMatchObject({
       value: { status: "available", items: [] },
     });
     await writeFile(
@@ -21,7 +43,7 @@ test("empty Use is an available empty catalog; incomplete Use remains unavailabl
         use: ["c"],
       }),
     );
-    await expect(api.browseCatalog(core, {})).resolves.toMatchObject({
+    expect(await run(api.browseCatalog({}))).toMatchObject({
       value: { status: "unavailable", reason: expect.any(String) },
     });
   } finally {
@@ -56,8 +78,10 @@ test("PROJ-015/016 projects root and collection nodes without aliases or graph t
     process.env.SKCTL_STATE_DIR = state;
     await writeFile(global, "{}\n");
     const core = { cwd: root, userConfigPath: global };
-    await api.installSkills(core, { source: "source", paths: ["review"] });
-    const catalog = await api.browseCatalog(core, {});
+    const run = execute(core);
+    const exit = executeExit(core);
+    await run(api.installSkills({ source: "source", paths: ["review"] }));
+    const catalog = await run(api.browseCatalog({}));
     expect(catalog.value).toEqual(
       expect.objectContaining({
         status: "available",
@@ -72,7 +96,7 @@ test("PROJ-015/016 projects root and collection nodes without aliases or graph t
         ],
       }),
     );
-    await expect(api.browseCatalog(core, { collection: "alpha" })).resolves.toMatchObject({
+    expect(await run(api.browseCatalog({ collection: "alpha" }))).toMatchObject({
       value: {
         scope: { kind: "collection", id: "alpha" },
         items: [
@@ -81,22 +105,22 @@ test("PROJ-015/016 projects root and collection nodes without aliases or graph t
         ],
       },
     });
-    await expect(api.searchSkills(core, { query: "review" })).resolves.toMatchObject({
+    expect(await run(api.searchSkills({ query: "review" }))).toMatchObject({
       value: {
         results: [{ selector: "alpha:review", name: "review", description: "Review" }],
         truncated: false,
       },
     });
-    expect((await api.inspectCollection(core, { collection: "alpha" })).value).toMatchObject({
+    expect((await run(api.inspectCollection({ collection: "alpha" }))).value).toMatchObject({
       id: "alpha",
       catalogPreview: { skills: 1, linkedSkills: 0, collections: 1 },
       disclosure: { available: true, useRoot: true, referenceReachable: false },
     });
     expect(
-      (await api.inspectCollection(core, { collection: "zeta" })).value.disclosure,
+      (await run(api.inspectCollection({ collection: "zeta" }))).value.disclosure,
     ).toMatchObject({ useRoot: false, referenceReachable: true });
     expect(
-      (await api.inspectCollection(core, { collection: "alpha", level: "global" })).value,
+      (await run(api.inspectCollection({ collection: "alpha", level: "global" }))).value,
     ).toMatchObject({
       declared: [],
       references: [],
@@ -104,23 +128,21 @@ test("PROJ-015/016 projects root and collection nodes without aliases or graph t
       catalogPreview: { skills: 1, linkedSkills: 0, collections: 0 },
       disclosure: { useRoot: true, referenceReachable: false },
     });
-    await expect(api.searchSkills(core, { query: "again" })).resolves.toMatchObject({
+    expect(await run(api.searchSkills({ query: "again" }))).toMatchObject({
       value: { results: [] },
     });
-    expect((await api.searchSkills(core, { query: "review", limit: 0 })).value).toEqual({
+    expect((await run(api.searchSkills({ query: "review", limit: 0 }))).value).toEqual({
       results: [],
       truncated: true,
     });
-    expect((await api.searchSkills(core, { query: "absent", limit: 0 })).value).toEqual({
+    expect((await run(api.searchSkills({ query: "absent", limit: 0 }))).value).toEqual({
       results: [],
       truncated: false,
     });
-    await expect(api.searchSkills(core, { query: "review", limit: -1 })).rejects.toMatchObject({
-      code: "INVALID_ARGUMENT",
-    });
-    await expect(
-      api.searchSkills(core, { query: "review", collection: "zeta" }),
-    ).resolves.toMatchObject({
+    const limited = await exit(api.searchSkills({ query: "review", limit: -1 }));
+    expect(Exit.isFailure(limited)).toBe(true);
+    if (Exit.isFailure(limited)) expect(failureTag(limited.cause)).toBe("INVALID_ARGUMENT");
+    expect(await run(api.searchSkills({ query: "review", collection: "zeta" }))).toMatchObject({
       value: { results: [{ selector: "zeta:again", name: "review", description: "Review" }] },
     });
   } finally {
@@ -153,9 +175,10 @@ test("Collection inspection does not match colliding source/path concatenations"
     process.env.SKCTL_STATE_DIR = state;
     await writeFile(global, "{}\n");
     const core = { cwd: root, userConfigPath: global };
-    await api.installSkills(core, { source: "team", paths: ["main/guide"] });
-    expect((await api.getWorkspace(core)).value.installedSkills[0]?.owner.health).toBe("healthy");
-    const inspection = await api.inspectCollection(core, { collection: "docs" });
+    const run = execute(core);
+    await run(api.installSkills({ source: "team", paths: ["main/guide"] }));
+    expect((await run(api.getWorkspace())).value.installedSkills[0]?.owner.health).toBe("healthy");
+    const inspection = await run(api.inspectCollection({ collection: "docs" }));
     expect(inspection.value.members[0]?.address).toEqual({ source: "team/main", path: "guide" });
     expect(inspection.value.catalogPreview.skills).toBe(0);
   } finally {
@@ -206,8 +229,9 @@ test("reusable Collection instructions are disclosed on entry but not inherited 
       }),
     );
     const core = { cwd: root, userConfigPath: global };
-    await api.installSkills(core, { source: "shared/local", paths: ["review"] });
-    expect((await api.browseCatalog(core, {})).value).toEqual({
+    const run = execute(core);
+    await run(api.installSkills({ source: "shared/local", paths: ["review"] }));
+    expect((await run(api.browseCatalog({}))).value).toEqual({
       status: "available",
       scope: { kind: "root" },
       items: [
@@ -220,7 +244,7 @@ test("reusable Collection instructions are disclosed on entry but not inherited 
         { kind: "collection", id: "shared/plain", name: "shared/plain" },
       ],
     });
-    expect((await api.browseCatalog(core, { collection: "shared/combined" })).value).toEqual({
+    expect((await run(api.browseCatalog({ collection: "shared/combined" }))).value).toEqual({
       status: "available",
       scope: { kind: "collection", id: "shared/combined", instructions: "Combined guidance" },
       items: [
@@ -233,13 +257,13 @@ test("reusable Collection instructions are disclosed on entry but not inherited 
         { kind: "collection", id: "shared/base", name: "base", description: "Enter base" },
       ],
     });
-    const plain = (await api.browseCatalog(core, { collection: "shared/plain" })).value;
+    const plain = (await run(api.browseCatalog({ collection: "shared/plain" }))).value;
     if (plain.status !== "available") throw new Error("Expected available catalog");
     expect(plain.scope).toEqual({ kind: "collection", id: "shared/plain" });
-    expect((await api.browseCatalog(core, { collection: "shared/base" })).value).toMatchObject({
+    expect((await run(api.browseCatalog({ collection: "shared/base" }))).value).toMatchObject({
       scope: { kind: "collection", id: "shared/base", instructions: "Base guidance" },
     });
-    expect((await api.loadSkill(core, { selector: "shared/combined:review" })).text).toContain(
+    expect((await run(api.loadSkill({ selector: "shared/combined:review" }))).text).toContain(
       "Review body",
     );
   } finally {

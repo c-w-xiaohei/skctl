@@ -5,8 +5,9 @@ import { testRender } from "@opentui/solid";
 import { createSignal } from "solid-js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Effect } from "effect";
 import {
-  SkctlError,
+  TransactionConflict,
   type CollectionUseImpact,
   type WorkspaceView,
   type OperationResult,
@@ -16,6 +17,7 @@ import { openMainPage } from "./main-page-controls";
 import { CollectionUseOverlay } from "../src/operations";
 import { theme } from "../src/ui/theme";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { enterLive, focusLive, live, parsedEnter, parsedEscape } from "./reader-test-controls";
 type Setup = Awaited<ReturnType<typeof testRender>>;
@@ -244,6 +246,10 @@ test("Use pointer row focus is separate from its check gutter and pending/error/
       () => setup.renderer.currentFocusedRenderable?.id === "collection-use-values",
     );
     const list = choices(setup);
+    // Focus settling precedes the first painted frame: the list's geometry is
+    // only meaningful after a flush, and the clicks below must aim at the
+    // painted layout rather than the unpainted zero geometry.
+    await setup.flush();
     await setup.mockMouse.click(list.screenX + 8, list.screenY + 1);
     await setup.renderOnce();
     expect(list.getSelectedOption()?.value).toBe("docs");
@@ -620,42 +626,53 @@ async function openConfigUse(setup: Setup) {
 for (const entry of ["Config", "relationship Edit Use", "Settings level"] as const) {
   test(`production App ${entry} reviews and commits only the exact host Use, not effective roots or current row`, async () => {
     const previews: unknown[] = [],
-      changes: unknown[] = [];
+      changes: unknown[] = [],
+      impacts: CollectionUseImpact[] = [];
     const core = directSourceCore(useProjection());
-    core.previewCollectionUse = async (
-      _environment: import("@skctl/core").CoreOptions,
-      request,
-    ) => {
-      previews.push(request);
-      return result<CollectionUseImpact>({
-        kind: "collection-use",
-        owner,
-        oldCollections: ["team", "retired"],
-        newCollections: request.collections,
-        affectedSelectors: [],
-        newlyExposed: [],
-        removedAtOwner: [],
-        retained: [],
-        alternateOwners: [],
-        currentComplete: false,
-        proposedComplete: true,
-        blockers: [],
-        allowed: true,
+    core.previewCollectionUse = (request) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        const impact: CollectionUseImpact = {
+          kind: "collection-use",
+          scope: "captured-workspace",
+          limitation:
+            "Only the captured workspace is inspected; other projects and external consumers are not rewritten.",
+          baseline: "fixture-baseline",
+          owner,
+          oldCollections: ["team", "retired"],
+          newCollections: request.collections,
+          affectedSelectors: [],
+          newlyExposed: [],
+          removedAtOwner: [],
+          retained: [],
+          alternateOwners: [],
+          currentComplete: false,
+          proposedComplete: true,
+          blockers: [],
+          allowed: true,
+        };
+        impacts.push(impact);
+        return Effect.succeed(result(impact));
       });
-    };
-    core.setUse = async (_environment: import("@skctl/core").CoreOptions, request) => {
-      changes.push(request);
-      return result({
-        level: "project",
-        file: owner.file,
-        changed: true,
-        use: { before: ["team", "retired"], after: [...request.collections] },
+    core.setUse = (request) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.succeed(
+          result({
+            level: "project",
+            file: owner.file,
+            changed: true,
+            use: { before: ["team", "retired"], after: [...request.collections] },
+          }),
+        );
       });
-    };
-    const setup = await testRender(() => <App core={core} exit={() => {}} />, {
-      width: 120,
-      height: 40,
-    });
+    const setup = await testRender(
+      () => <App {...testCoreRuntime()} core={core} exit={() => {}} />,
+      {
+        width: 120,
+        height: 40,
+      },
+    );
     try {
       if (entry === "Config") await openConfigUse(setup);
       else {
@@ -694,7 +711,19 @@ for (const entry of ["Config", "relationship Edit Use", "Settings level"] as con
       expect(setup.renderer.currentFocusedRenderable?.id).toBe("collection-review-choice");
       await enterLive(setup, "collection-review-confirm");
       await setup.waitFor(() => changes.length === 1);
-      expect(changes).toEqual([{ level: "project", collections: ["team", "docs"] }]);
+      expect(changes).toHaveLength(1);
+      const submitted = changes[0] as {
+        readonly level: string;
+        readonly collections: readonly string[];
+        readonly reviewedImpact?: unknown;
+      };
+      expect(submitted.level).toBe("project");
+      expect(submitted.collections).toEqual(["team", "docs"]);
+      // Verbatim review evidence: object identity with the one impact the
+      // preview returned, so baseline, owner and old/new collections are
+      // exactly what the rendered review displayed.
+      expect(impacts).toHaveLength(1);
+      expect(submitted.reviewedImpact).toBe(impacts[0]);
     } finally {
       setup.renderer.destroy();
     }
@@ -704,20 +733,26 @@ test("production App failed Use review retains the same checked draft across sup
   const previews: unknown[] = [],
     changes: unknown[] = [];
   const core = directSourceCore(useProjection());
-  core.previewCollectionUse = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    previews.push(request);
-    throw new SkctlError("TRANSACTION_CONFLICT", "Review the current declaration again");
-  };
-  core.setUse = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    changes.push(request);
-    return result({
-      level: "project",
-      file: owner.file,
-      changed: true,
-      use: { before: ["team", "retired"], after: [...request.collections] },
+  core.previewCollectionUse = (request) =>
+    Effect.suspend(() => {
+      previews.push(request);
+      return Effect.fail(
+        new TransactionConflict({ message: "Review the current declaration again" }),
+      );
     });
-  };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  core.setUse = (request) =>
+    Effect.suspend(() => {
+      changes.push(request);
+      return Effect.succeed(
+        result({
+          level: "project",
+          file: owner.file,
+          changed: true,
+          use: { before: ["team", "retired"], after: [...request.collections] },
+        }),
+      );
+    });
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -763,33 +798,45 @@ test("production App failed Use review retains the same checked draft across sup
 });
 test("production App reviews and commits explicit empty Use without substituting other host roots", async () => {
   const changes: unknown[] = [];
+  const impacts: CollectionUseImpact[] = [];
   const core = directSourceCore(useProjection());
-  core.previewCollectionUse = async (_environment: import("@skctl/core").CoreOptions, request) =>
-    result<CollectionUseImpact>({
-      kind: "collection-use",
-      owner,
-      oldCollections: ["team", "retired"],
-      newCollections: request.collections,
-      affectedSelectors: [],
-      newlyExposed: [],
-      removedAtOwner: [],
-      retained: [],
-      alternateOwners: [],
-      currentComplete: false,
-      proposedComplete: false,
-      blockers: [],
-      allowed: true,
+  core.previewCollectionUse = (request) =>
+    Effect.suspend(() => {
+      const impact: CollectionUseImpact = {
+        kind: "collection-use",
+        scope: "captured-workspace",
+        limitation:
+          "Only the captured workspace is inspected; other projects and external consumers are not rewritten.",
+        baseline: "fixture-baseline",
+        owner,
+        oldCollections: ["team", "retired"],
+        newCollections: request.collections,
+        affectedSelectors: [],
+        newlyExposed: [],
+        removedAtOwner: [],
+        retained: [],
+        alternateOwners: [],
+        currentComplete: false,
+        proposedComplete: false,
+        blockers: [],
+        allowed: true,
+      };
+      impacts.push(impact);
+      return Effect.succeed(result(impact));
     });
-  core.setUse = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    changes.push(request);
-    return result({
-      level: "project",
-      file: owner.file,
-      changed: true,
-      use: { before: ["team", "retired"], after: [...request.collections] },
+  core.setUse = (request) =>
+    Effect.suspend(() => {
+      changes.push(request);
+      return Effect.succeed(
+        result({
+          level: "project",
+          file: owner.file,
+          changed: true,
+          use: { before: ["team", "retired"], after: [...request.collections] },
+        }),
+      );
     });
-  };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 100,
     height: 24,
   });
@@ -809,7 +856,16 @@ test("production App reviews and commits explicit empty Use without substituting
     expect(changes).toEqual([]);
     await enterLive(setup, "collection-review-confirm");
     await setup.waitFor(() => changes.length === 1);
-    expect(changes).toEqual([{ level: "project", collections: [] }]);
+    expect(changes).toHaveLength(1);
+    const submitted = changes[0] as {
+      readonly level: string;
+      readonly collections: readonly string[];
+      readonly reviewedImpact?: unknown;
+    };
+    expect(submitted.level).toBe("project");
+    expect(submitted.collections).toEqual([]);
+    expect(impacts).toHaveLength(1);
+    expect(submitted.reviewedImpact).toBe(impacts[0]);
   } finally {
     setup.renderer.destroy();
   }
@@ -817,29 +873,26 @@ test("production App reviews and commits explicit empty Use without substituting
 test("production App cancels an outstanding Use preview without applying its late result", async () => {
   let settle!: (value: OperationResult<CollectionUseImpact>) => void;
   let signal: AbortSignal | undefined;
-  const pending = new Promise<OperationResult<CollectionUseImpact>>((resolve) => {
-    settle = resolve;
-  });
   const changes: unknown[] = [];
   const core = directSourceCore(useProjection());
-  core.previewCollectionUse = async (
-    _environment: import("@skctl/core").CoreOptions,
-    _request,
-    options,
-  ) => {
-    signal = options?.signal;
-    return pending;
-  };
-  core.setUse = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    changes.push(request);
-    return result({
-      level: "project",
-      file: owner.file,
-      changed: true,
-      use: { before: ["team", "retired"], after: [...request.collections] },
+  core.previewCollectionUse = () =>
+    Effect.callback<OperationResult<CollectionUseImpact>>((resume, callbackSignal) => {
+      signal = callbackSignal;
+      settle = (value) => resume(Effect.succeed(value));
     });
-  };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  core.setUse = (request) =>
+    Effect.suspend(() => {
+      changes.push(request);
+      return Effect.succeed(
+        result({
+          level: "project",
+          file: owner.file,
+          changed: true,
+          use: { before: ["team", "retired"], after: [...request.collections] },
+        }),
+      );
+    });
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 100,
     height: 24,
   });
@@ -855,6 +908,10 @@ test("production App cancels an outstanding Use preview without applying its lat
     settle(
       result({
         kind: "collection-use",
+        scope: "captured-workspace",
+        limitation:
+          "Only the captured workspace is inspected; other projects and external consumers are not rewritten.",
+        baseline: "fixture-baseline",
         owner,
         oldCollections: ["team", "retired"],
         newCollections: ["team", "retired"],

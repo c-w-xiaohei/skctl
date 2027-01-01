@@ -6,6 +6,7 @@ import {
   type BaseRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { App } from "../src/app";
@@ -21,6 +22,7 @@ import {
   selectedReaderTab,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 let setup: Awaited<ReturnType<typeof testRender>> | undefined;
 afterEach(() => {
   setup?.renderer.destroy();
@@ -41,12 +43,13 @@ async function mount(width = 144, height = 40) {
   setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(
           {
             ...projection,
             installedSkills: [{ ...source, description }, ...projection.installedSkills.slice(1)],
           },
-          { loadInstalledSkill: async () => readerContent },
+          { loadInstalledSkill: () => Effect.succeed(readerContent) },
         )}
         exit={() => {}}
       />

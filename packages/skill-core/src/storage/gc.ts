@@ -1,11 +1,27 @@
-import type { OperationOptions, OperationResult } from "../shared";
+import { Effect } from "effect";
+import type { OperationResult } from "../shared";
+import { ConfigInvalid, ConfigSymlink } from "../config/errors";
+import { LockLost, LockTimeout, ReadFailed, TransactionConflict, WriteFailed } from "./errors";
+import { State } from "./state";
 
-import { SkctlError } from "../shared";
-
-import { StateCoordinator } from "./state";
-
-export async function gc(operation?: OperationOptions): Promise<OperationResult<void>> {
-  if (operation?.signal?.aborted) throw new SkctlError("CANCELLED", "Operation cancelled");
-  await new StateCoordinator().gc();
+/**
+ * Public garbage collection. Cancellation is fiber interruption; there is no
+ * pre-cancelled business branch. The coordinator owns lock, tombstone and use
+ * record semantics. An unreadable record or directory is a typed read failure
+ * that abandons the round before anything is collected, never a skip.
+ */
+export const gc = Effect.fnUntraced(function* (): Effect.fn.Return<
+  OperationResult<void>,
+  | LockTimeout
+  | LockLost
+  | WriteFailed
+  | ReadFailed
+  | TransactionConflict
+  | ConfigInvalid
+  | ConfigSymlink,
+  State
+> {
+  const state = yield* State;
+  yield* state.gc();
   return { value: undefined, diagnostics: [] };
-}
+});

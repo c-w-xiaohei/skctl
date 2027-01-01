@@ -1,72 +1,77 @@
-import * as v from "valibot";
+import { Effect, Schema } from "effect";
 import { isAbsolute } from "node:path";
 
-const path = v.pipe(v.string(), v.check(isAbsolute, "Expected an absolute path"));
-export const targetSchema = v.object({
-  environment: v.object({
-    harness: v.picklist(["codex", "opencode"]),
-    configDirectory: v.optional(path),
-    executable: v.optional(path),
+const path = Schema.String.check(
+  Schema.makeFilter((input) => isAbsolute(input) || "Expected an absolute path"),
+);
+export const targetSchema = Schema.Struct({
+  environment: Schema.Struct({
+    harness: Schema.Literals(["codex", "opencode"]),
+    configDirectory: Schema.optional(path),
+    executable: Schema.optional(path),
   }),
-  scope: v.variant("kind", [
-    v.object({ kind: v.literal("global") }),
-    v.object({ kind: v.literal("project"), directory: path }),
+  scope: Schema.Union([
+    Schema.Struct({ kind: Schema.Literal("global") }),
+    Schema.Struct({ kind: Schema.Literal("project"), directory: path }),
   ]),
-  workingDirectory: v.optional(path),
+  workingDirectory: Schema.optional(path),
 });
-export type IntegrationTarget = v.InferOutput<typeof targetSchema>;
-export const mechanismSchema = v.picklist(["codex-hooks", "opencode-v2", "default"]);
-export type Mechanism = v.InferOutput<typeof mechanismSchema>;
-export const entrySchema = v.object({
+export type IntegrationTarget = typeof targetSchema.Type;
+export const mechanismSchema = Schema.Literals(["codex-hooks", "opencode-v2", "default"]);
+export type Mechanism = typeof mechanismSchema.Type;
+export const entrySchema = Schema.Struct({
   mechanism: mechanismSchema,
   file: path,
-  status: v.picklist(["current", "outdated", "modified", "conflict", "missing-artifact"]),
-  inherited: v.boolean(),
-  selected: v.picklist(["selected", "shadowed", "unknown"]),
-  artifact: v.optional(path),
+  status: Schema.Literals(["current", "outdated", "modified", "conflict", "missing-artifact"]),
+  inherited: Schema.Boolean,
+  selected: Schema.Literals(["selected", "shadowed", "unknown"]),
+  artifact: Schema.optional(path),
 });
-export type IntegrationEntry = v.InferOutput<typeof entrySchema>;
-export const diagnosticSchema = v.object({
-  code: v.string(),
-  message: v.string(),
-  file: v.optional(v.string()),
+export type IntegrationEntry = typeof entrySchema.Type;
+export const diagnosticSchema = Schema.Struct({
+  code: Schema.String,
+  message: Schema.String,
+  file: Schema.optional(Schema.String),
 });
-export type IntegrationDiagnostic = v.InferOutput<typeof diagnosticSchema>;
-export const inspectionSchema = v.object({
+export type IntegrationDiagnostic = typeof diagnosticSchema.Type;
+export const inspectionSchema = Schema.Struct({
   target: targetSchema,
-  recommended: v.nullable(mechanismSchema),
-  selectionReason: v.string(),
-  entries: v.array(entrySchema),
-  candidates: v.array(path),
-  revision: v.string(),
-  cli: v.nullable(v.string()),
-  diagnostics: v.array(diagnosticSchema),
-  nextSteps: v.array(v.string()),
+  recommended: Schema.NullOr(mechanismSchema),
+  selectionReason: Schema.String,
+  entries: Schema.mutable(Schema.Array(entrySchema)),
+  candidates: Schema.mutable(Schema.Array(path)),
+  revision: Schema.String,
+  cli: Schema.NullOr(Schema.String),
+  diagnostics: Schema.mutable(Schema.Array(diagnosticSchema)),
+  nextSteps: Schema.mutable(Schema.Array(Schema.String)),
 });
-export type IntegrationInspection = v.InferOutput<typeof inspectionSchema>;
-export const requestSchema = v.object({
+export type IntegrationInspection = typeof inspectionSchema.Type;
+export const requestSchema = Schema.Struct({
   target: targetSchema,
-  entry: v.optional(v.object({ mechanism: mechanismSchema, file: path })),
-  expected: v.optional(v.string()),
-  acknowledgeFileImpact: v.optional(v.boolean(), false),
+  entry: Schema.optional(Schema.Struct({ mechanism: mechanismSchema, file: path })),
+  expected: Schema.optional(Schema.String),
+  acknowledgeFileImpact: Schema.Boolean.pipe(
+    Schema.optional,
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
 });
-export type MutationRequest = v.InferInput<typeof requestSchema>;
+export type MutationRequest = typeof requestSchema.Encoded;
 
 export interface OperationOptions {
   readonly signal?: AbortSignal;
 }
 
-export const changeSchema = v.object({
-  outcome: v.picklist(["unchanged", "blocked", "cancelled", "applied", "indeterminate"]),
-  action: v.picklist(["connect", "disconnect"]),
-  mechanism: v.nullable(mechanismSchema),
-  file: v.optional(path),
-  backup: v.optional(path),
-  diagnostics: v.array(diagnosticSchema),
-  inspection: v.optional(inspectionSchema),
-  durability: v.optional(v.picklist(["synced", "unconfirmed"])),
+export const changeSchema = Schema.Struct({
+  outcome: Schema.Literals(["unchanged", "blocked", "cancelled", "applied", "indeterminate"]),
+  action: Schema.Literals(["connect", "disconnect"]),
+  mechanism: Schema.NullOr(mechanismSchema),
+  file: Schema.optional(path),
+  backup: Schema.optional(path),
+  diagnostics: Schema.mutable(Schema.Array(diagnosticSchema)),
+  inspection: Schema.optional(inspectionSchema),
+  durability: Schema.optional(Schema.Literals(["synced", "unconfirmed"])),
 });
-export type IntegrationChange = v.InferOutput<typeof changeSchema>;
+export type IntegrationChange = typeof changeSchema.Type;
 
 export class IntegrationError extends Error {
   constructor(

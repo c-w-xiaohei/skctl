@@ -1,20 +1,24 @@
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerContent, readerProjection } from "./installed-reader.fixture";
 import { enterLive, openAllInstalledSkills, parsedEnter } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("Markdown source survives resize and the same More action returns to formatted content", async () => {
   let loads = 0;
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => {
-            loads++;
-            return readerContent;
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              loads++;
+              return Effect.succeed(readerContent);
+            }),
         })}
         exit={() => {}}
       />

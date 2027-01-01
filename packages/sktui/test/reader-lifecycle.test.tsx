@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { TextRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore, openReaderFromInspector } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import {
   readerContent,
   readerProjection,
@@ -30,10 +32,13 @@ async function boot() {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) =>
-            request.address.path === readerSecondAddress.path ? readerSecondContent : readerContent,
-          listInstalledResources: async () => readerResources,
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed(
+              address.path === readerSecondAddress.path ? readerSecondContent : readerContent,
+            ),
+          listInstalledResources: () => Effect.succeed(readerResources),
         })}
         exit={() => {}}
       />

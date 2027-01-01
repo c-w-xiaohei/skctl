@@ -3,7 +3,10 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { Effect } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { runProcess } from "../../src/runtime/process";
+import { failure, run, runExit } from "../effect-kit";
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "skctl-operations-")),
@@ -39,50 +42,59 @@ test("Local checks use live metadata; rebind, uninstall and removal independentl
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(value.options, {
-        level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(value.options, { source: "first", paths: ["guide"] });
-    await expect(
-      api.installSkills(value.options, { source: "next", paths: ["guide"] }),
-    ).rejects.toHaveProperty("code", "CONFIG_CONFLICT");
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        value.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), value.options);
+    expect(
+      failure(await runExit(api.installSkills({ source: "next", paths: ["guide"] }), value.options))
+        .code,
+    ).toBe("CONFIG_CONFLICT");
     await writeFile(
       join(skills, "guide", "SKILL.md"),
       "---\nname: renamed\ndescription: New description\n---\n",
     );
-    const checked = (await api.checkUpdate(value.options, { source: "first" })).value;
+    const checked = (await run(api.checkUpdate({ source: "first" }), value.options)).value;
     expect(checked.changed).toEqual([
       { path: "guide", name: "renamed", description: "New description" },
     ]);
-    await api.updateSkills(value.options, {
-      source: "first",
-      paths: ["guide"],
-      expectedBaseline: checked.baseline,
-    });
-    const rebind = { source: "first", path: "guide", owner: "next" };
-    const reviewedImpact = (await api.previewRebind(value.options, rebind)).value;
-    await api.rebindSkill(value.options, { ...rebind, reviewedImpact });
-    expect((await api.getWorkspace(value.options)).value.installedSkills[0]!.address.source).toBe(
-      "next",
+    await run(
+      api.updateSkills({
+        source: "first",
+        paths: ["guide"],
+        expectedBaseline: checked.baseline,
+      }),
+      value.options,
     );
-    await api.removeSource(value.options, { source: "first" });
+    const rebind = { source: "first", path: "guide", owner: "next" };
+    const reviewedImpact = (await run(api.previewRebind(rebind), value.options)).value;
+    await run(api.rebindSkill({ ...rebind, reviewedImpact }), value.options);
+    expect(
+      (await run(api.getWorkspace(), value.options)).value.installedSkills[0]!.address.source,
+    ).toBe("next");
+    await run(api.removeSource({ source: "first" }), value.options);
     const host = join(value.root, "skctl.jsonc"),
       config = JSON.parse(await readFile(host, "utf8"));
     config.collections = { daily: { members: { guide: { source: "next", path: "guide" } } } };
     await writeFile(host, JSON.stringify(config));
     expect(
-      (await api.previewUninstall(value.options, { source: "next", paths: ["guide"] })).value
+      (await run(api.previewUninstall({ source: "next", paths: ["guide"] }), value.options)).value
         .allowed,
     ).toBe(false);
-    await expect(
-      api.uninstallSkills(value.options, { source: "next", paths: ["guide"] }),
-    ).rejects.toHaveProperty("code", "CONFIG_CONFLICT");
+    expect(
+      failure(
+        await runExit(api.uninstallSkills({ source: "next", paths: ["guide"] }), value.options),
+      ).code,
+    ).toBe("CONFIG_CONFLICT");
     delete config.collections;
     await writeFile(host, JSON.stringify(config));
-    await api.uninstallSkills(value.options, { source: "next", paths: ["guide"] });
-    await api.removeSource(value.options, { source: "next" });
+    await run(api.uninstallSkills({ source: "next", paths: ["guide"] }), value.options);
+    await run(api.removeSource({ source: "next" }), value.options);
   } finally {
     await value.dispose();
   }
@@ -106,7 +118,12 @@ test("Config observe → preview → adopt reuses exact bytes offline and rechec
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     const git = async (...args: string[]) => {
-      const result = await runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work });
+      const result = await Effect.runPromise(
+        Effect.provide(
+          runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work }),
+          BunServices.layer,
+        ),
+      );
       if (result.status) throw Error(result.stderr.toString());
       return result.stdout.toString().trim();
     };
@@ -119,27 +136,32 @@ test("Config observe → preview → adopt reuses exact bytes offline and rechec
     await git("--git-dir", bare, "config", "uploadpack.allowFilter", "true");
     await git("--git-dir", bare, "config", "uploadpack.allowAnySHA1InWant", "true");
     const options = { ...value.options, sourceTransport: () => `file://${bare}` };
-    await api.registerConfigSource(options, {
-      level: "project",
-      id: "shared",
-      binding: { kind: "git", origin: "https://example.test/config.git", root: "", ref: "main" },
-    });
-    const observation = (await api.observeConfigSource(options, { id: "shared" })).value;
+    await run(
+      api.registerConfigSource({
+        level: "project",
+        id: "shared",
+        binding: { kind: "git", origin: "https://example.test/config.git", root: "", ref: "main" },
+      }),
+      options,
+    );
+    const observation = (await run(api.observeConfigSource({ id: "shared" }), options)).value;
     const offline = { ...options, sourceTransport: () => "file:///unavailable" };
     const request = { id: "shared", exactRevision: observation.exactRevision!, observation };
-    expect((await api.previewConfigAdoption(offline, request)).value.allowed).toBe(true);
-    await api.adoptConfigSource(offline, request);
+    expect((await run(api.previewConfigAdoption(request), offline)).value.allowed).toBe(true);
+    await run(api.adoptConfigSource(request), offline);
     expect(
-      (await api.getWorkspace(options)).value.effective.sources.map((item) => item.id),
+      (await run(api.getWorkspace(), options)).value.effective.sources.map((item) => item.id),
     ).toEqual(["shared/shared"]);
     // The relative Source shares the Config repository and fixed revision.
-    await api.installSkills(options, {
-      source: "shared/shared",
-      paths: ["guide"],
-      exactRevision: observation.exactRevision,
-    });
-    await expect(api.forgetConfig(options, { id: "shared" })).rejects.toHaveProperty(
-      "code",
+    await run(
+      api.installSkills({
+        source: "shared/shared",
+        paths: ["guide"],
+        exactRevision: observation.exactRevision,
+      }),
+      options,
+    );
+    expect(failure(await runExit(api.forgetConfig({ id: "shared" }), options)).code).toBe(
       "CONFIG_CONFLICT",
     );
     await writeFile(join(work, "config.jsonc"), "{}");
@@ -148,15 +170,17 @@ test("Config observe → preview → adopt reuses exact bytes offline and rechec
     await git("push", bare, "HEAD:main");
     const revision = await git("rev-parse", "HEAD");
     expect(
-      (await api.previewConfigAdoption(options, { id: "shared", exactRevision: revision })).value
-        .allowed,
+      (await run(api.previewConfigAdoption({ id: "shared", exactRevision: revision }), options))
+        .value.allowed,
     ).toBe(false);
-    await expect(
-      api.adoptConfigSource(options, { id: "shared", exactRevision: revision }),
-    ).rejects.toHaveProperty("code", "CONFIG_CONFLICT");
-    await api.uninstallSkills(options, { source: "shared/shared", paths: ["guide"] });
-    await api.forgetConfig(options, { id: "shared" });
-    await api.removeConfig(options, { id: "shared" });
+    expect(
+      failure(
+        await runExit(api.adoptConfigSource({ id: "shared", exactRevision: revision }), options),
+      ).code,
+    ).toBe("CONFIG_CONFLICT");
+    await run(api.uninstallSkills({ source: "shared/shared", paths: ["guide"] }), options);
+    await run(api.forgetConfig({ id: "shared" }), options);
+    await run(api.removeConfig({ id: "shared" }), options);
   } finally {
     await value.dispose();
   }

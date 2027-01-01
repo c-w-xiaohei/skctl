@@ -4,7 +4,9 @@ import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerContent, readerProjection, readerSecondContent } from "./installed-reader.fixture";
+import { Effect } from "effect";
 import type { WorkspaceView } from "@skctl/core";
+import { testCoreRuntime } from "./test-core-runtime";
 import { enterLive, live, waitForReaderBody, openWorkspaceProblems } from "./reader-test-controls";
 const diagnostic = (
   address: {
@@ -64,33 +66,35 @@ for (const refreshed of ["reorder", "fallback", "empty"] as const) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(current, {
-            getWorkspace: async () => {
-              receipt = current;
-              return { value: current, diagnostics: [] };
-            },
-            checkUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-              value: {
-                source: request.source,
-                kind: "github" as const,
-                exactRevision,
-                baseline,
-                changed: [{ path: "guide", name: "guide", description: "guide" }],
-                added: [],
-                removed: [],
-                unchanged: [],
-              },
-              diagnostics: [],
-            }),
-            updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-              updates.push(request);
-              current = projections.next;
-              return { value: undefined, diagnostics: [] };
-            },
-            loadInstalledSkill: async (
-              _environment: import("@skctl/core").CoreOptions,
-              { address },
-            ) => (address.path === "guide" ? readerContent : readerSecondContent),
+            getWorkspace: () =>
+              Effect.suspend(() => {
+                receipt = current;
+                return Effect.succeed({ value: current, diagnostics: [] });
+              }),
+            checkUpdate: (request) =>
+              Effect.succeed({
+                value: {
+                  source: request.source,
+                  kind: "github" as const,
+                  exactRevision,
+                  baseline,
+                  changed: [{ path: "guide", name: "guide", description: "guide" }],
+                  added: [],
+                  removed: [],
+                  unchanged: [],
+                },
+                diagnostics: [],
+              }),
+            updateSkills: (request) =>
+              Effect.suspend(() => {
+                updates.push(request);
+                current = projections.next;
+                return Effect.succeed({ value: undefined, diagnostics: [] });
+              }),
+            loadInstalledSkill: ({ address }) =>
+              Effect.succeed(address.path === "guide" ? readerContent : readerSecondContent),
           })}
           exit={() => {}}
         />
@@ -168,8 +172,9 @@ test("RENDER Problems routes Source declaration diagnostics to the owning Config
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(current, {
-          getWorkspace: async () => ({ value: current, diagnostics: [] }),
+          getWorkspace: () => Effect.succeed({ value: current, diagnostics: [] }),
         })}
         exit={() => {}}
       />

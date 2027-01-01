@@ -150,6 +150,9 @@ test("Membership removal plan is cancel-first and exposes every exclusion", asyn
     await setup.waitFor(
       () => setup.renderer.currentFocusedRenderable?.id === "membership-removal-plan",
     );
+    // Focus arrives with the mount microtasks, before any painted frame; the
+    // capture belongs after one pumped frame, same as the other overlay cases.
+    await setup.renderOnce();
     expect(setup.captureCharFrame()).toContain("Repository acme/team");
     setup.mockInput.pressEnter();
     expect(continued).toBe(0);

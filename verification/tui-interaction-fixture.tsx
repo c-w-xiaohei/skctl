@@ -1,20 +1,25 @@
 /** @jsxImportSource @opentui/solid */
 // Native production App, isolated API functions. No real files or transports.
 import { createCliRenderer } from "@opentui/core";
-import { render } from "@opentui/solid";
-import { appendFile, mkdir } from "node:fs/promises";
-import { App } from "../packages/sktui/src/app";
+import { Cause, Effect, Exit } from "effect";
+import { appendFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { runTui } from "../packages/sktui/src/app";
 import {
-  SkctlError,
+  InvalidArgument,
+  ProviderUnavailable,
   type CollectionView,
   type ConfigSourceImpact,
+  type LinkChangeImpact,
+  type MembershipBatchImpact,
+  type ReferenceImpact,
   type WorkspaceView,
   type OperationResult,
   type SourceBindingView,
 } from "@skctl/core";
-import type { TuiCore } from "../packages/sktui/src/effects";
+import type { TuiCore } from "../packages/sktui/src/session";
 const output = "tmp/tui-interaction-audit/fixture-calls.ndjson";
-await mkdir("tmp/tui-interaction-audit", { recursive: true });
 const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
 const owner = (pointer: string, level: "project" | "global" | "local" = "project") => ({
   level,
@@ -283,12 +288,9 @@ let projection: WorkspaceView = {
   diagnostics: [],
 };
 // Unsupported operations fail visibly rather than silently simulate completed domain changes.
-const unsupported = async (): Promise<never> => {
-  throw new SkctlError(
-    "INVALID_ARGUMENT",
-    "Fixture does not implement this operation; use a focused isolated App test",
-  );
-};
+const unsupportedMessage =
+  "Fixture does not implement this operation; use a focused isolated App test";
+const unsupported = () => Effect.fail(new InvalidArgument({ message: unsupportedMessage }));
 const decision = (collection: string) => ({
   kind: "direct" as const,
   owner: owner(`/collections/${collection}`),
@@ -302,11 +304,9 @@ const emptyDelta: ConfigSourceImpact["delta"] = {
   removedCollections: [],
 };
 const core: TuiCore = {
-  inspectCollection: async () => {
-    throw new Error("Unexpected fixture inspection");
-  },
-  getWorkspace: async () => result(structuredClone(projection)),
-  loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => {
+  inspectCollection: () => Effect.die(new Error("Unexpected fixture inspection")),
+  getWorkspace: () => Effect.sync(() => result(structuredClone(projection))),
+  loadInstalledSkill: ({ address }) => {
     const markdownText =
       `# ${address.source} / ${address.path}\n\nneedle first\n\n` +
       Array.from(
@@ -314,147 +314,164 @@ const core: TuiCore = {
         (_, index) => `Line ${index}: ${index % 8 === 0 ? "needle" : "content"}\n`,
       ).join("\n") +
       "\n```ts\nconst needle = true;\n```\n";
-    return {
+    return Effect.succeed({
       address,
       name: address.path,
       description: "Fixture content",
       rawText: `---\ntitle: ${address.path}\n---\n${markdownText}`,
       markdownText,
-    };
+    });
   },
-  listInstalledResources: async () => [
-    { path: "docs", kind: "directory" },
-    { path: "docs/guide.md", kind: "file", size: 100 },
-    { path: "notes.txt", kind: "file", size: 50 },
-    { path: "blob.bin", kind: "file", size: 8 },
-    { path: "image.png", kind: "file", size: 64 },
-    { path: "large.txt", kind: "file", size: 30000000 },
-    { path: "link", kind: "symlink" },
-    { path: "submodule", kind: "gitlink", gitlinkCommit: "a".repeat(40) },
-  ],
-  readInstalledResource: async (_environment: import("@skctl/core").CoreOptions, { path }) =>
-    path.endsWith(".md") || path === "notes.txt"
-      ? {
-          kind: "text" as const,
-          path,
-          format: path.endsWith(".md") ? ("markdown" as const) : ("text" as const),
-          text: `# ${path}\n\nresource needle\n\n${"Long content\n".repeat(60)}`,
-        }
-      : {
-          kind: "not-text" as const,
-          path,
-          reason:
-            path === "blob.bin"
-              ? ("binary" as const)
-              : path === "large.txt"
-                ? ("too-large" as const)
-                : ("unsupported" as const),
-          metadata: {
+  listInstalledResources: () =>
+    Effect.succeed([
+      { path: "docs", kind: "directory" as const },
+      { path: "docs/guide.md", kind: "file" as const, size: 100 },
+      { path: "notes.txt", kind: "file" as const, size: 50 },
+      { path: "blob.bin", kind: "file" as const, size: 8 },
+      { path: "image.png", kind: "file" as const, size: 64 },
+      { path: "large.txt", kind: "file" as const, size: 30000000 },
+      { path: "link", kind: "symlink" as const },
+      { path: "submodule", kind: "gitlink" as const, gitlinkCommit: "a".repeat(40) },
+    ]),
+  readInstalledResource: ({ path }) =>
+    Effect.succeed(
+      path.endsWith(".md") || path === "notes.txt"
+        ? {
+            kind: "text" as const,
             path,
-            kind:
-              path === "link"
-                ? ("symlink" as const)
-                : path === "submodule"
-                  ? ("gitlink" as const)
-                  : ("file" as const),
+            format: path.endsWith(".md") ? ("markdown" as const) : ("text" as const),
+            text: `# ${path}\n\nresource needle\n\n${"Long content\n".repeat(60)}`,
+          }
+        : {
+            kind: "not-text" as const,
+            path,
+            reason:
+              path === "blob.bin"
+                ? ("binary" as const)
+                : path === "large.txt"
+                  ? ("too-large" as const)
+                  : ("unsupported" as const),
+            metadata: {
+              path,
+              kind:
+                path === "link"
+                  ? ("symlink" as const)
+                  : path === "submodule"
+                    ? ("gitlink" as const)
+                    : ("file" as const),
+            },
           },
-        },
-  previewUninstall: async (_environment: import("@skctl/core").CoreOptions, { source, paths }) =>
-    result({
-      kind: "uninstall",
-      installed: paths.map((path) => ({ source, path })),
-      directMemberships: [],
-      disappearingSelectors: [],
-      retainedSelectors: [],
-      blockers: [],
-      allowed: true,
+    ),
+  previewUninstall: ({ source, paths }) =>
+    Effect.succeed(
+      result({
+        kind: "uninstall",
+        installed: paths.map((path) => ({ source, path })),
+        directMemberships: [],
+        disappearingSelectors: [],
+        retainedSelectors: [],
+        blockers: [],
+        allowed: true,
+      }),
+    ),
+  uninstallSkills: ({ source, paths }) =>
+    Effect.sync(() => {
+      projection = {
+        ...projection,
+        installedSkills: projection.installedSkills.filter(
+          (skill) => skill.address.source !== source || !paths.includes(skill.address.path),
+        ),
+      };
+      return result(undefined);
     }),
-  uninstallSkills: async (_environment: import("@skctl/core").CoreOptions, { source, paths }) => {
-    projection = {
-      ...projection,
-      installedSkills: projection.installedSkills.filter(
-        (skill) => skill.address.source !== source || !paths.includes(skill.address.path),
-      ),
-    };
-    return result(undefined);
-  },
-  previewRebind: async (
-    _environment: import("@skctl/core").CoreOptions,
-    { source, path, owner: nextOwner, ownerPath },
-  ) =>
-    result({
-      kind: "rebind",
-      address: { source, path },
-      owner: nextOwner,
-      ownerPath: ownerPath ?? path,
-      proof: "proven",
-      allowed: true,
-    }),
+  previewRebind: ({ source, path, owner: nextOwner, ownerPath }) =>
+    Effect.succeed(
+      result({
+        kind: "rebind",
+        address: { source, path },
+        owner: nextOwner,
+        ownerPath: ownerPath ?? path,
+        proof: "proven",
+        scope: "captured-workspace",
+        limitation: "External projects are not inspected",
+        baseline: "fixture-rebind-baseline",
+        directMemberships: [],
+        blockers: [],
+        allowed: true,
+      }),
+    ),
   rebindSkill: unsupported,
   installSkills: unsupported,
-  checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) =>
-    result({
-      source,
-      kind: "github",
-      baseline: "fixture-update-baseline",
-      exactRevision: "b".repeat(40),
-      changed: [{ path: "guide", name: "guide", description: "Fixture update available" }],
-      added: [],
-      removed: [],
-      unchanged: [],
-    }),
+  checkUpdate: ({ source }) =>
+    Effect.succeed(
+      result({
+        source,
+        kind: "github",
+        baseline: "fixture-update-baseline",
+        exactRevision: "b".repeat(40),
+        changed: [{ path: "guide", name: "guide", description: "Fixture update available" }],
+        added: [],
+        removed: [],
+        unchanged: [],
+      }),
+    ),
   previewUpdate: unsupported,
-  getUpdateBaseline: async () => result("fixture-update-baseline"),
+  getUpdateBaseline: () => Effect.succeed(result("fixture-update-baseline")),
   updateSkills: unsupported,
   registerSource: unsupported,
-  previewSourceRemoval: async (_environment: import("@skctl/core").CoreOptions, { source }) =>
-    result({
-      kind: "source-removal",
-      source,
-      owner: owner(`/sources/${source}`),
-      installed: [],
-      repairs: [],
-      blockers: [],
-      allowed: true,
-    }),
+  previewSourceRemoval: ({ source }) =>
+    Effect.succeed(
+      result({
+        kind: "source-removal",
+        source,
+        owner: owner(`/sources/${source}`),
+        installed: [],
+        repairs: [],
+        blockers: [],
+        allowed: true,
+      }),
+    ),
   removeSource: unsupported,
-  discoverSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) =>
-    result({
-      source,
-      kind: "github",
-      exactRevision: "a".repeat(40),
-      candidates: [{ path: "new-guide", name: "new-guide", description: "Discoverable fixture" }],
-    }),
+  discoverSkills: ({ source }) =>
+    Effect.succeed(
+      result({
+        source,
+        kind: "github",
+        exactRevision: "a".repeat(40),
+        candidates: [{ path: "new-guide", name: "new-guide", description: "Discoverable fixture" }],
+      }),
+    ),
   registerConfigSource: unsupported,
-  observeConfigSource: async (_environment: import("@skctl/core").CoreOptions, { id }) =>
-    result({
-      id,
-      kind: "github",
-      exactRevision: "a".repeat(40),
-      contributions: { sources: [], collections: [] },
-    }),
-  previewConfigAdoption: async (
-    _environment: import("@skctl/core").CoreOptions,
-    { id, exactRevision, observation },
-  ) => {
+  observeConfigSource: ({ id }) =>
+    Effect.succeed(
+      result({
+        id,
+        kind: "github",
+        exactRevision: "a".repeat(40),
+        contributions: { sources: [], collections: [] },
+      }),
+    ),
+  previewConfigAdoption: ({ id, exactRevision, observation }) => {
     const source = projection.configs
       .flatMap((config) => config.direct.configSources)
       .find((item) => item.id === id);
     if (!source || source.binding.kind === "local") return unsupported();
-    return result({
-      kind: "config-source-adopt",
-      id,
-      owner: source.owner,
-      binding: source.binding,
-      exactRevision,
-      declarationRetained: true,
-      contributions: observation?.contributions ?? { sources: [], collections: [] },
-      delta: emptyDelta,
-      affectedInstalled: [],
-      disappearingSelectors: [],
-      blockers: [],
-      allowed: true,
-    });
+    return Effect.succeed(
+      result({
+        kind: "config-source-adopt",
+        id,
+        owner: source.owner,
+        binding: source.binding,
+        exactRevision,
+        declarationRetained: true,
+        contributions: observation?.contributions ?? { sources: [], collections: [] },
+        delta: emptyDelta,
+        affectedInstalled: [],
+        disappearingSelectors: [],
+        blockers: [],
+        allowed: true,
+      }),
+    );
   },
   adoptConfigSource: unsupported,
   previewConfigForget: unsupported,
@@ -462,6 +479,9 @@ const core: TuiCore = {
   previewConfigRemoval: unsupported,
   removeConfig: unsupported,
   createCollection: unsupported,
+  setCollectionContent: unsupported,
+  previewCollectionRename: unsupported,
+  renameCollection: unsupported,
   removeCollection: unsupported,
   addMember: unsupported,
   removeMember: unsupported,
@@ -472,157 +492,155 @@ const core: TuiCore = {
   setLink: unsupported,
   previewAddToCollection: unsupported,
   previewMembershipRemoval: unsupported,
-  previewMembershipBatch: async (_environment: import("@skctl/core").CoreOptions, request) =>
-    result({
-      kind: "membership-batch",
-      collection: request.collection,
-      decision: decision(request.collection),
-      additions: request.additions,
-      removals: request.removals,
-      affected: [],
-      blockers: [],
-      effectful: true,
-      allowed: true,
-    }),
+  previewMembershipBatch: (request) =>
+    Effect.succeed(
+      result<MembershipBatchImpact>({
+        kind: "membership-batch",
+        collection: request.collection,
+        decision: decision(request.collection),
+        additions: request.additions,
+        removals: request.removals,
+        affected: [],
+        blockers: [],
+        effectful: true,
+        allowed: true,
+      }),
+    ),
   previewImport: unsupported,
-  previewAddReference: async (_environment: import("@skctl/core").CoreOptions, request) =>
-    result({
-      kind: "reference",
-      collection: request.collection,
-      name: request.name,
-      referencedCollection: request.target,
-      description: request.description,
-      decision: decision(request.collection),
-      exposure: [],
-      allowed: true,
-    }),
+  previewAddReference: (request) => {
+    const declaration = decision(request.collection);
+    return Effect.succeed(
+      result<ReferenceImpact>({
+        kind: "reference",
+        collection: request.collection,
+        name: request.name,
+        referencedCollection: request.target,
+        description: request.description,
+        owner: declaration.owner,
+        decision: declaration,
+        allowed: true,
+      }),
+    );
+  },
   previewRemoveReference: unsupported,
-  previewLinkChange: async (_environment: import("@skctl/core").CoreOptions, request) =>
-    result({
-      kind: "link-change",
-      collection: request.collection,
-      target: request.target,
-      linked: request.linked,
-      members: [],
-      disappearingSelectors: [],
-      retainedSelectors: [],
-      blockers: [],
-      allowed: true,
-    }),
+  previewLinkChange: (request) =>
+    Effect.succeed(
+      result<LinkChangeImpact>({
+        kind: "link-change",
+        collection: request.collection,
+        target: request.target,
+        owner: owner(`/collections/${request.collection}/links/0`, request.level),
+        linked: request.linked,
+        members: [],
+        disappearingSelectors: [],
+        retainedSelectors: [],
+        blockers: [],
+        allowed: true,
+      }),
+    ),
   previewCollectionRemoval: unsupported,
   setUse: unsupported,
   addUse: unsupported,
   removeUse: unsupported,
   previewCollectionUse: unsupported,
-  setManagedOpenCode: async (
-    _environment: import("@skctl/core").CoreOptions,
-    { level, managed },
-  ) => {
-    if (projection.effective.status !== "complete") return unsupported();
-    projection = {
-      ...projection,
-      effective: { ...projection.effective, managed },
-    };
-    return result({ level, file: owner("", level).file, changed: true });
-  },
 };
 // Installed effects are intercepted before mounting. No pass-through to a real Core.
 // Failure/delay is selected by exact `family.method`, so no fixture-only UI keys steal inputs.
 const failOnce = new Set((process.env.TUI_FIXTURE_FAIL_ONCE ?? "").split(",").filter(Boolean));
 const delay = Number(process.env.TUI_FIXTURE_DELAY_MS ?? 0);
 if (!Number.isFinite(delay) || delay < 0 || delay > 10000) throw new Error("Invalid fixture delay");
+// Keep the fixture-side completion visible even after the App cancels its request.
 const ignoreAbort = process.env.TUI_FIXTURE_IGNORE_ABORT === "1";
 const counts = new Map<string, number>();
 let sequence = 0;
+const errors: unknown[] = [];
 let writes = Promise.resolve();
 function record(event: object) {
-  writes = writes.then(() =>
-    appendFile(output, JSON.stringify({ pid: process.pid, ...event }) + "\n"),
-  );
+  // Focus events cannot await I/O. Keep the queue usable through the final exit record.
+  writes = writes
+    .then(() => appendFile(output, JSON.stringify({ pid: process.pid, ...event }) + "\n"))
+    .catch((error) => {
+      if (!errors.length) errors.push(error);
+    });
   return writes;
 }
-async function waitForResponse(
-  options:
-    | {
-        readonly signal?: AbortSignal;
-      }
-    | undefined,
-  method: string,
-) {
-  const signal = ignoreAbort ? undefined : options?.signal;
-  if (signal?.aborted) throw new SkctlError("CANCELLED", `Fixture request cancelled: ${method}`);
-  if (!delay) return;
-  await new Promise<void>((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout>;
-    let abort: () => void;
-    const finish = (error?: Error) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      if (error) reject(error);
-      else resolve();
-    };
-    abort = () => finish(new SkctlError("CANCELLED", `Fixture request cancelled: ${method}`));
-    timer = setTimeout(() => finish(), delay);
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) abort();
-  });
-}
-await record({ phase: "start", failOnce: [...failOnce], delay, ignoreAbort });
-function traced<T extends object>(family: string, port: T): T {
-  return new Proxy(port, {
-    get(target, property, receiver) {
-      const value = Reflect.get(target, property, receiver);
-      if (typeof value !== "function") return value;
-      return async (...args: unknown[]) => {
-        const method = `${family}.${String(property)}`;
+const describeFailure = (cause: Cause.Cause<unknown>) => {
+  if (Cause.hasInterruptsOnly(cause)) return "Interrupted";
+  const failure = Cause.findError(cause);
+  if (failure._tag === "Success" && failure.success instanceof Error)
+    return failure.success.message;
+  return "Operation failed";
+};
+const isolated = new Proxy(core, {
+  get(target, property, receiver) {
+    const value = Reflect.get(target, property, receiver);
+    if (typeof value !== "function") return value;
+    return (...args: unknown[]) =>
+      Effect.suspend(() => {
+        const method = `core.${String(property)}`;
         const call = ++sequence;
         counts.set(method, (counts.get(method) ?? 0) + 1);
-        await record({ phase: "call", call, method, request: args[1], count: counts.get(method) });
-        try {
-          await waitForResponse(
-            args[2] as
-              | {
-                  readonly signal?: AbortSignal;
-                }
-              | undefined,
-            method,
-          );
-          if (failOnce.delete(method))
-            throw new SkctlError("PROVIDER_UNAVAILABLE", `Fixture fail-once: ${method}`);
-          const valueResult = await value.apply(target, args);
-          await record({ phase: "success", call, method });
-          return valueResult;
-        } catch (error) {
-          await record({ phase: "failure", call, method, error: String(error) });
-          throw error;
-        }
-      };
-    },
-  });
-}
-// Deliberately does not honor AbortSignal: late completion probes App's stale-request guards.
-const isolated = traced("core", core);
-const renderer = await createCliRenderer({
-  screenMode: "alternate-screen",
-  exitOnCtrlC: false,
-  useMouse: true,
-  consoleMode: "disabled",
+        void record({ phase: "call", call, method, request: args[0], count: counts.get(method) });
+        const program = Effect.onExit(
+          Effect.flatMap(
+            delay ? Effect.sleep(delay) : Effect.void,
+            (): Effect.Effect<unknown, unknown> => {
+              if (failOnce.delete(method))
+                return Effect.fail(
+                  new ProviderUnavailable({ message: `Fixture fail-once: ${method}` }),
+                );
+              return value.apply(target, args);
+            },
+          ),
+          (exit) =>
+            Effect.promise(() =>
+              record(
+                Exit.isSuccess(exit)
+                  ? { phase: "success", call, method }
+                  : { phase: "failure", call, method, error: describeFailure(exit.cause) },
+              ),
+            ),
+        );
+        return ignoreAbort ? Effect.uninterruptible(program) : program;
+      });
+  },
 });
-renderer.on("focused_renderable", (target) => {
-  void record({ phase: "focus", id: target && "id" in target ? target.id : undefined });
-});
-let exiting = false;
-const exit = () => {
-  if (!exiting) {
-    exiting = true;
-    renderer.destroy();
-  }
+const unsupportedIntegration = async (): Promise<never> => {
+  throw new Error(unsupportedMessage);
 };
-const destroyed = new Promise<void>((resolve) => renderer.on("destroy", resolve));
+
+await mkdir("tmp/tui-interaction-audit", { recursive: true });
+await record({ phase: "start", failOnce: [...failOnce], delay, ignoreAbort });
+if (errors.length) throw errors[0];
+const stateDirectory = await mkdtemp(join(tmpdir(), "sktui-interaction-state-"));
 try {
-  await render(() => <App core={isolated} exit={exit} />, renderer);
-  await destroyed;
-} finally {
-  exit();
-  await record({ phase: "exit", counts: Object.fromEntries(counts) });
+  process.env.SKCTL_STATE_DIR = join(stateDirectory, "state");
+  process.env.SKTUI_UPDATE_SCHEDULE_DIR = join(stateDirectory, "schedule");
+  process.env.XDG_CONFIG_HOME = join(stateDirectory, "config");
+  const renderer = await createCliRenderer({
+    screenMode: "alternate-screen",
+    exitOnCtrlC: false,
+    useMouse: true,
+    consoleMode: "disabled",
+  });
+  renderer.on("focused_renderable", (target) => {
+    void record({ phase: "focus", id: target && "id" in target ? target.id : undefined });
+  });
+  await runTui(
+    { cwd: "/virtual/project" },
+    {
+      renderer,
+      core: isolated,
+      integrations: {
+        inspect: unsupportedIntegration,
+        connect: unsupportedIntegration,
+        disconnect: unsupportedIntegration,
+      },
+    },
+  );
+} catch (error) {
+  errors.unshift(error);
 }
+await record({ phase: "exit", counts: Object.fromEntries(counts) });
+await rm(stateDirectory, { recursive: true, force: true }).catch((error) => errors.push(error));
+if (errors.length) throw errors[0];

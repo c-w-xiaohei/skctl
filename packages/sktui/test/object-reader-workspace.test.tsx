@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { ScrollBoxRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerContent, readerProjection } from "./installed-reader.fixture";
 import { enterLive, live, parsedEnter, waitForReaderBody } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 async function enterFirstSkill(setup: Awaited<ReturnType<typeof testRender>>) {
   await setup.waitFor(() => !!setup.renderer.root.findDescendantById("installed-skill-browser"));
@@ -17,8 +19,9 @@ test("Reader exposes Content and Resources tabs with target-local maintenance in
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -55,8 +58,9 @@ test("compact Reader retains a useful reading viewport at 43 by 13", async () =>
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />

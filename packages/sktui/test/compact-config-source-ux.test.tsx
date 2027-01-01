@@ -6,6 +6,7 @@ import { openMainPage } from "./main-page-controls";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
 import { openSettingsCategory } from "./settings-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 function countById(root: BaseRenderable, id: string): number {
   const visit = (node: BaseRenderable): number =>
@@ -62,7 +63,7 @@ test("RENDER compact Global Sources shows selection/list and reveals every sourc
     effective: { ...base.effective, sources: effectiveSources },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     {
       width: 80,
       height: 16,
@@ -129,7 +130,7 @@ test("RENDER compact empty Config Sources keeps the add action in the bounded wo
     ),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     {
       width: 80,
       height: 16,
@@ -178,7 +179,7 @@ test("RENDER compact populated Config Sources has one list action owner and keep
     ),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     {
       width: 80,
       height: 16,

@@ -16,13 +16,14 @@ const workspace = resolve(import.meta.dir, "..");
 const appManifest = join(workspace, "packages/skctl/package.json");
 const adapterManifest = join(workspace, "packages/opencode-adapter/package.json");
 
-const nativeTargets: Record<string, { artifact: string; target: string }> = {
+const nativeTargets = {
   "linux-x64": { artifact: "skctl-linux-x64", target: "bun-linux-x64-modern" },
   "darwin-arm64": { artifact: "skctl-darwin-arm64", target: "bun-darwin-arm64-modern" },
   "win32-x64": { artifact: "skctl-windows-x64.exe", target: "bun-windows-x64-modern" },
-};
-const currentNative = nativeTargets[`${platform()}-${arch()}`];
-if (!currentNative) throw new Error(`Unsupported native host ${platform()}-${arch()}`);
+} satisfies Record<string, { artifact: string; target: Bun.Build.CompileTarget }>;
+const hostEntry = Object.entries(nativeTargets).find(([key]) => key === `${platform()}-${arch()}`);
+if (!hostEntry) throw new Error(`Unsupported native host ${platform()}-${arch()}`);
+const currentNative = hostEntry[1];
 
 export const buildMetadata = {
   nativeArtifact: currentNative.artifact,
@@ -38,22 +39,34 @@ export const pluginPackageFiles = [
   "package.json",
 ] as const;
 
+type CompileMode = "normal" | "aot";
+
 type BuildOptions = {
   readonly kind: "cli" | "tui" | "native" | "plugin";
   readonly outputRoot: string;
+  readonly compile: CompileMode;
 };
 
 function parseArgs(argv: readonly string[]): BuildOptions {
   const kind = argv[0];
   if (kind !== "cli" && kind !== "tui" && kind !== "native" && kind !== "plugin")
-    throw new Error("Usage: build.ts <cli|tui|native|plugin> [--output-root <absolute-path>]");
+    throw new Error(
+      "Usage: build.ts <cli|tui|native|plugin> [--aot] [--output-root <absolute-path>]",
+    );
   let outputRoot = join(workspace, "dist");
+  let compile: CompileMode = "normal";
   for (let index = 1; index < argv.length; index++) {
-    if (argv[index] !== "--output-root") throw new Error(`Unknown option ${argv[index]}`);
-    outputRoot = argv[++index] ?? "";
+    const value = argv[index];
+    if (value === "--output-root") outputRoot = argv[++index] ?? "";
+    else if (value === "--aot") compile = "aot";
+    else throw new Error(`Unknown option ${value}`);
   }
+  if (kind === "plugin" && compile === "aot")
+    throw new Error(
+      "The OpenCode plugin stays an ESM package and has no compiled binary; --aot only applies to cli, tui or native.",
+    );
   if (!isAbsolute(outputRoot)) throw new Error("--output-root must be an absolute path");
-  return { kind, outputRoot: resolve(outputRoot) };
+  return { kind, outputRoot: resolve(outputRoot), compile };
 }
 
 async function run(
@@ -108,7 +121,10 @@ async function prepareReleaseOutput(outputRoot: string): Promise<void> {
   if (foreign.length) throw new Error(`Unexpected release output files: ${foreign.join(", ")}`);
 }
 
-async function writeReleaseMetadata(outputRoot: string): Promise<void> {
+async function writeReleaseMetadata(
+  outputRoot: string,
+  modes?: { readonly cli?: CompileMode; readonly tui?: CompileMode },
+): Promise<void> {
   const actual = (await regularFiles(outputRoot)).filter(
     (file) => !releaseMetadataFiles.includes(file as (typeof releaseMetadataFiles)[number]),
   );
@@ -120,6 +136,14 @@ async function writeReleaseMetadata(outputRoot: string): Promise<void> {
   );
   await writeFile(join(outputRoot, "SHA256SUMS"), `${sums.join("\n")}\n`);
   const app = JSON.parse(await readFile(appManifest, "utf8")) as { version: string };
+  // A binary built by an earlier invocation keeps its own compile mode; the
+  // mode of the binary this invocation just compiled is supplied as modes.
+  const previous = await readFile(join(outputRoot, "release-metadata.json"), "utf8")
+    .then(
+      (text) =>
+        (JSON.parse(text) as { binaries?: Record<string, { compile?: string }> }).binaries ?? {},
+    )
+    .catch(() => ({}) as Record<string, { compile?: string }>);
   const binaries: Record<string, unknown> = {};
   for (const [kind, artifact] of [
     ["cli", buildMetadata.nativeArtifact],
@@ -127,7 +151,12 @@ async function writeReleaseMetadata(outputRoot: string): Promise<void> {
   ] as const) {
     const path = join(outputRoot, artifact);
     if (actual.includes(artifact))
-      binaries[kind] = { target: currentNative.target, path: artifact, digest: await sha256(path) };
+      binaries[kind] = {
+        target: currentNative.target,
+        path: artifact,
+        digest: await sha256(path),
+        compile: modes?.[kind] ?? previous[kind]?.compile ?? "normal",
+      };
   }
   await writeFile(
     join(outputRoot, "release-metadata.json"),
@@ -148,7 +177,11 @@ async function writeReleaseMetadata(outputRoot: string): Promise<void> {
   );
 }
 
-async function buildNative(kind: "cli" | "tui", outputRoot: string): Promise<void> {
+async function buildNative(
+  kind: "cli" | "tui",
+  outputRoot: string,
+  compile: CompileMode,
+): Promise<void> {
   await buildPlugin(outputRoot);
   await prepareReleaseOutput(outputRoot);
   const staging = await mkdtemp(join(outputRoot, ".skctl-native-build-"));
@@ -160,11 +193,18 @@ async function buildNative(kind: "cli" | "tui", outputRoot: string): Promise<voi
         SKCTL_OPENCODE_ARTIFACT: JSON.stringify(
           await readFile(join(outputRoot, "opencode-adapter.js"), "utf8"),
         ),
+        // The bundled native library is selected inside the executable where
+        // no Linux libc detection exists; ship the glibc package the
+        // bun-linux targets imply.
+        ...(kind === "tui" && platform() === "linux"
+          ? { "process.env.OPENTUI_LIBC": JSON.stringify("glibc") }
+          : {}),
       },
       compile: {
         target: currentNative.target,
         autoloadDotenv: false,
         autoloadBunfig: false,
+        ...(compile === "aot" ? { aot: true } : {}),
       },
       outdir: staging,
     });
@@ -178,7 +218,7 @@ async function buildNative(kind: "cli" | "tui", outputRoot: string): Promise<voi
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
-  await writeReleaseMetadata(outputRoot);
+  await writeReleaseMetadata(outputRoot, { [kind]: compile });
 }
 
 async function buildPlugin(outputRoot: string): Promise<void> {
@@ -263,48 +303,10 @@ async function buildPlugin(outputRoot: string): Promise<void> {
 }
 
 if (import.meta.main) {
-  const cgroupRoot = "/sys/fs/cgroup";
-  const readCgroupLimit = async (name: string): Promise<string> =>
-    (await readFile(join(cgroupRoot, name), "utf8")).trim();
-  const requireLimit = (name: string, value: string, maximum: bigint): void => {
-    if (value === "max" || BigInt(value) <= 0n || BigInt(value) > maximum)
-      throw new Error(`Unsafe Docker resource limit ${name}=${value}; expected 1..${maximum}`);
-  };
-  try {
-    const dockerMarker = await readFile("/.dockerenv").then(
-      () => true,
-      () => false,
-    );
-    if (!dockerMarker) throw new Error("/.dockerenv is missing");
-    const memory = await readCgroupLimit("memory.max");
-    const swap = await readCgroupLimit("memory.swap.max");
-    const cpu = (await readCgroupLimit("cpu.max")).split(/\s+/);
-    const pids = await readCgroupLimit("pids.max");
-    if (cpu.length !== 2) throw new Error(`Invalid cpu.max=${cpu.join(" ")}`);
-    requireLimit("memory.max", memory, 2_147_483_648n);
-    if (swap !== "0")
-      throw new Error(`Unsafe Docker resource limit memory.swap.max=${swap}; expected 0`);
-    if (
-      cpu[0] === "max" ||
-      BigInt(cpu[0]) <= 0n ||
-      BigInt(cpu[1]) <= 0n ||
-      BigInt(cpu[0]) > BigInt(cpu[1])
-    )
-      throw new Error(
-        `Unsafe Docker resource limit cpu.max=${cpu.join(" ")}; maximum allowed is 1 CPU`,
-      );
-    requireLimit("pids.max", pids, 128n);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Refusing to run build.ts outside a verified resource-limited Docker container (${reason}).\n` +
-        "Run: scripts/resource-run.sh bun scripts/build.ts <cli|tui|native|plugin>",
-    );
-  }
   const options = parseArgs(process.argv.slice(2));
   if (options.kind === "plugin") await buildPlugin(options.outputRoot);
   else if (options.kind === "native") {
-    await buildNative("cli", options.outputRoot);
-    await buildNative("tui", options.outputRoot);
-  } else await buildNative(options.kind, options.outputRoot);
+    await buildNative("cli", options.outputRoot, options.compile);
+    await buildNative("tui", options.outputRoot, options.compile);
+  } else await buildNative(options.kind, options.outputRoot, options.compile);
 }

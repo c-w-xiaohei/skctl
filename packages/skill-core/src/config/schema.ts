@@ -1,84 +1,106 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import { sourceBindingSchema } from "../source/schema";
 import { collectionSchema } from "../collection/schema";
 
 export const schemaId = "https://skctl.dev/schema.json";
-export const configLevelSchema = v.picklist(["global", "project", "local"]);
-export const declarationProvenanceSchema = v.object({
+export const configLevelSchema = Schema.Literals(["global", "project", "local"]);
+export type ConfigLevel = typeof configLevelSchema.Type;
+
+export const declarationProvenanceSchema = Schema.Struct({
   level: configLevelSchema,
-  file: v.optional(v.string()),
-  pointer: v.optional(v.string()),
-  namespace: v.optional(v.string()),
+  file: Schema.optionalKey(Schema.String),
+  pointer: Schema.optionalKey(Schema.String),
+  namespace: Schema.optionalKey(Schema.String),
 });
+export type DeclarationProvenance = typeof declarationProvenanceSchema.Type;
+
 // Recursive declaration ownership needs one annotated fixed point for TypeScript.
-export type ConfigDeclarationOwner = Readonly<v.InferOutput<typeof declarationProvenanceSchema>> & {
+export interface ConfigDeclarationOwner {
+  readonly level: ConfigLevel;
   readonly file: string;
   readonly pointer: string;
+  readonly namespace?: string;
   readonly contribution?: {
     readonly configSource: ConfigDeclarationOwner;
-    readonly declaration: v.InferOutput<typeof declarationProvenanceSchema>;
+    readonly declaration: DeclarationProvenance;
   };
-};
-export const configDeclarationOwnerSchema: v.GenericSchema<ConfigDeclarationOwner> = v.object({
-  ...declarationProvenanceSchema.entries,
-  file: v.string(),
-  pointer: v.string(),
-  contribution: v.optional(
-    v.object({
-      configSource: v.lazy(() => configDeclarationOwnerSchema),
+}
+export const configDeclarationOwnerSchema: Schema.Codec<ConfigDeclarationOwner> = Schema.Struct({
+  level: configLevelSchema,
+  file: Schema.String,
+  pointer: Schema.String,
+  namespace: Schema.optionalKey(Schema.String),
+  contribution: Schema.optionalKey(
+    Schema.Struct({
+      configSource: Schema.suspend(
+        (): Schema.Codec<ConfigDeclarationOwner> => configDeclarationOwnerSchema,
+      ),
       declaration: declarationProvenanceSchema,
     }),
   ),
 });
-export const configSourceContributionRefSchema = v.object({
+
+export const configSourceContributionRefSchema = Schema.Struct({
   configSource: configDeclarationOwnerSchema,
   declaration: declarationProvenanceSchema,
 });
-export const configWriteResultSchema = v.object({
+export type ConfigSourceContributionRef = typeof configSourceContributionRefSchema.Type;
+
+export const configWriteResultSchema = Schema.Struct({
   level: configLevelSchema,
-  file: v.string(),
-  changed: v.boolean(),
+  file: Schema.String,
+  changed: Schema.Boolean,
 });
-export const proxyOriginCheck = v.check((value: string) => {
-  const literal = /^https?:\/\/([^/?#]+)\/?$/iu.exec(value);
-  if (
-    !literal ||
-    literal[1]!.endsWith(":") ||
-    // eslint-disable-next-line no-control-regex -- Proxy URLs must not contain control bytes.
-    /\s|[\u0000-\u001f\u007f]/u.test(value) ||
-    value.includes("\\")
-  )
-    return false;
-  try {
-    const url = new URL(value);
-    return (
-      ["http:", "https:"].includes(url.protocol) &&
-      !!url.hostname &&
-      !value.includes("?") &&
-      !value.includes("#") &&
-      url.pathname === "/"
-    );
-  } catch {
-    return false;
-  }
-}, "Expected an HTTP(S) proxy origin");
-export const proxyUrlSchema = v.pipe(v.string(), v.minLength(1), proxyOriginCheck);
+export type ConfigWriteResult = typeof configWriteResultSchema.Type;
+
+export const proxyOriginCheck = Schema.makeFilter(
+  (value: string) => {
+    const literal = /^https?:\/\/([^/?#]+)\/?$/iu.exec(value);
+    if (
+      !literal ||
+      literal[1]!.endsWith(":") ||
+      // eslint-disable-next-line no-control-regex -- Proxy URLs must not contain control bytes.
+      /\s|[\u0000-\u001f\u007f]/u.test(value) ||
+      value.includes("\\")
+    )
+      return false;
+    try {
+      const url = new URL(value);
+      return (
+        ["http:", "https:"].includes(url.protocol) &&
+        !!url.hostname &&
+        !value.includes("?") &&
+        !value.includes("#") &&
+        url.pathname === "/"
+      );
+    } catch {
+      return false;
+    }
+  },
+  { message: "Expected an HTTP(S) proxy origin" },
+);
+// The format annotation precedes checks so it survives into generated JSON Schema.
+export const proxyUrlSchema = Schema.String.annotate({ format: "http-proxy-url" }).check(
+  Schema.isMinLength(1),
+  proxyOriginCheck,
+);
+
 const declarationProperties = {
-  sources: v.optional(v.record(v.string(), sourceBindingSchema)),
-  collections: v.optional(v.record(v.string(), collectionSchema)),
+  sources: Schema.optionalKey(Schema.Record(Schema.String, sourceBindingSchema)),
+  collections: Schema.optionalKey(Schema.Record(Schema.String, collectionSchema)),
 };
 const hostProperties = {
-  $schema: v.optional(v.literal(schemaId)),
-  agents: v.optional(v.strictObject({ opencode: v.literal("managed") })),
-  configSources: v.optional(v.record(v.string(), sourceBindingSchema)),
+  $schema: Schema.optionalKey(Schema.Literal(schemaId)),
+  agents: Schema.optionalKey(Schema.Struct({ opencode: Schema.Literal("managed") })),
+  configSources: Schema.optionalKey(Schema.Record(Schema.String, sourceBindingSchema)),
   ...declarationProperties,
-  use: v.optional(v.array(v.string())),
+  use: Schema.optionalKey(Schema.Array(Schema.String)),
 };
-export const reusableConfigSchema = v.strictObject(declarationProperties);
-export const projectConfigSchema = v.strictObject(hostProperties);
-export const userConfigSchema = v.strictObject({
+export const reusableConfigSchema = Schema.Struct(declarationProperties);
+export const projectConfigSchema = Schema.Struct(hostProperties);
+export const userConfigSchema = Schema.Struct({
   ...hostProperties,
-  network: v.optional(v.strictObject({ proxy: v.optional(proxyUrlSchema) })),
+  network: Schema.optionalKey(Schema.Struct({ proxy: Schema.optionalKey(proxyUrlSchema) })),
 });
 export const configSchemaFor = (scope: "global" | "project" | "local" | "reusable") =>
   scope === "global"
@@ -86,5 +108,23 @@ export const configSchemaFor = (scope: "global" | "project" | "local" | "reusabl
     : scope === "reusable"
       ? reusableConfigSchema
       : projectConfigSchema;
-export type ConfigDocument = v.InferOutput<typeof userConfigSchema>;
-export type ReusableConfigDocument = v.InferOutput<typeof reusableConfigSchema>;
+export type ConfigDocument = typeof userConfigSchema.Type;
+export type ReusableConfigDocument = typeof reusableConfigSchema.Type;
+
+// Disclosure settings document: shares neither keys nor semantics with the host configuration; `use` stays a plain string array in the host file.
+export const discloseLevelSchema = Schema.Literals(["description", "body"]);
+export const collectionDisclosureSettingsSchema = Schema.Struct({
+  disclose: Schema.optionalKey(discloseLevelSchema),
+  description: Schema.optionalKey(Schema.String),
+});
+export const skillDisclosureSettingsSchema = Schema.Struct({
+  source: Schema.String,
+  path: Schema.String,
+  disclose: Schema.optionalKey(discloseLevelSchema),
+  description: Schema.optionalKey(Schema.String),
+});
+export const agentConfigSchema = Schema.Struct({
+  collections: Schema.optionalKey(Schema.Record(Schema.String, collectionDisclosureSettingsSchema)),
+  skills: Schema.optionalKey(Schema.Record(Schema.String, skillDisclosureSettingsSchema)),
+});
+export type AgentConfigDocument = typeof agentConfigSchema.Type;

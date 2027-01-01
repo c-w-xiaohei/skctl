@@ -480,7 +480,9 @@ test("long installed address remains readable without consuming the compact revi
     expect(scroll.scrollHeight).toBeGreaterThan(scroll.viewport.height);
     const target = setup.renderer.root.findDescendantById("installed-review-target");
     expect(!!target).toBe(true);
-    expect(target!.parent === scroll.content).toBe(true);
+    // Since OpenTUI 0.9 the content facade forwards inserts to the ScrollBox
+    // itself, which is what children report as their parent.
+    expect(target!.parent === scroll).toBe(true);
     const confirm = setup.renderer.root.findDescendantById("installed-skill-review-confirm")!;
     expect(confirm.screenY + confirm.height).toBeLessThanOrEqual(12);
   } finally {

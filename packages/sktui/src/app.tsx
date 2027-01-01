@@ -1,6 +1,10 @@
 import * as api from "@skctl/core";
 import { resolve as resolvePath } from "node:path";
+import { withTuiCore, type CoreBoundary } from "./core-runtime";
 import {
+  CliRenderEvents,
+  type CliRenderer,
+  type CliRendererErrorEvent,
   createCliRenderer,
   InputRenderable,
   SelectRenderable,
@@ -10,6 +14,8 @@ import {
 import { onResize, render, useKeyboard, useRenderer } from "@opentui/solid";
 import {
   batch,
+  catchError,
+  type ComponentProps,
   createEffect,
   createMemo,
   createSignal,
@@ -102,6 +108,7 @@ import {
   isPlainNavKey,
   matchesCommandShortcut,
   parseNavKey,
+  QUERY_INPUT_OWNERS,
   resolve,
   resolveEscape,
 } from "./navigation";
@@ -416,9 +423,11 @@ type AppOverlayPayload =
     };
 export function App(props: {
   readonly core: TuiCore;
-  readonly environment?: api.CoreOptions;
+  readonly boundary: CoreBoundary;
+  readonly environment?: api.CoreEnvironment;
   readonly exit: () => void;
   readonly integrations?: IntegrationsApi;
+  readonly onSessionTeardown?: (pending: Promise<void>) => void;
 }) {
   const operation = createOperationState();
   const [overlaySession, setOverlaySession] = createSignal(createOverlaySession());
@@ -432,14 +441,10 @@ export function App(props: {
   const [transition, setTransition] = createSignal<string | undefined>();
   const environment = props.environment ?? { cwd: process.cwd() };
   const integrations = createIntegrationsState(props.integrations);
-  const readerOwner = createReaderOwner(
-    props.core,
-    () => {
-      if (physicalFocusOwner() === "reader-resource-content")
-        requestFocus("reader-resource-content");
-    },
-    environment,
-  );
+  const readerOwner = createReaderOwner(props.core, props.boundary, () => {
+    if (physicalFocusOwner() === "reader-resource-content") requestFocus("reader-resource-content");
+  });
+  onCleanup(readerOwner.dispose);
   const reader = readerOwner.current;
   const workspaceState = createWorkspaceState((selected) => {
     const address = selected
@@ -467,7 +472,7 @@ export function App(props: {
   const collectionsState = createCollectionsState();
   const configState = createConfigState();
   const renderer = useRenderer();
-  const stopThemeFollow = theme.follow(renderer);
+  onCleanup(theme.follow(renderer));
   const tokens = useTheme();
   const focus = createFocus("browser");
   const focusRegistry = focus.registry;
@@ -513,6 +518,7 @@ export function App(props: {
     setFocusVersion(version);
     syncPhysicalFocus(renderer.currentFocusedRenderable);
   });
+  onCleanup(stopFocusSubscription);
   const focusOwner = focus.desired;
   let readerFocusWasBlocked = false;
   let appliedFocusRevision = -1;
@@ -621,6 +627,7 @@ export function App(props: {
     }
   };
   renderer.on("focused_renderable", syncPhysicalFocus);
+  onCleanup(() => renderer.off("focused_renderable", syncPhysicalFocus));
   let route: ReturnType<typeof createRoute>;
   const skillWorkspace = () => workspaceState.section() === "skills";
   function cancelPendingShellFocus() {
@@ -809,8 +816,13 @@ export function App(props: {
         });
       },
     },
+    props.boundary,
     environment,
   );
+  onCleanup(() => {
+    const pending = Promise.try(effects.teardown);
+    props.onSessionTeardown?.(pending);
+  });
   const openUpdates = (entry: UpdateScopeEntry, check = false) => {
     const workspace = projection.workspace();
     if (!workspace) return;
@@ -3218,6 +3230,7 @@ export function App(props: {
     resize(renderer.width, renderer.height);
     const startupFocus = renderer.currentFocusedRenderable;
     void effects.refresh().then(() => {
+      if (renderer.isDestroyed) return;
       const workspace = projection.workspace();
       if (
         !overlayKind() &&
@@ -3349,11 +3362,21 @@ export function App(props: {
           gatedContent = { id: content.id, routeRevision: route.snapshot().revision };
         return;
       }
-      if (wasWide && width < 100 && physical && physical !== "browser" && physical !== "top-nav") {
+      // Focus owned by the list side must not auto-open the detail when narrowing.
+      const listFocus =
+        physical === "collection-tree" || (!!physical && QUERY_INPUT_OWNERS.includes(physical));
+      if (
+        wasWide &&
+        width < 100 &&
+        physical &&
+        physical !== "browser" &&
+        physical !== "top-nav" &&
+        !listFocus
+      ) {
         if (route.snapshot().destination === "workspace") {
           workspaceState.openDetail();
           requestFocus(
-            skillWorkspace()
+            skillWorkspace() || workspaceState.section() === "updates"
               ? physical
               : workspaceState.section() === "collections"
                 ? "inspector"
@@ -3389,6 +3412,14 @@ export function App(props: {
         requestFocus("browser");
         return;
       }
+      if (
+        wasWide &&
+        width < 100 &&
+        physical &&
+        listFocus &&
+        workspaceState.narrowLevel() === "detail"
+      )
+        workspaceState.showList();
       const remountReader =
         !wasTooSmall &&
         route.snapshot().destination === "workspace" &&
@@ -3442,16 +3473,9 @@ export function App(props: {
   renderer.on("frame", applyPendingFocus);
   onCleanup(() => {
     focusReconciliationRevision += 1;
-    shellFocusRevision += 1;
-    if (pendingShellFocus) renderer.off("frame", pendingShellFocus.listener);
-    pendingShellFocus = undefined;
+    cancelPendingShellFocus();
     routeBackBinding?.cleanup();
-    renderer.off("focused_renderable", syncPhysicalFocus);
     renderer.off("frame", applyPendingFocus);
-    stopThemeFollow();
-    stopFocusSubscription();
-    effects.teardown();
-    readerOwner.dispose();
   });
   const actionDestination = createMemo(() => route.snapshot().destination);
   const actions = createMemo(() =>
@@ -4738,7 +4762,7 @@ export function App(props: {
                           readerOwner.patch({ installationOpen: true });
                         }}
                         previewUpdate={props.core.previewUpdate}
-                        environment={environment}
+                        boundary={props.boundary}
                         onBrowseSources={() => {
                           const sources = projection.workspace()?.effective.sources ?? [];
                           if (!sources.length) {
@@ -5617,7 +5641,6 @@ export function App(props: {
                 >
                   <DataList
                     id="shell-pages-choices"
-                    focused
                     height={6}
                     showDescription={false}
                     options={mainPages.map((value) => ({
@@ -5626,6 +5649,11 @@ export function App(props: {
                       value,
                     }))}
                     selectedIndex={mainPages.indexOf(mainPage())}
+                    ref={(target) => {
+                      queueMicrotask(() => {
+                        if (!target.isDestroyed) target.focus();
+                      });
+                    }}
                     onSelect={(_index, option) => {
                       if (!option) return;
                       closeSession(overlaySession().revision, false);
@@ -6840,26 +6868,56 @@ export function App(props: {
     </Show>
   );
 }
-export async function runTui(environment: api.CoreOptions): Promise<void> {
-  const renderer = await createCliRenderer({
-    screenMode: "alternate-screen",
-    exitOnCtrlC: false,
-    useMouse: true,
-    consoleMode: "console-overlay",
-  });
-  let exiting = false;
-  const exit = () => {
-    if (!exiting) {
-      exiting = true;
-      renderer.destroy();
-    }
+
+/** A failed mount or frame starts shutdown. The renderer owner awaits native teardown. */
+export function mountApp(
+  renderer: CliRenderer,
+  props: ComponentProps<typeof App>,
+  onError: (error: unknown) => void,
+): Promise<void> {
+  const fail = (error: unknown) => {
+    onError(error);
+    renderer.destroy();
   };
-  const destroyed = new Promise<void>((resolve) => renderer.on("destroy", resolve));
-  try {
-    await render(() => <App core={api} environment={environment} exit={exit} />, renderer);
-  } catch (error) {
-    exit();
-    throw error;
-  }
-  await destroyed;
+  return render(() => {
+    const frameError = ({ error }: CliRendererErrorEvent) => fail(error);
+    renderer.once(CliRenderEvents.RENDER_ERROR, frameError);
+    onCleanup(() => renderer.off(CliRenderEvents.RENDER_ERROR, frameError));
+    return catchError(() => <App {...props} />, fail);
+  }, renderer).catch(fail);
+}
+
+export function runTui(
+  environment: api.CoreEnvironment,
+  options: {
+    readonly renderer?: CliRenderer;
+    readonly core?: TuiCore;
+    readonly integrations?: IntegrationsApi;
+  } = {},
+): Promise<void> {
+  return withTuiCore(environment, async (host) => {
+    const renderer =
+      options.renderer ??
+      (await createCliRenderer({
+        screenMode: "alternate-screen",
+        exitOnCtrlC: false,
+        useMouse: true,
+        consoleMode: "console-overlay",
+      }));
+    const errors: unknown[] = [];
+    const remember = (error: unknown) => errors.push(error);
+    const mounted = mountApp(
+      renderer,
+      {
+        ...host,
+        core: options.core ?? api,
+        integrations: options.integrations,
+        environment,
+        exit: () => renderer.destroy(),
+      },
+      remember,
+    );
+    await Promise.all([mounted.catch(remember), renderer.closed.catch(remember)]);
+    if (errors.length) throw errors[0];
+  });
 }

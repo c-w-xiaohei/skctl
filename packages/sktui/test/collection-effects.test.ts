@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Effect } from "effect";
 
 import { testEffects, directSourceCore, workspaceProjection } from "./direct-source.fixture";
 const owner = { level: "project" as const, file: "skctl.jsonc", pointer: "/collections/team" };
@@ -8,24 +9,29 @@ test("collection batch review passes its reviewed impact to editMembers once", a
   const base = directSourceCore(workspaceProjection());
   const collections: typeof base = {
     ...base,
-    previewMembershipBatch: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-      value: {
-        kind: "membership-batch",
-        collection: request.collection,
-        decision: { kind: "direct", owner },
-        additions: request.additions,
-        removals: request.removals,
-        affected: [],
-        blockers: [],
-        effectful: true,
-        allowed: true,
-      },
-      diagnostics: [],
-    }),
-    editMembers: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      calls.push({ method: "editMembers", request });
-      return { value: { level: "project", file: owner.file, changed: true }, diagnostics: [] };
-    },
+    previewMembershipBatch: (request) =>
+      Effect.succeed({
+        value: {
+          kind: "membership-batch",
+          collection: request.collection,
+          decision: { kind: "direct", owner },
+          additions: request.additions,
+          removals: request.removals,
+          affected: [],
+          blockers: [],
+          effectful: true,
+          allowed: true,
+        },
+        diagnostics: [],
+      }),
+    editMembers: (request) =>
+      Effect.suspend(() => {
+        calls.push({ method: "editMembers", request });
+        return Effect.succeed({
+          value: { level: "project", file: owner.file, changed: true },
+          diagnostics: [],
+        });
+      }),
   };
   const effects = testEffects({ ...base, ...collections });
   const review = await effects.previewCollection({
@@ -53,22 +59,31 @@ test("collection batch review passes its reviewed impact to editMembers once", a
 test("batch review snapshots its intent before preview and confirms the same additions and removals", async () => {
   calls.length = 0;
   const base = directSourceCore(workspaceProjection());
-  let resolvePreview!: (value: Awaited<ReturnType<typeof base.previewMembershipBatch>>) => void;
-  let observed: Parameters<typeof base.previewMembershipBatch>[1] | undefined;
+  let resolvePreview!: (
+    value: Effect.Success<ReturnType<typeof base.previewMembershipBatch>>,
+  ) => void;
+  let observed: Parameters<typeof base.previewMembershipBatch>[0] | undefined;
   const started = Promise.withResolvers<void>();
   const collections: typeof base = {
     ...base,
-    previewMembershipBatch: (_environment: import("@skctl/core").CoreOptions, request) => {
-      observed = request;
-      started.resolve();
-      return new Promise((resolve) => {
-        resolvePreview = resolve;
-      });
-    },
-    editMembers: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      calls.push({ method: "editMembers", request });
-      return { value: { level: "project", file: owner.file, changed: true }, diagnostics: [] };
-    },
+    previewMembershipBatch: (request) =>
+      Effect.suspend(() => {
+        observed = request;
+        started.resolve();
+        return Effect.callback<Effect.Success<ReturnType<typeof base.previewMembershipBatch>>>(
+          (resume) => {
+            resolvePreview = (value) => resume(Effect.succeed(value));
+          },
+        );
+      }),
+    editMembers: (request) =>
+      Effect.suspend(() => {
+        calls.push({ method: "editMembers", request });
+        return Effect.succeed({
+          value: { level: "project", file: owner.file, changed: true },
+          diagnostics: [],
+        });
+      }),
   };
   const effects = testEffects({ ...base, ...collections });
   const additions = [{ name: "guide", address: { source: "team-main", path: "guide" } }];
@@ -125,36 +140,42 @@ test("Use review commits through UseCapability and only the live review", async 
   const base = directSourceCore(workspaceProjection());
   const use: typeof base = {
     ...base,
-    previewCollectionUse: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-      value: {
-        kind: "collection-use",
-        owner: { ...owner, pointer: "/use" },
-        oldCollections: [],
-        newCollections: request.collections,
-        affectedSelectors: [],
-        newlyExposed: [],
-        removedAtOwner: [],
-        retained: [],
-        alternateOwners: [],
-        currentComplete: true,
-        proposedComplete: true,
-        blockers: [],
-        allowed: true,
-      },
-      diagnostics: [],
-    }),
-    setUse: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      calls.push({ method: "use.set", request });
-      return {
+    previewCollectionUse: (request) =>
+      Effect.succeed({
         value: {
-          level: "project",
-          file: owner.file,
-          changed: true,
-          use: { before: [], after: [...request.collections] },
+          kind: "collection-use",
+          scope: "captured-workspace",
+          limitation:
+            "Only the captured workspace is inspected; other projects and external consumers are not rewritten.",
+          baseline: "fixture-baseline",
+          owner: { ...owner, pointer: "/use" },
+          oldCollections: [],
+          newCollections: request.collections,
+          affectedSelectors: [],
+          newlyExposed: [],
+          removedAtOwner: [],
+          retained: [],
+          alternateOwners: [],
+          currentComplete: true,
+          proposedComplete: true,
+          blockers: [],
+          allowed: true,
         },
         diagnostics: [],
-      };
-    },
+      }),
+    setUse: (request) =>
+      Effect.suspend(() => {
+        calls.push({ method: "use.set", request });
+        return Effect.succeed({
+          value: {
+            level: "project",
+            file: owner.file,
+            changed: true,
+            use: { before: [], after: [...request.collections] },
+          },
+          diagnostics: [],
+        });
+      }),
   };
   const effects = testEffects({ ...base, ...use });
   const review = await effects.previewCollection({
@@ -165,19 +186,27 @@ test("Use review commits through UseCapability and only the live review", async 
   if (review?.kind !== "collection-use") throw new Error("Expected Use review");
   expect(await effects.confirmCollection({ ...review })).toBe(false);
   expect(await effects.confirmCollection(review)).toBe(true);
-  expect(calls).toEqual([
-    { method: "use.set", request: { level: "project", collections: ["team"] } },
-  ]);
+  // The request carries the preview's impact verbatim: the controller submits
+  // declaration plus unchanged review evidence, never a bare declaration.
+  expect(calls).toHaveLength(1);
+  const submitted = (calls[0] as { method: string; request: Record<string, unknown> }).request;
+  expect(submitted.level).toBe("project");
+  expect(submitted.collections).toEqual(["team"]);
+  expect(submitted.reviewedImpact).toBe(review.impact);
 });
 test("collection creation bypasses preview and invokes create with its named request", async () => {
   calls.length = 0;
   const base = directSourceCore(workspaceProjection());
   const collections: typeof base = {
     ...base,
-    createCollection: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      calls.push({ method: "create", request });
-      return { value: { level: request.level, file: owner.file, changed: true }, diagnostics: [] };
-    },
+    createCollection: (request) =>
+      Effect.suspend(() => {
+        calls.push({ method: "create", request });
+        return Effect.succeed({
+          value: { level: request.level, file: owner.file, changed: true },
+          diagnostics: [],
+        });
+      }),
   };
   const effects = testEffects({ ...base, ...collections });
   expect(

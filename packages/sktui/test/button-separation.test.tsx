@@ -12,6 +12,7 @@ import type { WorkspaceView } from "@skctl/core";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import {
   InstalledSkillPreviewFailureOverlay,
@@ -19,6 +20,7 @@ import {
   CollectionCreateOverlay,
 } from "../src/operations";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { openMainPage } from "./main-page-controls";
 import {
@@ -118,17 +120,16 @@ async function mount(width: number, height = 24, adoptedConfig = false, agentCat
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => ({
-            address,
-            name: address.path,
-            description: "Installed instructions",
-            rawText: "Installed instructions",
-            markdownText: "Installed instructions",
-          }),
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed({
+              address,
+              name: address.path,
+              description: "Installed instructions",
+              rawText: "Installed instructions",
+              markdownText: "Installed instructions",
+            }),
         })}
         exit={() => {}}
       />
@@ -294,6 +295,10 @@ test("review-plan button spacing leaves a non-activating gap and keeps Cancel-fi
           intent: { kind: "collection-use", level: "project", collections: [] },
           impact: {
             kind: "collection-use",
+            scope: "captured-workspace",
+            limitation:
+              "Only the captured workspace is inspected; other projects and external consumers are not rewritten.",
+            baseline: "fixture-baseline",
             owner: { level: "project", file: "/config.jsonc", pointer: "/use" },
             oldCollections: [],
             newCollections: [],

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ConfigInvalid } from "@skctl/core";
 import type { ReaderState } from "../src/types";
 import { installedContent, pendingReader } from "./reader-owner.fixture";
 
@@ -78,7 +79,7 @@ test("Reader owner rejects a stale inactive failure without changing the active 
   owner.abandonResource();
   owner.select(beta);
   const current = owner.read(beta, "b.md");
-  reads[0]!.reject(new Error("late"));
+  reads[0]!.reject(new ConfigInvalid({ message: "late" }));
   await stale;
   expect(notices).toBe(0);
   expect(owner.current()).toMatchObject({ address: beta, selectedResource: "b.md" });
@@ -93,17 +94,18 @@ test("Reader owner accepts a current inactive failure only in that cached reader
   const { owner, reads } = pendingReader(() => {
     notices++;
   });
+  owner.select(beta);
+  const betaRead = owner.read(beta, "b.md");
+  reads[0]!.resolve({ kind: "text", path: "b.md", text: "beta", format: "text" });
+  await betaRead;
   owner.select(alpha);
   const pending = owner.read(alpha, "a.md");
   owner.select(beta);
-  const betaRead = owner.read(beta, "b.md");
-  reads[0]!.reject(new Error("alpha failed"));
+  reads[1]!.reject(new ConfigInvalid({ message: "alpha failed" }));
   await pending;
   expect(notices).toBe(0);
   expect(owner.current()).toMatchObject({ address: beta, selectedResource: "b.md" });
   expect(owner.cached(alpha)?.error?.message).toBe("alpha failed");
-  reads[1]!.resolve({ kind: "text", path: "b.md", text: "beta", format: "text" });
-  await betaRead;
   owner.dispose();
 });
 

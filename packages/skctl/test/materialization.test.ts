@@ -1,10 +1,12 @@
 import * as api from "@skctl/core";
+import { coreLayer } from "@skctl/core";
 import { expect, test } from "bun:test";
+import { Effect } from "effect";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMain } from "../src/main";
-import {} from "@skctl/core";
+
 test("CLI-001 public setup discovers and installs a Local Skill into a managed catalog", async () => {
   const root = await mkdtemp(join(tmpdir(), "skctl-cli-"));
   const state = join(root, "state");
@@ -38,11 +40,12 @@ test("CLI-001 public setup discovers and installs a Local Skill into a managed c
       ["--project", root, "use", "set", "engineering"],
     ] as const)
       expect(await runMain(argv, { cwd: root })).toBe(0);
-    const catalog = await api.browseCatalog(
-      { cwd: root, userConfigPath: global },
-      {
-        collection: "engineering",
-      },
+    const catalog = await Effect.runPromise(
+      api
+        .browseCatalog({
+          collection: "engineering",
+        })
+        .pipe(Effect.provide(coreLayer({ cwd: root, userConfigPath: global }))),
     );
     expect(catalog.value).toMatchObject({
       status: "available",

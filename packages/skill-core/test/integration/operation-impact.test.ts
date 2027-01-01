@@ -6,36 +6,40 @@ import { join } from "node:path";
 import { bindingDigest } from "../../src/source/identity";
 import { StateCoordinator } from "../../src/storage/state";
 import type { IdentityEvidence } from "../../src/storage/schema";
+import { Effect } from "effect";
+import { failure, run, runExit } from "../effect-kit";
 async function installRemoteReview(
   state: string,
   identityEvidence: IdentityEvidence = { status: "unavailable" },
 ) {
   const coordinator = new StateCoordinator(state),
-    current = await coordinator.read();
-  await coordinator.write(
-    {
-      configs: current.configs,
-      installed: [
-        ...current.installed.filter((item) => item.source !== "remote" || item.path !== "review"),
-        {
-          source: "remote",
-          path: "review",
-          name: "review",
-          description: "Review",
-          kind: "remote",
-          snapshotId: "a".repeat(64),
-          bindingDigest: bindingDigest({
-            kind: "github",
-            origin: "https://github.com/acme/skills",
-            root: "",
-            ref: "main",
-          }),
-          adoptedRevision: "b".repeat(40),
-          identityEvidence,
-        },
-      ],
-    },
-    current.generation,
+    current = await Effect.runPromise(coordinator.read());
+  await Effect.runPromise(
+    coordinator.write(
+      {
+        configs: current.configs,
+        installed: [
+          ...current.installed.filter((item) => item.source !== "remote" || item.path !== "review"),
+          {
+            source: "remote",
+            path: "review",
+            name: "review",
+            description: "Review",
+            kind: "remote",
+            snapshotId: "a".repeat(64),
+            bindingDigest: bindingDigest({
+              kind: "github",
+              origin: "https://github.com/acme/skills",
+              root: "",
+              ref: "main",
+            }),
+            adoptedRevision: "b".repeat(40),
+            identityEvidence,
+          },
+        ],
+      },
+      current.generation,
+    ),
   );
 }
 async function fixture(config = "{}\n") {
@@ -72,11 +76,14 @@ async function fixture(config = "{}\n") {
   }
 }
 async function registerLocalSource(core: Awaited<ReturnType<typeof fixture>>["core"]) {
-  await api.registerSource(core, {
-    level: "project",
-    id: "local",
-    binding: { kind: "local", path: "./skills", root: "" },
-  });
+  await run(
+    api.registerSource({
+      level: "project",
+      id: "local",
+      binding: { kind: "local", path: "./skills", root: "" },
+    }),
+    core,
+  );
 }
 function assertPublicImpact(value: unknown) {
   const forbidden = new Set([
@@ -108,7 +115,7 @@ test("MGMT-002 removes a direct zero-installed Source while preserving other dec
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    const empty = await api.previewSourceRemoval(value.core, { source: "local" });
+    const empty = await run(api.previewSourceRemoval({ source: "local" }), value.core);
     expect(empty.value).toMatchObject({
       kind: "source-removal",
       allowed: true,
@@ -116,15 +123,18 @@ test("MGMT-002 removes a direct zero-installed Source while preserving other dec
       installed: [],
     });
     assertPublicImpact(empty.value);
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "other",
-      binding: { kind: "local", path: "./other", root: "" },
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "other",
+        binding: { kind: "local", path: "./other", root: "" },
+      }),
+      value.core,
+    );
     const stateBefore = await Bun.file(join(value.state, "state.json"))
       .text()
       .catch(() => undefined);
-    await api.removeSource(value.core, { source: "local" });
+    await run(api.removeSource({ source: "local" }), value.core);
     const config = JSON.parse(await readFile(join(value.root, "skctl.jsonc"), "utf8"));
     expect(config.sources.local).toBeUndefined();
     expect(config.sources.other).toBeDefined();
@@ -141,18 +151,20 @@ test("MGMT-003 stale Source removal rejects newly installed owners then permits 
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    expect((await api.previewSourceRemoval(value.core, { source: "local" })).value.allowed).toBe(
-      true,
-    );
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
+    expect(
+      (await run(api.previewSourceRemoval({ source: "local" }), value.core)).value.allowed,
+    ).toBe(true);
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
     const configBefore = await readFile(join(value.root, "skctl.jsonc"), "utf8");
     const stateBefore = await readFile(join(value.state, "state.json"), "utf8");
-    await expect(api.removeSource(value.core, { source: "local" })).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-    });
+    expect(failure(await runExit(api.removeSource({ source: "local" }), value.core))).toMatchObject(
+      {
+        code: "CONFIG_CONFLICT",
+      },
+    );
     expect(await readFile(join(value.root, "skctl.jsonc"), "utf8")).toBe(configBefore);
     expect(await readFile(join(value.state, "state.json"), "utf8")).toBe(stateBefore);
-    const source = await api.previewSourceRemoval(value.core, { source: "local" });
+    const source = await run(api.previewSourceRemoval({ source: "local" }), value.core);
     expect(source.value).toMatchObject({
       allowed: false,
       installed: [{ source: "local", path: "review" }],
@@ -164,8 +176,8 @@ test("MGMT-003 stale Source removal rejects newly installed owners then permits 
       ],
     });
     assertPublicImpact(source.value);
-    await api.uninstallSkills(value.core, { source: "local", paths: ["review"] });
-    await api.removeSource(value.core, { source: "local" });
+    await run(api.uninstallSkills({ source: "local", paths: ["review"] }), value.core);
+    await run(api.removeSource({ source: "local" }), value.core);
     expect(JSON.parse(await readFile(join(value.root, "skctl.jsonc"), "utf8")).sources).toEqual({});
   } finally {
     await value.cleanup();
@@ -192,10 +204,13 @@ test("MGMT-010 Uninstall impact preserves repository-derived and Link origin pat
       canonicalOrigin: "https://github.com/acme/skills",
       originRelativeSkillRoot: "review",
     });
-    const impact = await api.previewUninstall(value.core, {
-      source: "remote",
-      paths: ["review"],
-    });
+    const impact = await run(
+      api.previewUninstall({
+        source: "remote",
+        paths: ["review"],
+      }),
+      value.core,
+    );
     expect(impact.value).toMatchObject({
       allowed: true,
       directMemberships: [],
@@ -211,8 +226,8 @@ test("MGMT-010 Uninstall impact preserves repository-derived and Link origin pat
       ],
     });
     assertPublicImpact(impact.value);
-    await api.uninstallSkills(value.core, { source: "remote", paths: ["review"] });
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toEqual([]);
+    await run(api.uninstallSkills({ source: "remote", paths: ["review"] }), value.core);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toEqual([]);
     expect(
       JSON.parse(await readFile(join(value.root, "skctl.jsonc"), "utf8")).sources.remote,
     ).toBeDefined();
@@ -224,47 +239,61 @@ test("MGMT-011 stale Uninstall rejects a new direct Membership without changing 
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
-    const uninstall = await api.previewUninstall(value.core, {
-      source: "local",
-      paths: ["review"],
-    });
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
+    const uninstall = await run(
+      api.previewUninstall({
+        source: "local",
+        paths: ["review"],
+      }),
+      value.core,
+    );
     expect(uninstall.value).toMatchObject({
       kind: "uninstall",
       allowed: true,
       installed: [{ source: "local", path: "review" }],
     });
     assertPublicImpact(uninstall.value);
-    await api.createCollection(value.core, { level: "project", collection: "team" });
-    await api.addMember(value.core, {
-      level: "project",
-      collection: "team",
-      name: "review",
-      address: { source: "local", path: "review" },
-    });
-    const blocked = await api.previewUninstall(value.core, {
-      source: "local",
-      paths: ["review"],
-    });
+    await run(api.createCollection({ level: "project", collection: "team" }), value.core);
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "team",
+        name: "review",
+        address: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
+    const blocked = await run(
+      api.previewUninstall({
+        source: "local",
+        paths: ["review"],
+      }),
+      value.core,
+    );
     expect(blocked.value).toMatchObject({
       allowed: false,
       directMemberships: [{ level: "project", pointer: "/collections/team/members/review" }],
     });
     const before = await readFile(join(value.root, "state", "state.json"), "utf8");
     const blockedConfig = await readFile(join(value.root, "skctl.jsonc"), "utf8");
-    await expect(
-      api.uninstallSkills(value.core, { source: "local", paths: ["review"] }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(api.uninstallSkills({ source: "local", paths: ["review"] }), value.core),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(join(value.root, "state", "state.json"), "utf8")).toBe(before);
     expect(await readFile(join(value.root, "skctl.jsonc"), "utf8")).toBe(blockedConfig);
-    await api.removeMember(value.core, {
-      level: "project",
-      collection: "team",
-      name: "review",
-      expectedAddress: { source: "local", path: "review" },
-    });
-    await api.uninstallSkills(value.core, { source: "local", paths: ["review"] });
-    expect((await api.getWorkspace(value.core)).value.installedSkills).toEqual([]);
+    await run(
+      api.removeMember({
+        level: "project",
+        collection: "team",
+        name: "review",
+        expectedAddress: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
+    await run(api.uninstallSkills({ source: "local", paths: ["review"] }), value.core);
+    expect((await run(api.getWorkspace(), value.core)).value.installedSkills).toEqual([]);
   } finally {
     await value.cleanup();
   }
@@ -289,20 +318,22 @@ test("MGMT-004 contributed Sources allow management reads but reject host remova
     );
     const core = { cwd: value.root };
     expect(
-      (await api.discoverSkills(core, { source: "shared/skills" })).value.candidates,
+      (await run(api.discoverSkills({ source: "shared/skills" }), core)).value.candidates,
     ).toMatchObject([{ path: "review" }]);
-    await api.installSkills(core, { source: "shared/skills", paths: ["review"] });
+    await run(api.installSkills({ source: "shared/skills", paths: ["review"] }), core);
     expect(
-      (await api.checkUpdate(core, { source: "shared/skills" })).value.unchanged.map(
+      (await run(api.checkUpdate({ source: "shared/skills" }), core)).value.unchanged.map(
         (item) => item.path,
       ),
     ).toEqual(["review"]);
-    await expect(api.previewSourceRemoval(core, { source: "shared/skills" })).rejects.toMatchObject(
-      {
-        code: "INVALID_ARGUMENT",
-      },
-    );
-    await expect(api.removeSource(core, { source: "shared/skills" })).rejects.toMatchObject({
+    expect(
+      failure(await runExit(api.previewSourceRemoval({ source: "shared/skills" }), core)),
+    ).toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
+    expect(
+      failure(await runExit(api.removeSource({ source: "shared/skills" }), core)),
+    ).toMatchObject({
       code: "INVALID_ARGUMENT",
     });
   } finally {
@@ -313,58 +344,78 @@ test("MGMT-018/019/020/021 Link, Use, and Collection impacts retain exact declar
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
     for (const collection of ["source", "target"])
-      await api.createCollection(value.core, { level: "project", collection });
-    await api.addMember(value.core, {
-      level: "project",
-      collection: "target",
-      name: "review",
-      address: { source: "local", path: "review" },
-    });
-    const add = await api.previewLinkChange(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: true,
-    });
+      await run(api.createCollection({ level: "project", collection }), value.core);
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "target",
+        name: "review",
+        address: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
+    const add = await run(
+      api.previewLinkChange({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: true,
+      }),
+      value.core,
+    );
     expect(add.value).toMatchObject({
       allowed: true,
       members: [{ name: "review", address: { source: "local", path: "review" } }],
     });
-    await api.setLink(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: true,
-    });
-    const remove = await api.previewLinkChange(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: false,
-    });
+    await run(
+      api.setLink({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: true,
+      }),
+      value.core,
+    );
+    const remove = await run(
+      api.previewLinkChange({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: false,
+      }),
+      value.core,
+    );
     expect(remove.value.disappearingSelectors).toMatchObject([{ selector: "source:review" }]);
-    await api.setUse(value.core, { level: "project", collections: ["source"] });
-    const use = await api.previewCollectionUse(value.core, {
-      level: "project",
-      collections: ["target"],
-    });
+    await run(api.setUse({ level: "project", collections: ["source"] }), value.core);
+    const use = await run(
+      api.previewCollectionUse({
+        level: "project",
+        collections: ["target"],
+      }),
+      value.core,
+    );
     expect(use.value).toMatchObject({
       allowed: true,
       affectedSelectors: [{ selector: "target:review" }],
     });
-    const removal = await api.previewCollectionRemoval(value.core, {
-      level: "project",
-      collection: "target",
-    });
+    const removal = await run(
+      api.previewCollectionRemoval({
+        level: "project",
+        collection: "target",
+      }),
+      value.core,
+    );
     expect(removal.value).toMatchObject({
       allowed: false,
       blockers: [{ reason: "link", owner: { pointer: "/collections/source/links/0" } }],
     });
-    await expect(
-      api.removeCollection(value.core, { level: "project", collection: "target" }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(api.removeCollection({ level: "project", collection: "target" }), value.core),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
   } finally {
     await value.cleanup();
   }
@@ -381,12 +432,15 @@ test("MGMT-020 Collection Use reports selected-owner deltas, completeness, and a
   );
   try {
     await registerLocalSource(value.core);
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
     await writeFile(join(value.root, "skctl.local.jsonc"), JSON.stringify({ use: ["other"] }));
-    const impact = await api.previewCollectionUse(value.core, {
-      level: "project",
-      collections: ["other"],
-    });
+    const impact = await run(
+      api.previewCollectionUse({
+        level: "project",
+        collections: ["other"],
+      }),
+      value.core,
+    );
     expect(impact.value).toMatchObject({
       newlyExposed: [{ selector: "other:review" }],
       removedAtOwner: [{ selector: "team:review" }],
@@ -414,21 +468,30 @@ test("MGMT-026 keeps Membership Link and Use removal choices distinct", async ()
     }),
   );
   try {
-    const membership = await api.previewMembershipRemoval(value.core, {
-      level: "project",
-      collection: "direct",
-      name: "review",
-    });
-    const link = await api.previewLinkChange(value.core, {
-      level: "project",
-      collection: "linked",
-      target: "direct",
-      linked: false,
-    });
-    const use = await api.previewCollectionUse(value.core, {
-      level: "project",
-      collections: ["direct"],
-    });
+    const membership = await run(
+      api.previewMembershipRemoval({
+        level: "project",
+        collection: "direct",
+        name: "review",
+      }),
+      value.core,
+    );
+    const link = await run(
+      api.previewLinkChange({
+        level: "project",
+        collection: "linked",
+        target: "direct",
+        linked: false,
+      }),
+      value.core,
+    );
+    const use = await run(
+      api.previewCollectionUse({
+        level: "project",
+        collections: ["direct"],
+      }),
+      value.core,
+    );
     expect(membership.value.kind).toBe("membership-removal");
     expect(link.value).toMatchObject({
       kind: "link-change",
@@ -447,23 +510,32 @@ test("MGMT-021 Collection removal distinguishes selected ownership and retained 
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
-    await api.createCollection(value.core, { level: "project", collection: "team" });
-    await api.addMember(value.core, {
-      level: "project",
-      collection: "team",
-      name: "review",
-      address: { source: "local", path: "review" },
-    });
-    const wrongLevel = await api.previewCollectionRemoval(value.core, {
-      level: "local",
-      collection: "team",
-    });
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
+    await run(api.createCollection({ level: "project", collection: "team" }), value.core);
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "team",
+        name: "review",
+        address: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
+    const wrongLevel = await run(
+      api.previewCollectionRemoval({
+        level: "local",
+        collection: "team",
+      }),
+      value.core,
+    );
     expect(wrongLevel.value).toMatchObject({ decision: { kind: "missing" }, allowed: false });
-    const impact = await api.previewCollectionRemoval(value.core, {
-      level: "project",
-      collection: "team",
-    });
+    const impact = await run(
+      api.previewCollectionRemoval({
+        level: "project",
+        collection: "team",
+      }),
+      value.core,
+    );
     expect(impact.value).toMatchObject({
       allowed: true,
       disappearingSelectors: [{ selector: "team:review" }],
@@ -479,10 +551,13 @@ test("MGMT-021 Collection removal reports exact outgoing Link dependencies", asy
     JSON.stringify({ collections: { source: { links: ["target"] }, target: {} } }),
   );
   try {
-    const impact = await api.previewCollectionRemoval(value.core, {
-      level: "project",
-      collection: "source",
-    });
+    const impact = await run(
+      api.previewCollectionRemoval({
+        level: "project",
+        collection: "source",
+      }),
+      value.core,
+    );
     expect(impact.value).toMatchObject({
       allowed: false,
       blockers: [{ reason: "link", owner: { pointer: "/collections/source/links/0" } }],
@@ -498,49 +573,68 @@ test("MGMT-021 Collection removal execution revalidates outgoing Links without c
   try {
     expect(
       (
-        await api.previewCollectionRemoval(value.core, {
-          level: "project",
-          collection: "source",
-        })
+        await run(
+          api.previewCollectionRemoval({
+            level: "project",
+            collection: "source",
+          }),
+          value.core,
+        )
       ).value.allowed,
     ).toBe(false);
     const blocked = await readFile(join(value.root, "skctl.jsonc"), "utf8");
-    await expect(
-      api.removeCollection(value.core, { level: "project", collection: "source" }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(api.removeCollection({ level: "project", collection: "source" }), value.core),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(join(value.root, "skctl.jsonc"), "utf8")).toBe(blocked);
-    await api.setLink(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: false,
-    });
+    await run(
+      api.setLink({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: false,
+      }),
+      value.core,
+    );
     expect(
       (
-        await api.previewCollectionRemoval(value.core, {
-          level: "project",
-          collection: "source",
-        })
+        await run(
+          api.previewCollectionRemoval({
+            level: "project",
+            collection: "source",
+          }),
+          value.core,
+        )
       ).value.allowed,
     ).toBe(true);
-    await api.setLink(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: true,
-    });
+    await run(
+      api.setLink({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: true,
+      }),
+      value.core,
+    );
     const stale = await readFile(join(value.root, "skctl.jsonc"), "utf8");
-    await expect(
-      api.removeCollection(value.core, { level: "project", collection: "source" }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(api.removeCollection({ level: "project", collection: "source" }), value.core),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(join(value.root, "skctl.jsonc"), "utf8")).toBe(stale);
-    await api.setLink(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: false,
-    });
-    await api.removeCollection(value.core, { level: "project", collection: "source" });
+    await run(
+      api.setLink({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: false,
+      }),
+      value.core,
+    );
+    await run(api.removeCollection({ level: "project", collection: "source" }), value.core);
     expect(await readFile(join(value.root, "skctl.jsonc"), "utf8")).not.toContain('"source"');
   } finally {
     await value.cleanup();
@@ -550,36 +644,48 @@ test("MGMT-013/015/026 previews direct membership ownership and alternate link p
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
     for (const collection of ["source", "target"])
-      await api.createCollection(value.core, { level: "project", collection });
-    await api.addMember(value.core, {
-      level: "project",
-      collection: "target",
-      name: "review",
-      address: { source: "local", path: "review" },
-    });
-    await api.setLink(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: true,
-    });
-    const add = await api.previewAddToCollection(value.core, {
-      level: "project",
-      collection: "target",
-      address: { source: "local", path: "review" },
-      name: "review",
-    });
+      await run(api.createCollection({ level: "project", collection }), value.core);
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "target",
+        name: "review",
+        address: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
+    await run(
+      api.setLink({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: true,
+      }),
+      value.core,
+    );
+    const add = await run(
+      api.previewAddToCollection({
+        level: "project",
+        collection: "target",
+        address: { source: "local", path: "review" },
+        name: "review",
+      }),
+      value.core,
+    );
     expect(add.value).toMatchObject({
       kind: "add-to-collection",
       decision: { kind: "direct", owner: { pointer: "/collections/target" } },
     });
-    const remove = await api.previewMembershipRemoval(value.core, {
-      level: "project",
-      collection: "target",
-      name: "review",
-    });
+    const remove = await run(
+      api.previewMembershipRemoval({
+        level: "project",
+        collection: "target",
+        name: "review",
+      }),
+      value.core,
+    );
     expect(remove.value).toMatchObject({
       kind: "membership-removal",
       decision: { kind: "direct", owner: { pointer: "/collections/target/members/review" } },
@@ -603,56 +709,74 @@ test("MGMT-013/015/016/017 expose owner-specific collection operations without U
   );
   try {
     const address = { source: "local", path: "review" };
-    const add = await api.previewAddToCollection(value.core, {
-      collection: "direct",
-      address,
-      name: "review",
-    });
+    const add = await run(
+      api.previewAddToCollection({
+        collection: "direct",
+        address,
+        name: "review",
+      }),
+      value.core,
+    );
     expect(add.value).toMatchObject({
       decision: { kind: "direct", owner: { pointer: "/collections/direct" } },
       intent: { owner: { pointer: "/collections/direct" }, address },
       allowed: true,
     });
-    const missing = await api.previewAddToCollection(value.core, {
-      collection: "missing",
-      address,
-      name: "review",
-    });
+    const missing = await run(
+      api.previewAddToCollection({
+        collection: "missing",
+        address,
+        name: "review",
+      }),
+      value.core,
+    );
     expect(missing.value).toMatchObject({ decision: { kind: "missing" }, allowed: false });
-    const removal = await api.previewMembershipRemoval(value.core, {
-      collection: "direct",
-      name: "review",
-    });
+    const removal = await run(
+      api.previewMembershipRemoval({
+        collection: "direct",
+        name: "review",
+      }),
+      value.core,
+    );
     expect(removal.value).toMatchObject({
       decision: { kind: "direct", owner: { pointer: "/collections/direct/members/review" } },
       disappearing: [{ selector: "direct:review" }],
     });
-    const linked = await api.previewMembershipRemoval(value.core, {
-      collection: "linked",
-      name: "review",
-    });
+    const linked = await run(
+      api.previewMembershipRemoval({
+        collection: "linked",
+        name: "review",
+      }),
+      value.core,
+    );
     expect(linked.value).toMatchObject({
       decision: { kind: "via-link" },
       linkActions: [{ owner: { pointer: "/collections/linked/links/0" } }],
     });
-    const imported = await api.previewImport(value.core, {
-      from: "direct",
-      into: "empty",
-      level: "project",
-    });
+    const imported = await run(
+      api.previewImport({
+        from: "direct",
+        into: "empty",
+        level: "project",
+      }),
+      value.core,
+    );
     expect(imported.value).toMatchObject({
       owner: { pointer: "/collections/empty" },
       additions: [{ name: "review", address }],
       conflicts: [],
       allowed: true,
     });
-    const reference = await api.previewAddReference(value.core, {
-      collection: "empty",
-      name: "docs",
-      target: "direct",
-      description: "Docs",
-      level: "project",
-    });
+    const reference = await run(
+      api.previewAddReference({
+        collection: "empty",
+        name: "docs",
+        target: "direct",
+        description: "Docs",
+        level: "project",
+      }),
+      value.core,
+    );
     expect(reference.value).toMatchObject({
       allowed: true,
       owner: { pointer: "/collections/empty" },
@@ -678,18 +802,24 @@ test("MGMT-013/015 reports repository-derived choices and preserves direct alter
   );
   try {
     const address = { source: "local", path: "review" };
-    const composed = await api.previewAddToCollection(value.core, {
-      collection: "acme/skills",
-      address,
-      name: "review",
-    });
+    const composed = await run(
+      api.previewAddToCollection({
+        collection: "acme/skills",
+        address,
+        name: "review",
+      }),
+      value.core,
+    );
     expect(composed.value).toMatchObject({
       decision: { kind: "direct", owner: { pointer: "/collections/acme/skills" } },
     });
-    const via = await api.previewMembershipRemoval(value.core, {
-      collection: "linked",
-      name: "review",
-    });
+    const via = await run(
+      api.previewMembershipRemoval({
+        collection: "linked",
+        name: "review",
+      }),
+      value.core,
+    );
     expect(via.value).toMatchObject({ decision: { kind: "via-link" }, allowed: false });
   } finally {
     await value.cleanup();
@@ -699,33 +829,45 @@ test("MGMT-012/018/019/026 previews prospective Link graphs with exact retained 
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
     for (const collection of ["source", "middle", "target"])
-      await api.createCollection(value.core, { level: "project", collection });
-    await api.addMember(value.core, {
-      level: "project",
-      collection: "source",
-      name: "review",
-      address: { source: "local", path: "review" },
-    });
-    await api.addMember(value.core, {
-      level: "project",
-      collection: "target",
-      name: "review",
-      address: { source: "local", path: "review" },
-    });
-    await api.setLink(value.core, {
-      level: "project",
-      collection: "middle",
-      target: "target",
-      linked: true,
-    });
-    const add = await api.previewLinkChange(value.core, {
-      level: "project",
-      collection: "source",
-      target: "middle",
-      linked: true,
-    });
+      await run(api.createCollection({ level: "project", collection }), value.core);
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "source",
+        name: "review",
+        address: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "target",
+        name: "review",
+        address: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
+    await run(
+      api.setLink({
+        level: "project",
+        collection: "middle",
+        target: "target",
+        linked: true,
+      }),
+      value.core,
+    );
+    const add = await run(
+      api.previewLinkChange({
+        level: "project",
+        collection: "source",
+        target: "middle",
+        linked: true,
+      }),
+      value.core,
+    );
     expect(add.value).toMatchObject({
       allowed: true,
       owner: { pointer: "/collections/source/links/0" },
@@ -772,10 +914,13 @@ test("MGMT-012 reports repository and plural Link paths without a false direct M
   );
   try {
     await installRemoteReview(value.state);
-    const impact = await api.previewUninstall(value.core, {
-      source: "remote",
-      paths: ["review"],
-    });
+    const impact = await run(
+      api.previewUninstall({
+        source: "remote",
+        paths: ["review"],
+      }),
+      value.core,
+    );
     expect(impact.value.directMemberships).toEqual([]);
     expect(impact.value.disappearingSelectors.map((item) => item.selector)).toEqual([
       "first:review",
@@ -817,43 +962,55 @@ test("MGMT-013 distinguishes direct contributed derived and composed Add-to-Coll
     const address = { source: "remote", path: "review" };
     expect(
       (
-        await api.previewAddToCollection(value.core, {
-          collection: "direct",
-          address,
-          name: "review",
-        })
+        await run(
+          api.previewAddToCollection({
+            collection: "direct",
+            address,
+            name: "review",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({ decision: { kind: "direct" }, allowed: true });
     expect(
       (
-        await api.previewAddToCollection(value.core, {
-          collection: "shared/contributed",
-          address,
-          name: "review",
-        })
+        await run(
+          api.previewAddToCollection({
+            collection: "shared/contributed",
+            address,
+            name: "review",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({ decision: { kind: "contributed" }, allowed: false });
     expect(
       (
-        await api.previewAddToCollection(value.core, {
-          collection: "acme/skills",
-          address,
-          name: "review",
-        })
+        await run(
+          api.previewAddToCollection({
+            collection: "acme/skills",
+            address,
+            name: "review",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({
       decision: { kind: "repository-derived" },
       createDirectContribution: { collection: "acme/skills" },
       allowed: false,
     });
-    await api.createCollection(value.core, { level: "project", collection: "acme/skills" });
+    await run(api.createCollection({ level: "project", collection: "acme/skills" }), value.core);
     expect(
       (
-        await api.previewAddToCollection(value.core, {
-          collection: "acme/skills",
-          address,
-          name: "review",
-        })
+        await run(
+          api.previewAddToCollection({
+            collection: "acme/skills",
+            address,
+            name: "review",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({ decision: { kind: "direct" }, allowed: true });
   } finally {
@@ -870,26 +1027,35 @@ test("MGMT-015 removes only direct Memberships while derived and via-Link origin
     }),
   );
   try {
-    const direct = await api.previewMembershipRemoval(value.core, {
-      collection: "direct",
-      name: "review",
-    });
-    const linked = await api.previewMembershipRemoval(value.core, {
-      collection: "linked",
-      name: "review",
-    });
+    const direct = await run(
+      api.previewMembershipRemoval({
+        collection: "direct",
+        name: "review",
+      }),
+      value.core,
+    );
+    const linked = await run(
+      api.previewMembershipRemoval({
+        collection: "linked",
+        name: "review",
+      }),
+      value.core,
+    );
     expect(direct.value).toMatchObject({ decision: { kind: "direct" }, allowed: true });
     expect(linked.value).toMatchObject({
       decision: { kind: "via-link" },
       linkActions: [{ owner: { pointer: "/collections/linked/links/0" } }],
       allowed: false,
     });
-    await api.removeMember(value.core, {
-      level: "project",
-      collection: "direct",
-      name: "review",
-      expectedAddress: { source: "local", path: "review" },
-    });
+    await run(
+      api.removeMember({
+        level: "project",
+        collection: "direct",
+        name: "review",
+        expectedAddress: { source: "local", path: "review" },
+      }),
+      value.core,
+    );
     expect(
       JSON.parse(await readFile(join(value.root, "skctl.jsonc"), "utf8")).collections.direct
         .members,
@@ -915,10 +1081,13 @@ test("MGMT-015 reports repository-derived Membership removal as a producer actio
     await installRemoteReview(value.state);
     expect(
       (
-        await api.previewMembershipRemoval(value.core, {
-          collection: "acme/skills",
-          name: "review",
-        })
+        await run(
+          api.previewMembershipRemoval({
+            collection: "acme/skills",
+            name: "review",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({
       decision: {
@@ -949,12 +1118,15 @@ test("MGMT-019 Remove Link reports whole-member fan-out and retained direct alte
     }),
   );
   try {
-    const impact = await api.previewLinkChange(value.core, {
-      level: "project",
-      collection: "source",
-      target: "target",
-      linked: false,
-    });
+    const impact = await run(
+      api.previewLinkChange({
+        level: "project",
+        collection: "source",
+        target: "target",
+        linked: false,
+      }),
+      value.core,
+    );
     expect(impact.value.disappearingSelectors).toMatchObject([{ selector: "source:write" }]);
     expect(impact.value.retainedSelectors).toMatchObject([
       {
@@ -979,18 +1151,24 @@ test("MGMT-021 blocks dependent direct removal and refuses contributed or derive
   try {
     expect(
       (
-        await api.previewCollectionRemoval(value.core, {
-          level: "project",
-          collection: "direct",
-        })
+        await run(
+          api.previewCollectionRemoval({
+            level: "project",
+            collection: "direct",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({ allowed: false, blockers: [{ reason: "reference" }] });
     expect(
       (
-        await api.previewCollectionRemoval(value.core, {
-          level: "local",
-          collection: "direct",
-        })
+        await run(
+          api.previewCollectionRemoval({
+            level: "local",
+            collection: "direct",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({ decision: { kind: "missing" }, allowed: false });
   } finally {
@@ -1020,18 +1198,24 @@ test("MGMT-021 refuses contributed and repository-derived Collection removal as 
     await installRemoteReview(value.state);
     expect(
       (
-        await api.previewCollectionRemoval(value.core, {
-          level: "project",
-          collection: "shared/team",
-        })
+        await run(
+          api.previewCollectionRemoval({
+            level: "project",
+            collection: "shared/team",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({ decision: { kind: "contributed" }, allowed: false });
     expect(
       (
-        await api.previewCollectionRemoval(value.core, {
-          level: "project",
-          collection: "acme/skills",
-        })
+        await run(
+          api.previewCollectionRemoval({
+            level: "project",
+            collection: "acme/skills",
+          }),
+          value.core,
+        )
       ).value,
     ).toMatchObject({ decision: { kind: "repository-derived" }, allowed: false });
   } finally {
@@ -1042,9 +1226,9 @@ test("MGMT-033 explicit observations remain caller-owned and absent from declara
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    const discovered = await api.discoverSkills(value.core, { source: "local" });
-    await api.installSkills(value.core, { source: "local", paths: ["review"] });
-    const checked = await api.checkUpdate(value.core, { source: "local" });
+    const discovered = await run(api.discoverSkills({ source: "local" }), value.core);
+    await run(api.installSkills({ source: "local", paths: ["review"] }), value.core);
+    const checked = await run(api.checkUpdate({ source: "local" }), value.core);
     expect(discovered.value.candidates).toHaveLength(1);
     expect(checked.value.unchanged.map((item) => item.path)).toEqual(["review"]);
     const persisted = `${await readFile(join(value.root, "skctl.jsonc"), "utf8")}\n${await readFile(join(value.state, "state.json"), "utf8")}`;
@@ -1058,7 +1242,7 @@ test("MGMT-032 management mutations return focused results without an embedded W
   const value = await fixture();
   try {
     await registerLocalSource(value.core);
-    const result = await api.removeSource(value.core, { source: "local" });
+    const result = await run(api.removeSource({ source: "local" }), value.core);
     expect(result).toEqual({ value: undefined, diagnostics: [] });
     expect("workspace" in result).toBe(false);
   } finally {

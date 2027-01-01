@@ -6,7 +6,17 @@ import { tmpdir } from "node:os";
 import { parse } from "jsonc-parser";
 import { StateCoordinator } from "../../src/storage/state";
 import { bindingDigest } from "../../src/source/identity";
-import * as v from "valibot";
+import { Effect, Exit, Schema } from "effect";
+import { failure, run, runExit } from "../effect-kit";
+
+const accepts = (schema: Schema.ConstraintDecoder<unknown>, value: unknown): boolean => {
+  try {
+    Schema.decodeUnknownSync(schema)(value);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "skctl-identity-"));
@@ -56,10 +66,10 @@ test("rename moves every direct declaration and target reference in the captured
     );
     await writeFile(f.local, '{ "use": ["old"] }\n');
     const request = { collection: "old", target: "new" };
-    const impact = (await api.previewCollectionRename(f.options, request)).value;
+    const impact = (await run(api.previewCollectionRename(request), f.options)).value;
     expect(impact.allowed).toBe(true);
     expect(impact.scope).toBe("captured-workspace");
-    await api.renameCollection(f.options, { ...request, reviewedImpact: impact });
+    await run(api.renameCollection({ ...request, reviewedImpact: impact }), f.options);
     const global = await readFile(f.global, "utf8");
     const project = await readFile(f.project, "utf8");
     expect(global).toContain("// global contribution");
@@ -91,14 +101,16 @@ test("rename rejects stale review without modifying any declaration", async () =
   try {
     await writeFile(f.project, '{ "collections": { "old": {} } }\n');
     const request = { collection: "old", target: "new" };
-    const impact = (await api.previewCollectionRename(f.options, request)).value;
+    const impact = (await run(api.previewCollectionRename(request), f.options)).value;
     await writeFile(f.local, '{ "use": ["old"] }\n');
     const before = await Promise.all(
       [f.global, f.project, f.local].map((p) => readFile(p, "utf8")),
     );
-    await expect(
-      api.renameCollection(f.options, { ...request, reviewedImpact: impact }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(api.renameCollection({ ...request, reviewedImpact: impact }), f.options),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(
       await Promise.all([f.global, f.project, f.local].map((p) => readFile(p, "utf8"))),
     ).toEqual(before);
@@ -112,8 +124,8 @@ test("rename preview blocks a target collision and immutable old identity", asyn
   try {
     await writeFile(f.project, '{ "collections": { "old": {}, "new": {} } }\n');
     expect(
-      (await api.previewCollectionRename(f.options, { collection: "old", target: "new" })).value
-        .allowed,
+      (await run(api.previewCollectionRename({ collection: "old", target: "new" }), f.options))
+        .value.allowed,
     ).toBe(false);
     await mkdir(join(f.root, "module"), { recursive: true });
     await writeFile(join(f.root, "module", "config.jsonc"), '{ "collections": { "old": {} } }\n');
@@ -122,8 +134,12 @@ test("rename preview blocks a target collision and immutable old identity", asyn
       '{ "configSources": { "shared": { "kind": "local", "path": "./module", "root": "" } } }\n',
     );
     expect(
-      (await api.previewCollectionRename(f.options, { collection: "shared/old", target: "new" }))
-        .value.allowed,
+      (
+        await run(
+          api.previewCollectionRename({ collection: "shared/old", target: "new" }),
+          f.options,
+        )
+      ).value.allowed,
     ).toBe(false);
   } finally {
     await f.dispose();
@@ -138,29 +154,35 @@ test("reviewed rebind repairs direct memberships alongside installed ownership w
     const content = "---\nname: guide\ndescription: Guide\n---\nBody\n";
     await writeFile(join(skills, "guide", "SKILL.md"), content);
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
+    await run(api.createCollection({ level: "project", collection: "daily" }), f.options);
+    await run(
+      api.addMember({
         level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
-    await api.createCollection(f.options, { level: "project", collection: "daily" });
-    await api.addMember(f.options, {
-      level: "project",
-      collection: "daily",
-      name: "alias",
-      address: { source: "first", path: "guide" },
-    });
+        collection: "daily",
+        name: "alias",
+        address: { source: "first", path: "guide" },
+      }),
+      f.options,
+    );
     const request = { source: "first", path: "guide", owner: "next" };
-    const impact = (await api.previewRebind(f.options, request)).value;
+    const impact = (await run(api.previewRebind(request), f.options)).value;
     expect(impact.allowed).toBe(true);
     expect(impact.directMemberships).toHaveLength(1);
-    await api.rebindSkill(f.options, { ...request, reviewedImpact: impact });
+    await run(api.rebindSkill({ ...request, reviewedImpact: impact }), f.options);
     expect(parse(await readFile(f.project, "utf8")).collections.daily.members.alias).toEqual({
       source: "next",
       path: "guide",
     });
-    expect((await api.getWorkspace(f.options)).value.installedSkills[0]!.address).toEqual({
+    expect((await run(api.getWorkspace(), f.options)).value.installedSkills[0]!.address).toEqual({
       source: "next",
       path: "guide",
     });
@@ -180,26 +202,32 @@ test("reviewed rebind rejects a newly added membership without changing state or
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
-        level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
-    await api.createCollection(f.options, { level: "project", collection: "daily" });
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
+    await run(api.createCollection({ level: "project", collection: "daily" }), f.options);
     const request = { source: "first", path: "guide", owner: "next" };
-    const impact = (await api.previewRebind(f.options, request)).value;
-    await api.addMember(f.options, {
-      level: "project",
-      collection: "daily",
-      name: "guide",
-      address: { source: "first", path: "guide" },
-    });
+    const impact = (await run(api.previewRebind(request), f.options)).value;
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "daily",
+        name: "guide",
+        address: { source: "first", path: "guide" },
+      }),
+      f.options,
+    );
     const configBefore = await readFile(f.project, "utf8");
     const stateBefore = await readFile(join(f.root, "state", "state.json"), "utf8");
-    await expect(
-      api.rebindSkill(f.options, { ...request, reviewedImpact: impact }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(await runExit(api.rebindSkill({ ...request, reviewedImpact: impact }), f.options)),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(f.project, "utf8")).toBe(configBefore);
     expect(await readFile(join(f.root, "state", "state.json"), "utf8")).toBe(stateBefore);
   } finally {
@@ -217,21 +245,23 @@ test("rebind without reviewed impact is rejected without publishing ownership", 
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
-        level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
     const stateBefore = await readFile(join(f.root, "state", "state.json"), "utf8");
     const configBefore = await readFile(f.project, "utf8");
     // Exercise the untyped boundary: callers can supply malformed requests at runtime.
-    await expect(
-      Reflect.apply(api.rebindSkill, undefined, [
-        f.options,
-        { source: "first", path: "guide", owner: "next" },
-      ]),
-    ).rejects.toBeDefined();
+    // JSON.parse models a host payload that never passed through the typed compiler surface.
+    const malformed = JSON.parse(JSON.stringify({ source: "first", path: "guide", owner: "next" }));
+    expect(failure(await runExit(api.rebindSkill(malformed), f.options))).toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
     expect(await readFile(join(f.root, "state", "state.json"), "utf8")).toBe(stateBefore);
     expect(await readFile(f.project, "utf8")).toBe(configBefore);
   } finally {
@@ -257,42 +287,52 @@ test("rename blocks repository-derived identity and incomplete configuration", a
       }),
     );
     const coordinator = new StateCoordinator();
-    await coordinator.write(
-      {
-        configs: {},
-        installed: [
-          {
-            kind: "remote",
-            source: "remote",
-            path: "guide",
-            name: "guide",
-            description: "Guide",
-            snapshotId: "a".repeat(64),
-            bindingDigest: bindingDigest({
-              kind: "github",
-              origin: "https://github.com/acme/skills",
-              root: "",
-              ref: "main",
-            }),
-            adoptedRevision: "b".repeat(40),
-            identityEvidence: {
-              status: "known",
-              canonicalOrigin: "https://github.com/acme/skills",
-              originRelativeSkillRoot: "guide",
+    await Effect.runPromise(
+      coordinator.write(
+        {
+          configs: {},
+          installed: [
+            {
+              kind: "remote",
+              source: "remote",
+              path: "guide",
+              name: "guide",
+              description: "Guide",
+              snapshotId: "a".repeat(64),
+              bindingDigest: bindingDigest({
+                kind: "github",
+                origin: "https://github.com/acme/skills",
+                root: "",
+                ref: "main",
+              }),
+              adoptedRevision: "b".repeat(40),
+              identityEvidence: {
+                status: "known",
+                canonicalOrigin: "https://github.com/acme/skills",
+                originRelativeSkillRoot: "guide",
+              },
             },
-          },
-        ],
-      },
-      0,
+          ],
+        },
+        0,
+      ),
     );
     expect(
-      (await api.previewCollectionRename(f.options, { collection: "acme/skills", target: "new" }))
-        .value,
+      (
+        await run(
+          api.previewCollectionRename({ collection: "acme/skills", target: "new" }),
+          f.options,
+        )
+      ).value,
     ).toMatchObject({ allowed: false, blockers: [{ reason: "repository-derived" }] });
     await writeFile(f.local, "{ invalid json");
     expect(
-      (await api.previewCollectionRename(f.options, { collection: "acme/skills", target: "new" }))
-        .value,
+      (
+        await run(
+          api.previewCollectionRename({ collection: "acme/skills", target: "new" }),
+          f.options,
+        )
+      ).value,
     ).toMatchObject({ allowed: false, blockers: [{ reason: "incomplete" }] });
   } finally {
     await f.dispose();
@@ -304,7 +344,7 @@ test("rename blocks an unresolved Use in an otherwise valid captured workspace",
   try {
     await writeFile(f.project, '{ "collections": { "old": {} }, "use": ["missing"] }\n');
     const impact = (
-      await api.previewCollectionRename(f.options, { collection: "old", target: "new" })
+      await run(api.previewCollectionRename({ collection: "old", target: "new" }), f.options)
     ).value;
     expect(impact).toMatchObject({ allowed: false, blockers: [{ reason: "incomplete" }] });
   } finally {
@@ -335,18 +375,18 @@ test("rebind blocks readonly contributed membership and leaves state unchanged",
       f.project,
       JSON.stringify({ configSources: { shared: { kind: "local", path: "./module", root: "" } } }),
     );
-    await api.installSkills(f.options, { source: "shared/first", paths: ["guide"] });
+    await run(api.installSkills({ source: "shared/first", paths: ["guide"] }), f.options);
     const request = { source: "shared/first", path: "guide", owner: "shared/next" };
-    const impact = (await api.previewRebind(f.options, request)).value;
+    const impact = (await run(api.previewRebind(request), f.options)).value;
     expect(impact).toMatchObject({
       proof: "proven",
       allowed: false,
       blockers: [{ reason: "immutable" }],
     });
     const state = await readFile(join(f.root, "state", "state.json"), "utf8");
-    await expect(
-      api.rebindSkill(f.options, { ...request, reviewedImpact: impact }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(await runExit(api.rebindSkill({ ...request, reviewedImpact: impact }), f.options)),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(join(f.root, "state", "state.json"), "utf8")).toBe(state);
   } finally {
     await f.dispose();
@@ -363,27 +403,42 @@ test("cancelled rename and rebind leave configuration and state unchanged", asyn
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
-        level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
-    await api.createCollection(f.options, { level: "project", collection: "old" });
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
+    await run(api.createCollection({ level: "project", collection: "old" }), f.options);
     const rename = { collection: "old", target: "new" },
       rebind = { source: "first", path: "guide", owner: "next" };
-    const renameReview = (await api.previewCollectionRename(f.options, rename)).value;
-    const rebindReview = (await api.previewRebind(f.options, rebind)).value;
+    const renameReview = (await run(api.previewCollectionRename(rename), f.options)).value;
+    const rebindReview = (await run(api.previewRebind(rebind), f.options)).value;
     const before = await Promise.all(
       [f.project, join(f.root, "state", "state.json")].map((file) => readFile(file, "utf8")),
     );
     const signal = AbortSignal.abort();
-    await expect(
-      api.renameCollection(f.options, { ...rename, reviewedImpact: renameReview }, { signal }),
-    ).rejects.toMatchObject({ code: "CANCELLED" });
-    await expect(
-      api.rebindSkill(f.options, { ...rebind, reviewedImpact: rebindReview }, { signal }),
-    ).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(
+      failure(
+        await runExit(
+          api.renameCollection({ ...rename, reviewedImpact: renameReview }),
+          f.options,
+          signal,
+        ),
+      ),
+    ).toMatchObject({ code: "CANCELLED" });
+    expect(
+      failure(
+        await runExit(
+          api.rebindSkill({ ...rebind, reviewedImpact: rebindReview }),
+          f.options,
+          signal,
+        ),
+      ),
+    ).toMatchObject({ code: "CANCELLED" });
     expect(
       await Promise.all(
         [f.project, join(f.root, "state", "state.json")].map((file) => readFile(file, "utf8")),
@@ -404,23 +459,32 @@ test("committed rebind crash rolls config and installed state forward together",
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
+    await run(api.createCollection({ level: "project", collection: "daily" }), f.options);
+    await run(
+      api.addMember({
         level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
-    await api.createCollection(f.options, { level: "project", collection: "daily" });
-    await api.addMember(f.options, {
-      level: "project",
-      collection: "daily",
-      name: "guide",
-      address: { source: "first", path: "guide" },
-    });
+        collection: "daily",
+        name: "guide",
+        address: { source: "first", path: "guide" },
+      }),
+      f.options,
+    );
     const request = { source: "first", path: "guide", owner: "next" };
-    const reviewedImpact = (await api.previewRebind(f.options, request)).value;
+    const reviewedImpact = (await run(api.previewRebind(request), f.options)).value;
     const entry = join(import.meta.dir, "../../src/index.ts");
-    const script = `import { rebindSkill } from ${JSON.stringify(entry)}; await rebindSkill(${JSON.stringify(f.options)}, ${JSON.stringify({ ...request, reviewedImpact })});`;
+    const script = `import { rebindSkill, coreLayer } from ${JSON.stringify(entry)};
+      import { Effect } from 'effect';
+      const exit = await Effect.runPromiseExit(Effect.provide(rebindSkill(${JSON.stringify({ ...request, reviewedImpact })}), coreLayer(${JSON.stringify(f.options)})));
+      if (exit._tag === 'Failure') { console.error(String(exit.cause)); process.exit(1) }`;
     const child = Bun.spawn({
       cmd: [process.execPath, "--eval", script],
       env: { ...process.env, SKCTL_TEST_CRASH_AT: "transaction-config-replaced" },
@@ -435,7 +499,7 @@ test("committed rebind crash rolls config and installed state forward together",
       }),
     ]);
     expect(exit).toBe(97);
-    const workspace = (await api.getWorkspace(f.options)).value;
+    const workspace = (await run(api.getWorkspace(), f.options)).value;
     expect(workspace.installedSkills[0]!.address).toEqual({ source: "next", path: "guide" });
     expect(parse(await readFile(f.project, "utf8")).collections.daily.members.guide).toEqual({
       source: "next",
@@ -452,9 +516,12 @@ test("committed multi-file rename crash rolls all declaration files forward", as
     await writeFile(f.global, '{ "collections": { "old": {} }, "use": ["old"] }\n');
     await writeFile(f.project, '{ "collections": { "parent": { "links": ["old"] } } }\n');
     const request = { collection: "old", target: "new" };
-    const reviewedImpact = (await api.previewCollectionRename(f.options, request)).value;
+    const reviewedImpact = (await run(api.previewCollectionRename(request), f.options)).value;
     const entry = join(import.meta.dir, "../../src/index.ts");
-    const script = `import { renameCollection } from ${JSON.stringify(entry)}; await renameCollection(${JSON.stringify(f.options)}, ${JSON.stringify({ ...request, reviewedImpact })});`;
+    const script = `import { renameCollection, coreLayer } from ${JSON.stringify(entry)};
+      import { Effect } from 'effect';
+      const exit = await Effect.runPromiseExit(Effect.provide(renameCollection(${JSON.stringify({ ...request, reviewedImpact })}), coreLayer(${JSON.stringify(f.options)})));
+      if (exit._tag === 'Failure') { console.error(String(exit.cause)); process.exit(1) }`;
     const child = Bun.spawn({
       cmd: [process.execPath, "--eval", script],
       env: { ...process.env, SKCTL_TEST_CRASH_AT: "transaction-config-replaced" },
@@ -469,7 +536,7 @@ test("committed multi-file rename crash rolls all declaration files forward", as
       }),
     ]);
     expect(exit).toBe(97);
-    await api.getWorkspace(f.options);
+    await run(api.getWorkspace(), f.options);
     expect(parse(await readFile(f.global, "utf8"))).toMatchObject({
       collections: { new: {} },
       use: ["new"],
@@ -489,13 +556,9 @@ test("rename rejects ambiguous duplicate Collection keys without changing bytes"
       '{ "collections": { "old": {"description":"first"}, "old": {"description":"second"} } }\n';
     await writeFile(f.project, bytes);
     const request = { collection: "old", target: "new" };
-    try {
-      const impact = (await api.previewCollectionRename(f.options, request)).value;
-      if (impact.allowed)
-        await api.renameCollection(f.options, { ...request, reviewedImpact: impact });
-    } catch (error) {
-      expect(error).toMatchObject({ code: "CONFIG_INVALID" });
-    }
+    const preview = await runExit(api.previewCollectionRename(request), f.options);
+    expect(Exit.isSuccess(preview)).toBe(false);
+    if (Exit.isFailure(preview)) expect(failure(preview)).toMatchObject({ code: "CONFIG_INVALID" });
     expect(await readFile(f.project, "utf8")).toBe(bytes);
   } finally {
     await f.dispose();
@@ -509,13 +572,9 @@ test("rename rejects duplicate nested relationship keys without changing bytes",
       '{ "collections": { "old": {}, "parent": { "references": { "alias": { "collection": "old", "collection": "old", "description": "child" } } } } }\n';
     await writeFile(f.project, bytes);
     const request = { collection: "old", target: "new" };
-    try {
-      const impact = (await api.previewCollectionRename(f.options, request)).value;
-      if (impact.allowed)
-        await api.renameCollection(f.options, { ...request, reviewedImpact: impact });
-    } catch (error) {
-      expect(error).toMatchObject({ code: "CONFIG_INVALID" });
-    }
+    const preview = await runExit(api.previewCollectionRename(request), f.options);
+    expect(Exit.isSuccess(preview)).toBe(false);
+    if (Exit.isFailure(preview)) expect(failure(preview)).toMatchObject({ code: "CONFIG_INVALID" });
     expect(await readFile(f.project, "utf8")).toBe(bytes);
   } finally {
     await f.dispose();
@@ -537,11 +596,13 @@ test("rename blocks unresolved memberships outside Use", async () => {
     );
     const before = await readFile(f.project, "utf8");
     const request = { collection: "old", target: "new" };
-    const impact = (await api.previewCollectionRename(f.options, request)).value;
+    const impact = (await run(api.previewCollectionRename(request), f.options)).value;
     expect(impact).toMatchObject({ allowed: false, blockers: [{ reason: "incomplete" }] });
-    await expect(
-      api.renameCollection(f.options, { ...request, reviewedImpact: impact }),
-    ).rejects.toBeDefined();
+    expect(
+      Exit.isFailure(
+        await runExit(api.renameCollection({ ...request, reviewedImpact: impact }), f.options),
+      ),
+    ).toBe(true);
     expect(await readFile(f.project, "utf8")).toBe(before);
   } finally {
     await f.dispose();
@@ -560,22 +621,26 @@ for (const dependency of ["target", "host", "contribution"] as const) {
         '{ "configSources": { "shared": { "kind": "local", "path": "./module", "root": "" } }, "collections": { "old": {} } }\n',
       );
       const request = { collection: "old", target: "new" };
-      const impact = (await api.previewCollectionRename(f.options, request)).value;
+      const impact = (await run(api.previewCollectionRename(request), f.options)).value;
       const changed =
         dependency === "target" ? f.project : dependency === "host" ? f.global : moduleFile;
       const edited = `${await readFile(changed, "utf8")}\n// external edit\n`;
       const originalPublish = StateCoordinator.prototype.publish;
-      const hook = spyOn(StateCoordinator.prototype, "publish").mockImplementation(async function (
+      const hook = spyOn(StateCoordinator.prototype, "publish").mockImplementation(function (
         this: StateCoordinator,
         ...args
       ) {
-        await writeFile(changed, edited);
-        return originalPublish.apply(this, args);
+        return Effect.andThen(
+          Effect.promise(() => writeFile(changed, edited)),
+          originalPublish.apply(this, args),
+        );
       });
       try {
-        await expect(
-          api.renameCollection(f.options, { ...request, reviewedImpact: impact }),
-        ).rejects.toBeDefined();
+        expect(
+          Exit.isFailure(
+            await runExit(api.renameCollection({ ...request, reviewedImpact: impact }), f.options),
+          ),
+        ).toBe(true);
       } finally {
         hook.mockRestore();
       }
@@ -598,35 +663,45 @@ test("rebind preserves an external target edit made after validation before publ
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
+    await run(api.createCollection({ level: "project", collection: "daily" }), f.options);
+    await run(
+      api.addMember({
         level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
-    await api.createCollection(f.options, { level: "project", collection: "daily" });
-    await api.addMember(f.options, {
-      level: "project",
-      collection: "daily",
-      name: "guide",
-      address: { source: "first", path: "guide" },
-    });
+        collection: "daily",
+        name: "guide",
+        address: { source: "first", path: "guide" },
+      }),
+      f.options,
+    );
     const request = { source: "first", path: "guide", owner: "next" };
-    const impact = (await api.previewRebind(f.options, request)).value;
+    const impact = (await run(api.previewRebind(request), f.options)).value;
     const state = await readFile(join(f.root, "state", "state.json"), "utf8");
     const edited = `${await readFile(f.project, "utf8")}\n// external edit\n`;
     const originalPublish = StateCoordinator.prototype.publish;
-    const hook = spyOn(StateCoordinator.prototype, "publish").mockImplementation(async function (
+    const hook = spyOn(StateCoordinator.prototype, "publish").mockImplementation(function (
       this: StateCoordinator,
       ...args
     ) {
-      await writeFile(f.project, edited);
-      return originalPublish.apply(this, args);
+      return Effect.andThen(
+        Effect.promise(() => writeFile(f.project, edited)),
+        originalPublish.apply(this, args),
+      );
     });
     try {
-      await expect(
-        api.rebindSkill(f.options, { ...request, reviewedImpact: impact }),
-      ).rejects.toBeDefined();
+      expect(
+        Exit.isFailure(
+          await runExit(api.rebindSkill({ ...request, reviewedImpact: impact }), f.options),
+        ),
+      ).toBe(true);
     } finally {
       hook.mockRestore();
     }
@@ -647,19 +722,22 @@ test("public Core exports a schema for validating saved rebind reviews", async (
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
-        level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
     const impact = (
-      await api.previewRebind(f.options, { source: "first", path: "guide", owner: "next" })
+      await run(api.previewRebind({ source: "first", path: "guide", owner: "next" }), f.options)
     ).value;
     const schema = Reflect.get(api, "rebindImpactSchema");
     expect(schema).toBeDefined();
-    expect(v.safeParse(schema, impact).success).toBe(true);
-    expect(v.safeParse(schema, {}).success).toBe(false);
+    expect(accepts(schema, impact)).toBe(true);
+    expect(accepts(schema, {})).toBe(false);
   } finally {
     await f.dispose();
   }
@@ -671,8 +749,8 @@ test("rename succeeds with unchanged BOM-prefixed target and non-target host doc
     await writeFile(f.project, '\ufeff{ "collections": { "old": {} } }\n');
     await writeFile(f.global, "\ufeff{}\n");
     const request = { collection: "old", target: "new" };
-    const impact = (await api.previewCollectionRename(f.options, request)).value;
-    await api.renameCollection(f.options, { ...request, reviewedImpact: impact });
+    const impact = (await run(api.previewCollectionRename(request), f.options)).value;
+    await run(api.renameCollection({ ...request, reviewedImpact: impact }), f.options);
     expect(parse(await readFile(f.project, "utf8")).collections.new).toEqual({});
     expect(await readFile(f.global, "utf8")).toBe("\ufeff{}\n");
   } finally {
@@ -690,29 +768,35 @@ test("rebind succeeds with an unchanged BOM-prefixed membership document", async
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
+    await run(api.createCollection({ level: "project", collection: "daily" }), f.options);
+    await run(
+      api.addMember({
         level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
-    await api.createCollection(f.options, { level: "project", collection: "daily" });
-    await api.addMember(f.options, {
-      level: "project",
-      collection: "daily",
-      name: "guide",
-      address: { source: "first", path: "guide" },
-    });
+        collection: "daily",
+        name: "guide",
+        address: { source: "first", path: "guide" },
+      }),
+      f.options,
+    );
     await writeFile(f.project, `\ufeff${await readFile(f.project, "utf8")}`);
     const request = { source: "first", path: "guide", owner: "next" };
-    const impact = (await api.previewRebind(f.options, request)).value;
-    await api.rebindSkill(f.options, { ...request, reviewedImpact: impact });
+    const impact = (await run(api.previewRebind(request), f.options)).value;
+    await run(api.rebindSkill({ ...request, reviewedImpact: impact }), f.options);
     expect(parse(await readFile(f.project, "utf8")).collections.daily.members.guide.source).toBe(
       "next",
     );
-    expect((await api.getWorkspace(f.options)).value.installedSkills[0]!.address.source).toBe(
-      "next",
-    );
+    expect(
+      (await run(api.getWorkspace(), f.options)).value.installedSkills[0]!.address.source,
+    ).toBe("next");
   } finally {
     await f.dispose();
   }
@@ -724,11 +808,13 @@ test("BOM-only change after review invalidates rename evidence without writes", 
     const config = '{ "collections": { "old": {} } }\n';
     await writeFile(f.project, config);
     const request = { collection: "old", target: "new" };
-    const impact = (await api.previewCollectionRename(f.options, request)).value;
+    const impact = (await run(api.previewCollectionRename(request), f.options)).value;
     await writeFile(f.project, `\ufeff${config}`);
-    await expect(
-      api.renameCollection(f.options, { ...request, reviewedImpact: impact }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(api.renameCollection({ ...request, reviewedImpact: impact }), f.options),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(f.project, "utf8")).toBe(`\ufeff${config}`);
   } finally {
     await f.dispose();
@@ -745,17 +831,20 @@ test("rebind preview exposes retained local identity when the old Source binding
       "---\nname: guide\ndescription: Guide\n---\n",
     );
     for (const id of ["first", "next"])
-      await api.registerSource(f.options, {
-        level: "project",
-        id,
-        binding: { kind: "local", path: skills, root: "" },
-      });
-    await api.installSkills(f.options, { source: "first", paths: ["guide"] });
+      await run(
+        api.registerSource({
+          level: "project",
+          id,
+          binding: { kind: "local", path: skills, root: "" },
+        }),
+        f.options,
+      );
+    await run(api.installSkills({ source: "first", paths: ["guide"] }), f.options);
     const config = parse(await readFile(f.project, "utf8"));
     config.sources.first.path = join(f.root, "drifted");
     await writeFile(f.project, JSON.stringify(config));
     const request = { source: "first", path: "guide", owner: "next" };
-    const impact = (await api.previewRebind(f.options, request)).value;
+    const impact = (await run(api.previewRebind(request), f.options)).value;
     expect(impact).toMatchObject({
       proof: "proven",
       identity: {
@@ -765,7 +854,7 @@ test("rebind preview exposes retained local identity when the old Source binding
         localRoot: join(skills, "guide"),
       },
     });
-    expect(v.safeParse(api.rebindImpactSchema, impact).success).toBe(true);
+    expect(accepts(api.rebindImpactSchema, impact)).toBe(true);
     const tampered = {
       ...impact,
       identity: {
@@ -775,13 +864,13 @@ test("rebind preview exposes retained local identity when the old Source binding
         localRoot: join(skills, "guide"),
       },
     };
-    await expect(
-      api.rebindSkill(f.options, { ...request, reviewedImpact: tampered }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
-    await api.rebindSkill(f.options, { ...request, reviewedImpact: impact });
-    expect((await api.getWorkspace(f.options)).value.installedSkills[0]!.address.source).toBe(
-      "next",
-    );
+    expect(
+      failure(await runExit(api.rebindSkill({ ...request, reviewedImpact: tampered }), f.options)),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
+    await run(api.rebindSkill({ ...request, reviewedImpact: impact }), f.options);
+    expect(
+      (await run(api.getWorkspace(), f.options)).value.installedSkills[0]!.address.source,
+    ).toBe("next");
   } finally {
     await f.dispose();
   }
@@ -800,36 +889,38 @@ test("rebind preview exposes retained remote identity without a local root", asy
       }),
     );
     const coordinator = new StateCoordinator();
-    await coordinator.write(
-      {
-        configs: {},
-        installed: [
-          {
-            kind: "remote",
-            source: "first",
-            path: "guide",
-            name: "guide",
-            description: "Guide",
-            snapshotId: "a".repeat(64),
-            bindingDigest: bindingDigest({
-              kind: "git",
-              origin: "https://example.test/original.git",
-              root: "",
-              ref: "main",
-            }),
-            adoptedRevision: "b".repeat(40),
-            identityEvidence: {
-              status: "known",
-              canonicalOrigin: "https://example.test/original.git",
-              originRelativeSkillRoot: "guide",
+    await Effect.runPromise(
+      coordinator.write(
+        {
+          configs: {},
+          installed: [
+            {
+              kind: "remote",
+              source: "first",
+              path: "guide",
+              name: "guide",
+              description: "Guide",
+              snapshotId: "a".repeat(64),
+              bindingDigest: bindingDigest({
+                kind: "git",
+                origin: "https://example.test/original.git",
+                root: "",
+                ref: "main",
+              }),
+              adoptedRevision: "b".repeat(40),
+              identityEvidence: {
+                status: "known",
+                canonicalOrigin: "https://example.test/original.git",
+                originRelativeSkillRoot: "guide",
+              },
             },
-          },
-        ],
-      },
-      0,
+          ],
+        },
+        0,
+      ),
     );
     const impact = (
-      await api.previewRebind(f.options, { source: "first", path: "guide", owner: "next" })
+      await run(api.previewRebind({ source: "first", path: "guide", owner: "next" }), f.options)
     ).value;
     expect(impact).toMatchObject({
       proof: "proven",

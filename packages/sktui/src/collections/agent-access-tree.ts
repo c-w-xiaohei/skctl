@@ -235,5 +235,32 @@ export function deriveAgentAccessTree(
   // A Use root is shown even if stale/missing, to explain the projection rather than hiding it.
   for (const root of [...projection.effective.use].sort((a, b) => a.localeCompare(b)))
     appendCollection(root, { segments: [{ collection: root }] }, 0, new Set());
+  for (const entry of [...projection.effective.useEntries.skills].sort((a, b) =>
+    a.alias.localeCompare(b.alias),
+  )) {
+    const path: ExposurePath = { segments: [] };
+    const skill = skills.get(skillAddressKey(entry.target));
+    rows.push({
+      kind: "skill",
+      name: `:${entry.alias}`,
+      entry: entry.alias,
+      address: entry.target,
+      key: JSON.stringify(["standalone", entry.alias]),
+      nodeId: { kind: "skill", path, entry: entry.alias, address: entry.target },
+      depth: 0,
+      description: entry.description ?? skill?.description,
+      expandable: false,
+      availability:
+        skill?.owner.health === "healthy"
+          ? { status: "available" }
+          : { status: "unavailable", health: skill?.owner.health },
+      missingReason:
+        skill?.owner.health === "healthy"
+          ? undefined
+          : skill
+            ? `Installed Skill is unhealthy (${skill.owner.health}) and unavailable to Agent access`
+            : `Installed Skill '${entry.target.source}/${entry.target.path}' is unavailable`,
+    });
+  }
   return { status: "available", rows };
 }

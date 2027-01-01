@@ -1,4 +1,3 @@
-import {} from "@skctl/core";
 export function parseTuiArgs(argv: readonly string[]) {
   let project: string | undefined;
   let help = false;

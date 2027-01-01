@@ -5,6 +5,7 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { parsedEscape, waitForReaderBody } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
@@ -55,7 +56,9 @@ test.each([120, 80, 43])(
   "cold startup at %i columns reaches All Skills by keyboard and reads the selected Skill",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       {
         width,
         height: 40,
@@ -83,7 +86,9 @@ test.each([120, 80, 43])(
 
 test("page and Scope navigation are reachable from cold startup by keyboard", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     {
       width: 120,
       height: 40,
@@ -115,7 +120,9 @@ test("page and Scope navigation are reachable from cold startup by keyboard", as
 
 test("More actions is reachable and activates from its real shell control", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {

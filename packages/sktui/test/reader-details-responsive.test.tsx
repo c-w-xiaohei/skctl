@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ScrollBoxRenderable, SelectRenderable, type Renderable } from "@opentui/core";
 import { AccordionTriggerRenderable } from "@tuiparts/core/accordion";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { skillAddressKey } from "../src/types";
 import { directSourceCore } from "./direct-source.fixture";
@@ -22,6 +23,7 @@ import {
   parsedEnter,
   parsedEscape,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 function expectInBounds(target: Renderable, width: number, height: number) {
   expect(target.screenX).toBeGreaterThanOrEqual(0);
@@ -37,7 +39,9 @@ test.each([
   [43, 13],
 ])("Installation and More return through their own layer at %ix%i", async (width, height) => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width, height },
   );
   try {
@@ -97,6 +101,7 @@ test("Installation omits unavailable relationships and metadata toggles through 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...base,
           installedSkills: base.installedSkills.map((skill) => ({ ...skill, source: undefined })),
@@ -146,12 +151,17 @@ test("Installation restores exact scroll per address through A/B/A/B and respons
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(
           {
             ...base,
             installedSkills: base.installedSkills.map((skill) => ({
               ...skill,
-              problems: Array.from({ length: 60 }, (_, index) => ({
+              // 0.9 measures this content at only a few rows taller than the 30-row
+              // viewport, so PageDown saturates and the wheel has nowhere to move.
+              // More diagnostics restore the mid-range scroll position the traversal
+              // requires; HEAD needed only 60 because its layout measured taller.
+              problems: Array.from({ length: 200 }, (_, index) => ({
                 code: "DETAIL",
                 severity: "warning" as const,
                 message: `${skill.name} diagnostic ${index}`,
@@ -159,12 +169,13 @@ test("Installation restores exact scroll per address through A/B/A/B and respons
             })),
           },
           {
-            loadInstalledSkill: async (_environment, request) => {
-              loads.push(request.address.path);
-              return request.address.path === readerSecondAddress.path
-                ? readerSecondContent
-                : readerContent;
-            },
+            loadInstalledSkill: ({ address }) =>
+              Effect.suspend(() => {
+                loads.push(address.path);
+                return Effect.succeed(
+                  address.path === readerSecondAddress.path ? readerSecondContent : readerContent,
+                );
+              }),
           },
         )}
         exit={() => {}}

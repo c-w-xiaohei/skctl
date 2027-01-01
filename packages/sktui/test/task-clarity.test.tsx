@@ -15,11 +15,23 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { openMainPage } from "./main-page-controls";
-import { SkctlError } from "@skctl/core";
+import { Effect, Schema } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
+
+/** CONFIG_CONFLICT exists in Core but is not exported through the public index. */
+class ConfigConflict extends Schema.TaggedError<ConfigConflict>()("CONFIG_CONFLICT", {
+  message: Schema.String,
+}) {}
 
 test("Collection Settings defers configuration management until explicitly opened", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 24 },
   );
   try {
@@ -49,19 +61,22 @@ test("inline instruction save failure retains its mounted draft and retries the 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(collectionsSourcesProjection(), {
-          setCollectionContent: async (_environment, request) => {
-            writes.push(request);
-            if (writes.length === 1)
-              throw new SkctlError(
-                "CONFIG_CONFLICT",
-                "Configuration changed. Retry after reviewing the location.",
-              );
-            return {
-              value: { level: request.level, file: request.expectedOwner!.file, changed: true },
-              diagnostics: [],
-            };
-          },
+          setCollectionContent: (request) =>
+            Effect.suspend(() => {
+              writes.push(request);
+              if (writes.length === 1)
+                return Effect.fail(
+                  new ConfigConflict({
+                    message: "Configuration changed. Retry after reviewing the location.",
+                  }),
+                );
+              return Effect.succeed({
+                value: { level: request.level, file: request.expectedOwner!.file, changed: true },
+                diagnostics: [],
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -95,7 +110,13 @@ test("inline instruction save failure retains its mounted draft and retries the 
 
 test("Collection instruction pages do not offer a layout-only More menu", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 24 },
   );
   try {

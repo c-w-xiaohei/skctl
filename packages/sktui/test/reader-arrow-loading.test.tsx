@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 import type { TuiCore } from "../src/session";
 import { directSourceCore } from "./direct-source.fixture";
 import {
@@ -19,14 +21,17 @@ import {
 } from "./reader-test-controls";
 import type { ResourceDescriptor } from "@skctl/core";
 test("Reader arrows navigate loading and empty Resources without phantom selections", async () => {
-  let complete!: (value: readonly ResourceDescriptor[]) => void;
-  const resources = new Promise<readonly ResourceDescriptor[]>((resolve) => (complete = resolve));
+  let complete!: (value: ResourceDescriptor[]) => void;
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
-          listInstalledResources: async () => resources,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
+          listInstalledResources: () =>
+            Effect.callback<ResourceDescriptor[]>((resume) => {
+              complete = (value) => resume(Effect.succeed(value));
+            }),
         })}
         exit={() => {}}
       />
@@ -81,26 +86,29 @@ test("Reader arrows navigate loading and empty Resources without phantom selecti
   }
 });
 test("late resource completion cannot steal focus after returning to the list", async () => {
-  let finishRead!: (value: Awaited<ReturnType<TuiCore["readInstalledResource"]>>) => void;
+  let finishRead!: (value: Effect.Success<ReturnType<TuiCore["readInstalledResource"]>>) => void;
   const requests: unknown[] = [];
   let delivered = 0;
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
-          listInstalledResources: async () => readerResources,
-          readInstalledResource: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => {
-            requests.push(request);
-            const result = await new Promise<Awaited<ReturnType<TuiCore["readInstalledResource"]>>>(
-              (resolve) => (finishRead = resolve),
-            );
-            delivered++;
-            return result;
-          },
+          loadInstalledSkill: () => Effect.succeed(readerContent),
+          listInstalledResources: () => Effect.succeed(readerResources),
+          readInstalledResource: (request) =>
+            Effect.suspend(() => {
+              requests.push(request);
+              return Effect.callback<
+                Effect.Success<ReturnType<TuiCore["readInstalledResource"]>>,
+                Effect.Error<ReturnType<TuiCore["readInstalledResource"]>>
+              >((resume) => {
+                finishRead = (value) => {
+                  delivered++;
+                  resume(Effect.succeed(value));
+                };
+              });
+            }),
         })}
         exit={() => {}}
       />

@@ -1,370 +1,340 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  SkctlError,
-  type CoreOptions,
-  type OperationOptions,
-  type OperationResult,
-} from "../../shared";
-import { readSourceConfig, type SourceContext } from "../../source/service";
-import { StateCoordinator } from "../../storage/state";
+import { Effect } from "effect";
+import { InvalidArgument } from "../../errors";
+import { readSourceConfig } from "../../source/service";
+import { State } from "../../storage/state";
 import {
   captureConfigSource,
   migrateLegacyInstalled,
   readWorkspaceUnlocked,
+  type ConfigSourceCapture,
 } from "../../workspace/capture";
 import { sourceView } from "../bindings";
+import { readFailed } from "../../storage/errors";
 import { decodeConfig, edit, parseDocument, validateConfigBytes } from "../document";
 import { assertDeclarationOwner } from "../write";
 import { contributions, configImpact } from "./impact";
-import type {
-  AdoptConfigRequest,
-  ConfigLevel,
-  ConfigSourceImpact,
-  ConfigSourceObservation,
-} from "../types";
+import type { ConfigLevel } from "../schema";
+import type { AdoptConfigRequest, ConfigSourceImpact } from "../domain.schema";
 import type { ReusableConfigDocument } from "../schema";
+import { ConfigConflict } from "../errors";
+// OWNER: source batch — source/errors.ts.
+import { SourceNotFound } from "../../source/errors";
 
-type Capture = Awaited<ReturnType<typeof captureConfigSource>>;
-const fingerprint = (capture: Capture) => {
-  const { source } = capture,
-    view = sourceView(source.id, source.binding, source.owner.file, source.owner.level);
-  return JSON.stringify([source.owner, view.bindingDigest]);
-};
-const context = (
-  options: CoreOptions,
-  captured: Capture,
-  operation?: OperationOptions,
-): SourceContext => ({
-  binding: sourceView(
+type Capture = ConfigSourceCapture;
+
+/**
+ * Rebuilds the canonical binding the declaration currently implies. The
+ * declaration view only carries the raw binding, so the digest-bearing form
+ * is derived at the remote boundary exactly like the legacy context helper.
+ */
+const declaredBinding = (captured: Capture) =>
+  sourceView(
     captured.source.id,
     captured.source.binding,
     captured.source.owner.file,
     captured.source.owner.level,
-  ),
-  ...captured.network,
-  transport: options.sourceTransport,
-  githubApiBaseUrl: options.githubApiBaseUrl,
-  signal: operation?.signal,
+  );
+
+/**
+ * The declaration fingerprint: host owner identity plus the canonical binding
+ * digest. Composes as an Effect because canonicalization validates.
+ */
+const fingerprint = (capture: Capture) =>
+  Effect.map(declaredBinding(capture), (view) =>
+    JSON.stringify([capture.source.owner, view.bindingDigest]),
+  );
+
+/**
+ * Locked recapture of the same Config Source. A vanished declaration is a
+ * conflict of the operation in flight, not a lookup failure; any other
+ * capture failure propagates untouched.
+ */
+const revalidate = Effect.fnUntraced(function* (captured: Capture) {
+  const current = yield* captureConfigSource(captured.source.id).pipe(
+    Effect.catchTag("SOURCE_NOT_FOUND", () =>
+      Effect.fail(
+        new ConfigConflict({ message: "Config Source disappeared during the operation" }),
+      ),
+    ),
+  );
+  const [before, after] = yield* Effect.all([fingerprint(captured), fingerprint(current)]);
+  if (after !== before)
+    return yield* new ConfigConflict({ message: "Config Source changed during the operation" });
+  return current;
 });
 
-async function revalidate(
-  options: CoreOptions,
-  captured: Capture,
-  coordinator: StateCoordinator,
-  operation?: OperationOptions,
-) {
-  const current = await captureConfigSource(
-    { ...options, signal: operation?.signal },
-    captured.source.id,
-    coordinator,
-  ).catch((error) => {
-    if (error instanceof SkctlError && error.code === "SOURCE_NOT_FOUND")
-      throw new SkctlError("CONFIG_CONFLICT", "Config Source disappeared during the operation");
-    throw error;
-  });
-  if (fingerprint(current) !== fingerprint(captured))
-    throw new SkctlError("CONFIG_CONFLICT", "Config Source changed during the operation");
-  return current;
-}
-
-async function currentConfig(captured: Capture, coordinator: StateCoordinator) {
+/**
+ * Bytes the operation compares against: live content for a local binding,
+ * the adopted cache copy otherwise. Cache reads are integrity evidence —
+ * unexpected filesystem failures stay defects exactly like the legacy raw
+ * read.
+ */
+const currentConfig = Effect.fnUntraced(function* (captured: Capture) {
   const { source, state } = captured;
   if (source.binding.kind === "local") {
-    const result = await readSourceConfig(
-      context({ cwd: captured.workspace.project.root }, captured),
-    );
-    return validateConfigBytes(result.bytes);
+    const result = yield* readSourceConfig({
+      binding: yield* declaredBinding(captured),
+      proxy: captured.network.proxy,
+    });
+    return yield* validateConfigBytes(result.bytes);
   }
   const applied = state.configs[source.id];
   if (!applied) return undefined;
-  return validateConfigBytes(
-    await readFile(join(coordinator.root, "configs", applied.digest, "config.jsonc")),
-  );
-}
+  const { root } = yield* State;
+  const cacheFile = join(root, "configs", applied.digest, "config.jsonc");
+  const bytes = yield* Effect.tryPromise({
+    try: () => readFile(cacheFile),
+    catch: readFailed(cacheFile),
+  });
+  return yield* validateConfigBytes(bytes);
+});
 
-function validateObservation(
+const validateObservation = (
   request: AdoptConfigRequest,
   captured: Capture,
   value: ReusableConfigDocument,
-) {
-  const observation = request.observation;
-  if (!observation) return;
-  if (
-    observation.id !== request.id ||
-    observation.exactRevision !== request.exactRevision ||
-    JSON.stringify(observation.contributions) !==
-      JSON.stringify(contributions(captured.source, value, request.exactRevision))
-  )
-    throw new SkctlError("CONFIG_CONFLICT", "Config observation does not match the exact target");
-}
+) =>
+  Effect.gen(function* () {
+    const observation = request.observation;
+    if (!observation) return;
+    const expected = yield* contributions(captured.source, value, request.exactRevision);
+    if (
+      observation.id !== request.id ||
+      observation.exactRevision !== request.exactRevision ||
+      JSON.stringify(observation.contributions) !== JSON.stringify(expected)
+    )
+      return yield* new ConfigConflict({
+        message: "Config observation does not match the exact target",
+      });
+  });
 
-async function inspect(
-  options: CoreOptions,
+const inspect = (
   captured: Capture,
   kind: ConfigSourceImpact["kind"],
-  coordinator: StateCoordinator,
   proposed?: ReusableConfigDocument,
   revision?: string,
-) {
-  const impact = configImpact(
-    captured.workspace,
-    captured.source,
-    kind,
-    await currentConfig(captured, coordinator),
-    proposed,
-    revision,
-  );
-  if (!proposed || !revision) return impact;
-  try {
-    const workspace = await readWorkspaceUnlocked(options, coordinator, {
-      id: captured.source.id,
-      commit: revision,
-      value: proposed,
-    });
-    if (workspace.value.effective.status === "complete") return impact;
-  } catch (error) {
-    if (!(error instanceof SkctlError)) throw error;
-  }
-  return {
-    ...impact,
-    blockers: [...impact.blockers, { reason: "incomplete" as const }],
-    allowed: false,
-  };
-}
-
-export async function observeConfigSource(
-  options: CoreOptions,
-  request: { readonly id: string },
-  operation?: OperationOptions,
-): Promise<OperationResult<ConfigSourceObservation>> {
-  const coordinator = new StateCoordinator(),
-    captured = await captureConfigSource(
-      { ...options, signal: operation?.signal },
-      request.id,
-      coordinator,
+) =>
+  Effect.gen(function* () {
+    const impact = yield* configImpact(
+      captured.workspace,
+      captured.source,
+      kind,
+      yield* currentConfig(captured),
+      proposed,
+      revision,
     );
+    if (!proposed || !revision) return impact;
+    // The adoption simulation captures the workspace with the proposed bytes
+    // pinned at the exact revision. Business failures only mean the adoption
+    // cannot be proven safe — they degrade to an incomplete blocker exactly
+    // like the legacy containment, never aborting the preview. A typed read
+    // failure is real evidence about user files and propagates instead;
+    // defects and interruptions are never caught either way.
+    const simulated = yield* readWorkspaceUnlocked({
+      remoteConfigOverride: { id: captured.source.id, commit: revision, value: proposed },
+    }).pipe(
+      Effect.catchIf(
+        (error) => error._tag !== "READ_FAILED",
+        () => Effect.succeed(undefined),
+      ),
+    );
+    if (simulated && simulated.view.effective.status === "complete") return impact;
+    return {
+      ...impact,
+      blockers: [...impact.blockers, { reason: "incomplete" as const }],
+      allowed: false,
+    };
+  });
+
+export const observeConfigSource = Effect.fnUntraced(function* (request: { readonly id: string }) {
+  const captured = yield* captureConfigSource(request.id);
   if (captured.source.binding.kind === "local")
-    throw new SkctlError("INVALID_ARGUMENT", "Local Config Source has no revision");
-  const result = await readSourceConfig(context(options, captured, operation));
-  const config = validateConfigBytes(result.bytes);
-  await revalidate(options, captured, coordinator, operation);
+    return yield* new InvalidArgument({ message: "Local Config Source has no revision" });
+  const result = yield* readSourceConfig({
+    binding: yield* declaredBinding(captured),
+    proxy: captured.network.proxy,
+  });
+  const config = yield* validateConfigBytes(result.bytes);
+  yield* revalidate(captured);
   return {
     value: {
       id: request.id,
       kind: captured.source.binding.kind,
       exactRevision: result.version!.commit,
-      contributions: contributions(captured.source, config, result.version!.commit),
+      contributions: yield* contributions(captured.source, config, result.version!.commit),
     },
     diagnostics: captured.diagnostics,
   };
-}
+});
 
-export async function previewConfigAdoption(
-  options: CoreOptions,
-  request: AdoptConfigRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<ConfigSourceImpact>> {
-  const coordinator = new StateCoordinator(),
-    captured = await captureConfigSource(
-      { ...options, signal: operation?.signal },
-      request.id,
-      coordinator,
-    );
+export const previewConfigAdoption = Effect.fnUntraced(function* (request: AdoptConfigRequest) {
+  const captured = yield* captureConfigSource(request.id);
   if (captured.source.binding.kind === "local" || !request.exactRevision)
-    throw new SkctlError("INVALID_ARGUMENT", "Adoption requires an exact remote revision");
-  const result = await readSourceConfig(
-      context(options, captured, operation),
+    return yield* new InvalidArgument({ message: "Adoption requires an exact remote revision" });
+  const result = yield* readSourceConfig(
+    { binding: yield* declaredBinding(captured), proxy: captured.network.proxy },
+    request.exactRevision,
+  );
+  const config = yield* validateConfigBytes(result.bytes);
+  yield* validateObservation(request, captured, config);
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const current = yield* revalidate(captured);
+      return {
+        value: yield* inspect(current, "config-source-adopt", config, request.exactRevision),
+        diagnostics: current.diagnostics,
+      };
+    }),
+  );
+});
+
+export const adoptConfigSource = Effect.fnUntraced(function* (request: AdoptConfigRequest) {
+  const captured = yield* captureConfigSource(request.id);
+  if (captured.source.binding.kind === "local" || !request.exactRevision)
+    return yield* new InvalidArgument({ message: "Adoption requires an exact remote revision" });
+  // Acquisition is pre-commit I/O: it re-enters an interruptible region so a
+  // stop request lands here instead of after the network round trip, exactly
+  // like the prepared-skill regions of the other mutations.
+  const result = yield* Effect.interruptible(
+    readSourceConfig(
+      { binding: yield* declaredBinding(captured), proxy: captured.network.proxy },
       request.exactRevision,
     ),
-    config = validateConfigBytes(result.bytes);
-  validateObservation(request, captured, config);
-  return coordinator.withLock(async () => {
-    const current = await revalidate(options, captured, coordinator, operation);
-    return {
-      value: await inspect(
-        options,
-        current,
-        "config-source-adopt",
-        coordinator,
-        config,
-        request.exactRevision,
-      ),
-      diagnostics: current.diagnostics,
-    };
-  });
-}
-
-export async function adoptConfigSource(
-  options: CoreOptions,
-  request: AdoptConfigRequest,
-  operation?: OperationOptions,
-): Promise<OperationResult<void>> {
-  const coordinator = new StateCoordinator(),
-    captured = await captureConfigSource(
-      { ...options, signal: operation?.signal },
-      request.id,
-      coordinator,
-    );
-  if (captured.source.binding.kind === "local" || !request.exactRevision)
-    throw new SkctlError("INVALID_ARGUMENT", "Adoption requires an exact remote revision");
-  const result = await readSourceConfig(
-      context(options, captured, operation),
-      request.exactRevision,
-    ),
-    config = validateConfigBytes(result.bytes);
-  validateObservation(request, captured, config);
-  return coordinator.withLock(async () => {
-    const current = await revalidate(options, captured, coordinator, operation);
-    const impact = await inspect(
-      options,
-      current,
-      "config-source-adopt",
-      coordinator,
-      config,
-      request.exactRevision,
-    );
-    if (!impact.allowed)
-      throw new SkctlError(
-        "CONFIG_CONFLICT",
-        "Config adoption changes installed owners or graph dependencies",
-      );
-    const installed = await migrateLegacyInstalled(options, coordinator, current.state);
-    const digest = await coordinator.publishConfig(result.bytes);
-    if (operation?.signal?.aborted)
-      throw new SkctlError("CANCELLED", "Config adoption cancelled before publication");
-    await coordinator.write(
-      {
-        installed,
-        configs: {
-          ...current.state.configs,
-          [request.id]: { commit: request.exactRevision, digest },
+  );
+  const config = yield* validateConfigBytes(result.bytes);
+  yield* validateObservation(request, captured, config);
+  const state = yield* State;
+  return yield* state.withLock(
+    Effect.gen(function* () {
+      const current = yield* revalidate(captured);
+      const impact = yield* inspect(current, "config-source-adopt", config, request.exactRevision);
+      if (!impact.allowed)
+        return yield* new ConfigConflict({
+          message: "Config adoption changes installed owners or graph dependencies",
+        });
+      const installed = yield* migrateLegacyInstalled(current.state);
+      const digest = yield* state.publishConfig(result.bytes);
+      yield* state.write(
+        {
+          installed,
+          configs: {
+            ...current.state.configs,
+            [request.id]: { commit: request.exactRevision, digest },
+          },
         },
-      },
-      current.state.generation,
-    );
-    return { value: undefined, diagnostics: current.diagnostics };
-  });
-}
-
-async function previewRemoval(
-  options: CoreOptions,
-  id: string,
-  kind: "config-source-forget" | "config-source-removal",
-  operation?: OperationOptions,
-): Promise<OperationResult<ConfigSourceImpact>> {
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const captured = await captureConfigSource(
-      { ...options, signal: operation?.signal },
-      id,
-      coordinator,
-    );
-    return {
-      value: await inspect(options, captured, kind, coordinator),
-      diagnostics: captured.diagnostics,
-    };
-  });
-}
-export function previewConfigForget(
-  options: CoreOptions,
-  request: { readonly id: string },
-  operation?: OperationOptions,
-) {
-  return previewRemoval(options, request.id, "config-source-forget", operation);
-}
-export function previewConfigRemoval(
-  options: CoreOptions,
-  request: { readonly id: string },
-  operation?: OperationOptions,
-) {
-  return previewRemoval(options, request.id, "config-source-removal", operation);
-}
-
-export async function forgetConfig(
-  options: CoreOptions,
-  request: { readonly id: string },
-  operation?: OperationOptions,
-): Promise<OperationResult<void>> {
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const captured = await captureConfigSource(
-      { ...options, signal: operation?.signal },
-      request.id,
-      coordinator,
-    );
-    if (!captured.state.configs[request.id])
-      throw new SkctlError("SOURCE_NOT_FOUND", "Config Source is not adopted");
-    const impact = await inspect(options, captured, "config-source-forget", coordinator);
-    if (!impact.allowed)
-      throw new SkctlError(
-        "CONFIG_CONFLICT",
-        "Config Source has installed content or graph dependencies",
+        current.state.generation,
       );
-    const installed = await migrateLegacyInstalled(options, coordinator, captured.state);
-    if (operation?.signal?.aborted) throw new SkctlError("CANCELLED", "Config forget cancelled");
-    await coordinator.write(
-      {
-        installed,
-        configs: Object.fromEntries(
-          Object.entries(captured.state.configs).filter(([id]) => id !== request.id),
-        ),
-      },
-      captured.state.generation,
-    );
-    return { value: undefined, diagnostics: captured.diagnostics };
-  });
-}
+      return { value: undefined, diagnostics: current.diagnostics };
+    }),
+  );
+});
 
-export async function removeConfig(
-  options: CoreOptions,
-  request: { readonly id: string; readonly level?: ConfigLevel },
-  operation?: OperationOptions,
-): Promise<OperationResult<void>> {
-  const coordinator = new StateCoordinator();
-  return coordinator.withLock(async () => {
-    const captured = await captureConfigSource(
-      { ...options, signal: operation?.signal },
-      request.id,
-      coordinator,
+const previewRemoval = (id: string, kind: "config-source-forget" | "config-source-removal") =>
+  Effect.gen(function* () {
+    const state = yield* State;
+    return yield* state.withLock(
+      Effect.gen(function* () {
+        const captured = yield* captureConfigSource(id);
+        return {
+          value: yield* inspect(captured, kind),
+          diagnostics: captured.diagnostics,
+        };
+      }),
     );
-    const { owner } = captured.source;
-    if (request.level) assertDeclarationOwner(owner, { ...owner, level: request.level });
-    const impact = await inspect(options, captured, "config-source-removal", coordinator);
-    if (!impact.allowed)
-      throw new SkctlError(
-        "CONFIG_CONFLICT",
-        "Config Source has installed content or graph dependencies",
-      );
-    const original = decodeConfig(await readFile(owner.file), owner.file);
-    const declaration = parseDocument(original, owner.file, owner.level).configSources?.[
-      request.id
-    ];
-    if (
-      !declaration ||
-      sourceView(request.id, declaration, owner.file, owner.level).bindingDigest !==
-        sourceView(request.id, captured.source.binding, owner.file, owner.level).bindingDigest
-    )
-      throw new SkctlError("CONFIG_CONFLICT", "Config Source changed during removal");
-    const next = edit(original, ["configSources", request.id], undefined);
-    parseDocument(next, owner.file, owner.level);
-    const installed = await migrateLegacyInstalled(options, coordinator, captured.state);
-    const state = {
-      version: 4,
-      generation: captured.state.generation + 1,
-      installed,
-      configs: Object.fromEntries(
-        Object.entries(captured.state.configs).filter(([id]) => id !== request.id),
-      ),
-    };
-    if (operation?.signal?.aborted) throw new SkctlError("CANCELLED", "Config removal cancelled");
-    await coordinator.publish(
-      [
-        { target: owner.file, bytes: next },
-        { target: join(coordinator.root, "state.json"), bytes: `${JSON.stringify(state)}\n` },
-      ],
-      captured.state.generation,
-    );
-    return { value: undefined, diagnostics: captured.diagnostics };
   });
-}
+
+export const previewConfigForget = (request: { readonly id: string }) =>
+  previewRemoval(request.id, "config-source-forget");
+
+export const previewConfigRemoval = (request: { readonly id: string }) =>
+  previewRemoval(request.id, "config-source-removal");
+
+export const forgetConfig = (request: { readonly id: string }) =>
+  Effect.gen(function* () {
+    const state = yield* State;
+    return yield* state.withLock(
+      Effect.gen(function* () {
+        const captured = yield* captureConfigSource(request.id);
+        if (!captured.state.configs[request.id])
+          return yield* new SourceNotFound({ message: "Config Source is not adopted" });
+        const impact = yield* inspect(captured, "config-source-forget");
+        if (!impact.allowed)
+          return yield* new ConfigConflict({
+            message: "Config Source has installed content or graph dependencies",
+          });
+        const installed = yield* migrateLegacyInstalled(captured.state);
+        yield* state.write(
+          {
+            installed,
+            configs: Object.fromEntries(
+              Object.entries(captured.state.configs).filter(([id]) => id !== request.id),
+            ),
+          },
+          captured.state.generation,
+        );
+        return { value: undefined, diagnostics: captured.diagnostics };
+      }),
+    );
+  });
+
+export const removeConfig = (request: { readonly id: string; readonly level?: ConfigLevel }) =>
+  Effect.gen(function* () {
+    const state = yield* State;
+    return yield* state.withLock(
+      Effect.gen(function* () {
+        const captured = yield* captureConfigSource(request.id);
+        const { owner } = captured.source;
+        if (request.level) yield* assertDeclarationOwner(owner, { ...owner, level: request.level });
+        const impact = yield* inspect(captured, "config-source-removal");
+        if (!impact.allowed)
+          return yield* new ConfigConflict({
+            message: "Config Source has installed content or graph dependencies",
+          });
+        // The declaration bytes are integrity evidence: read failures are
+        // typed with the errno pair instead of degrading into absence.
+        const originalBytes = yield* Effect.tryPromise({
+          try: () => readFile(owner.file),
+          catch: readFailed(owner.file),
+        });
+        const original = yield* decodeConfig(originalBytes, owner.file);
+        const ownerDocument = yield* parseDocument(original, owner.file, owner.level);
+        const declaration = ownerDocument.configSources?.[request.id];
+        const [declarationDigest, capturedDigest] = yield* Effect.all([
+          declaration
+            ? Effect.map(
+                sourceView(request.id, declaration, owner.file, owner.level),
+                (view) => view.bindingDigest,
+              )
+            : Effect.succeed(undefined),
+          Effect.map(
+            sourceView(request.id, captured.source.binding, owner.file, owner.level),
+            (view) => view.bindingDigest,
+          ),
+        ]);
+        if (!declaration || declarationDigest !== capturedDigest)
+          return yield* new ConfigConflict({ message: "Config Source changed during removal" });
+        const next = edit(original, ["configSources", request.id], undefined);
+        yield* parseDocument(next, owner.file, owner.level);
+        const installed = yield* migrateLegacyInstalled(captured.state);
+        const nextState = {
+          version: 4 as const,
+          generation: captured.state.generation + 1,
+          installed,
+          configs: Object.fromEntries(
+            Object.entries(captured.state.configs).filter(([id]) => id !== request.id),
+          ),
+        };
+        yield* state.publish(
+          [
+            { target: owner.file, bytes: next },
+            { target: join(state.root, "state.json"), bytes: `${JSON.stringify(nextState)}\n` },
+          ],
+          captured.state.generation,
+        );
+        return { value: undefined, diagnostics: captured.diagnostics };
+      }),
+    );
+  });

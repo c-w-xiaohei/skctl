@@ -1,4 +1,4 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { capability, configHome, createCapture, executable } from "./context";
@@ -59,14 +59,14 @@ export async function inspect(
   target: IntegrationTarget,
   options?: OperationOptions,
 ): Promise<IntegrationInspection> {
-  return (await inspectDetails(v.parse(targetSchema, target), options)).inspection;
+  return (await inspectDetails(Schema.decodeUnknownSync(targetSchema)(target), options)).inspection;
 }
 async function mutate(
   action: "connect" | "disconnect",
   input: MutationRequest,
   options?: OperationOptions,
 ): Promise<IntegrationChange> {
-  const request = v.parse(requestSchema, input);
+  const request = Schema.decodeUnknownSync(requestSchema)(input);
   const target = request.target;
   const base = { action, mechanism: null, diagnostics: [] } satisfies Partial<IntegrationChange>;
   try {
@@ -221,22 +221,29 @@ async function mutate(
         await mkdir(dirname(file), { recursive: true });
         const evidence = [...reads.files.values(), ...(!reads.files.has(file) ? [before] : [])];
         const committed = await commit(before, text, evidence, options?.signal);
-        const result: IntegrationChange = { action, mechanism, file, ...committed };
+        const receipt: IntegrationChange = { action, mechanism, file, ...committed };
         if (options?.signal?.aborted)
-          result.diagnostics.push({
-            code: "POSTCHECK_CANCELLED",
-            message: "Entry committed; subsequent inspection was cancelled",
-          });
-        else
-          try {
-            result.inspection = await inspect(target, options);
-          } catch (error) {
-            result.diagnostics.push({
-              code: "POSTCHECK_FAILED",
-              message: diagnostic(error).message,
-            });
-          }
-        return result;
+          return {
+            ...receipt,
+            diagnostics: [
+              ...committed.diagnostics,
+              {
+                code: "POSTCHECK_CANCELLED",
+                message: "Entry committed; subsequent inspection was cancelled",
+              },
+            ],
+          };
+        try {
+          return { ...receipt, inspection: await inspect(target, options) };
+        } catch (error) {
+          return {
+            ...receipt,
+            diagnostics: [
+              ...committed.diagnostics,
+              { code: "POSTCHECK_FAILED", message: diagnostic(error).message },
+            ],
+          };
+        }
       },
       options?.signal,
     );

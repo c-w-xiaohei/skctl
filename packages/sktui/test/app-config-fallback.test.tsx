@@ -6,10 +6,13 @@ import { SelectRenderable } from "@opentui/core";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEnter } from "./reader-test-controls";
 import { openSettingsCategory } from "./settings-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("RENDER App mounts only the destination surface without an orphan Config fallback", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {

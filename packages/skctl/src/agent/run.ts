@@ -1,13 +1,11 @@
 import { Argument, type Command } from "commander";
-import { SkctlError } from "@skctl/core";
-import { constants } from "node:os";
-import type { CommandContext } from "../command-context";
+import { InvalidArgument } from "@skctl/core";
+import { Effect } from "effect";
+import { agentFailure, type CommandContext } from "../command-context";
 import { skillSelector } from "./arguments";
-export function runCommand(
-  parent: Command,
-  { api, environment }: CommandContext,
-  setExitCode: (code: number) => void,
-) {
+
+export function runCommand(parent: Command, context: CommandContext) {
+  const { api, execute } = context;
   return parent
     .command("run")
     .description(
@@ -20,34 +18,13 @@ export function runCommand(
     .addArgument(new Argument("<selector>", "Skill selector").argParser(skillSelector))
     .argument("<argv...>", "-- followed by the command and its arguments")
     .passThroughOptions()
-    .action(async (selector, argv: string[], _flags, action) => {
+    .action((selector, argv: string[], _flags, action) => {
       const [separator, executable, ...args] = argv;
-      if (separator !== "--" || !executable)
-        throw new SkctlError("INVALID_ARGUMENT", "Selector and argv after -- are required");
-      const controller = new AbortController();
-      let interrupted: NodeJS.Signals | undefined;
-      const signals: NodeJS.Signals[] =
-        process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
-      const handlers = signals.map((signal) => {
-        const handler = () => {
-          interrupted = signal;
-          controller.abort();
-        };
-        process.on(signal, handler);
-        return { signal, handler };
+      const program = Effect.gen(function* () {
+        if (separator !== "--" || !executable)
+          return yield* new InvalidArgument({ message: "Selector and argv after -- are required" });
+        return yield* api.runSkill({ selector, argv: [executable, ...args] });
       });
-      try {
-        const value = await api.runSkill(
-          environment(action),
-          { selector, argv: [executable, ...args] },
-          { signal: controller.signal },
-        );
-        const signal = interrupted ?? value.signal;
-        setExitCode(
-          signal ? 128 + (constants.signals[signal as NodeJS.Signals] ?? 1) : (value.exitCode ?? 1),
-        );
-      } finally {
-        for (const { signal, handler } of handlers) process.removeListener(signal, handler);
-      }
+      return execute(action, agentFailure, program, { interactive: true });
     });
 }

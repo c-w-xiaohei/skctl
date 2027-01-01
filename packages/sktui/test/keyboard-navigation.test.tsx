@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { InputRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerAddress, readerContent, readerProjection } from "./installed-reader.fixture";
 import {
   enterInstalledAddress,
@@ -22,7 +24,9 @@ test.each([
   "Tab and Shift+Tab are inverse cycles through live workspace regions at %ix%i",
   async (width, height) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height },
     );
     try {
@@ -74,8 +78,9 @@ test("Reader pointer tabs retain monochrome cues, More arrows move without execu
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -126,7 +131,9 @@ test("Reader pointer tabs retain monochrome cues, More arrows move without execu
 });
 test("slash from the installed list focuses search without changing its view", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 24 },
   );
   try {

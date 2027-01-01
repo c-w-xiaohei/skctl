@@ -1,20 +1,25 @@
-import * as api from "../../src/index";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getWorkspace } from "../../src/workspace/query";
+import { registerSource } from "../../src/config/register";
+// OWNER: management/reading batches — these operations land with their own batches;
+// this file exercises them against the merged core surface.
+import { installSkills, loadInstalledSkill, loadSkill } from "../../src/index";
+import { failure, run, runExit } from "../effect-kit";
 
 test("MGMT-029 execution requests accept no preview token generation or digest authority", () => {
   type Forbidden = "token" | "generation" | "digest";
   type Clean<T> = Extract<keyof T, Forbidden> extends never ? true : false;
   const requests: true[] = [
-    true as Clean<Parameters<typeof import("@skctl/core").removeSource>[1]>,
-    true as Clean<Parameters<typeof import("@skctl/core").rebindSkill>[1]>,
-    true as Clean<Parameters<typeof import("@skctl/core").uninstallSkills>[1]>,
-    true as Clean<Parameters<typeof import("@skctl/core").adoptConfigSource>[1]>,
-    true as Clean<Parameters<typeof import("@skctl/core").forgetConfig>[1]>,
-    true as Clean<Parameters<typeof import("@skctl/core").removeConfig>[1]>,
-    true as Clean<Parameters<typeof import("@skctl/core").editMembers>[1]>,
+    true as Clean<Parameters<typeof import("@skctl/core").removeSource>[0]>,
+    true as Clean<Parameters<typeof import("@skctl/core").rebindSkill>[0]>,
+    true as Clean<Parameters<typeof import("@skctl/core").uninstallSkills>[0]>,
+    true as Clean<Parameters<typeof import("@skctl/core").adoptConfigSource>[0]>,
+    true as Clean<Parameters<typeof import("@skctl/core").forgetConfig>[0]>,
+    true as Clean<Parameters<typeof import("@skctl/core").removeConfig>[0]>,
+    true as Clean<Parameters<typeof import("@skctl/core").editMembers>[0]>,
   ];
   expect(requests).toEqual([true, true, true, true, true, true, true]);
 });
@@ -26,7 +31,7 @@ test("PROJ-022 contains no private state or generic management fields in a real 
     process.env.SKCTL_STATE_DIR = state;
     await writeFile(global, "{}\n");
     await writeFile(join(root, "skctl.jsonc"), "{}\n");
-    const projection = (await api.getWorkspace({ cwd: root, userConfigPath: global })).value;
+    const projection = (await run(getWorkspace(), { cwd: root, userConfigPath: global })).value;
     const serialized = JSON.stringify(projection);
     for (const forbidden of [
       "generation",
@@ -58,7 +63,7 @@ test("PROJ-023 uses only global project local Config levels in a real workspace"
     await writeFile(join(root, "skctl.jsonc"), "{}\n");
     await writeFile(join(root, "skctl.local.jsonc"), "{}\n");
     const levels = (
-      await api.getWorkspace({ cwd: root, userConfigPath: global })
+      await run(getWorkspace(), { cwd: root, userConfigPath: global })
     ).value.configs.map((config) => config.level);
     expect(levels).toEqual(["global", "project", "local"]);
     expect(levels).not.toContain("user");
@@ -73,12 +78,15 @@ test("PROJ-024 exposes one workspace authority and focused mutation results", as
   try {
     process.env.SKCTL_STATE_DIR = state;
     await writeFile(join(root, "skctl.jsonc"), "{}\n");
-    const core = { cwd: root };
-    const result = await api.registerSource(core, {
-      level: "project",
-      id: "reviews",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
+    const env = { cwd: root };
+    const result = await run(
+      registerSource({
+        level: "project",
+        id: "reviews",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      env,
+    );
     expect(result.value).toEqual({
       level: "project",
       file: join(root, "skctl.jsonc"),
@@ -105,7 +113,7 @@ test("PROJ-004/005/006 projects direct and unadopted Remote Config Sources witho
         sources: { local: { kind: "local", path: "./skills", root: "" } },
       }),
     );
-    const projection = (await api.getWorkspace({ cwd: root })).value;
+    const projection = (await run(getWorkspace(), { cwd: root })).value;
     const project = projection.configs.find((view) => view.level === "project")!;
     expect(project.direct.configSources).toEqual([
       expect.objectContaining({
@@ -138,7 +146,7 @@ test("PROJ direct Source rows retain binding tracked refs apart from declaration
         },
       }),
     );
-    const project = (await api.getWorkspace({ cwd: root })).value.configs.find(
+    const project = (await run(getWorkspace(), { cwd: root })).value.configs.find(
       (view) => view.level === "project",
     )!;
     const source = (id: string) => project.direct.sources.find((item) => item.id === id)!;
@@ -169,22 +177,25 @@ test("PROJ-017 excludes unresolved owners from selectors without blocking struct
         agents: { opencode: "managed" },
       }),
     );
-    const core = { cwd: root, userConfigPath: global };
-    await api.registerSource(core, {
-      level: "project",
-      id: "gone",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(core, { source: "gone", paths: ["review"] });
+    const env = { cwd: root, userConfigPath: global };
+    await run(
+      registerSource({
+        level: "project",
+        id: "gone",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      env,
+    );
+    await run(installSkills({ source: "gone", paths: ["review"] }), env);
     const host = join(root, "skctl.jsonc");
     const config = JSON.parse(await readFile(host, "utf8"));
     delete config.sources.gone;
     await writeFile(host, JSON.stringify(config));
-    await expect(api.loadSkill(core, { selector: "reviews:review" })).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-    });
+    expect(failure(await runExit(loadSkill({ selector: "reviews:review" }), env)).code).toBe(
+      "CONFIG_CONFLICT",
+    );
     expect(
-      (await api.loadInstalledSkill(core, { address: { source: "gone", path: "review" } })).name,
+      (await run(loadInstalledSkill({ address: { source: "gone", path: "review" } }), env)).name,
     ).toBe("review");
   } finally {
     delete process.env.SKCTL_STATE_DIR;

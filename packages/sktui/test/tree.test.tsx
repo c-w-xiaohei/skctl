@@ -102,6 +102,10 @@ async function fixture(
           visible={visible()}
           height={paneHeight()}
           flexGrow={paneHeight() === undefined ? 1 : 0}
+          // 0.9 keeps a shrinkable node's flexShrink dead once a numeric
+          // height lands, so a temporary collapse must restore shrinkability
+          // together with the height or the pane settles at content height.
+          flexShrink={paneHeight() === undefined ? 1 : 0}
           minHeight={0}
         >
           <Show when={mounted()}>
@@ -351,7 +355,8 @@ test("deactivation blurs native descendants, gates controls, and reactivation ne
     expect(button.disabled).toBe(true);
     expect(setup.tree().focused).toBe(false);
     expect(setup.tree().focusable).toBe(false);
-    expect(setup.tree().verticalScrollBar.focusable).toBe(false);
+    // Since OpenTUI 0.9 the bars are native state without focus or parts; a
+    // hidden bar is the observable sign that its interaction is gone.
     expect(setup.tree().verticalScrollBar.visible).toBe(false);
     button.press();
     await press(setup, "RETURN");
@@ -376,17 +381,20 @@ test("hidden ancestors suppress native focus/input and geometry telemetry withou
   ];
   const setup = await fixture({ rows, expanded: ["root"], initialScrollTop: 30 });
   try {
-    setup.tree().verticalScrollBar.focus();
+    // Focus enters the region through its only focusable owner since 0.9:
+    // the ScrollBox itself. The removed bar focus target is superseded.
+    setup.tree().focus();
+    expect(setup.tree().focused).toBe(true);
     const saved = setup.tree().scrollTop;
     const telemetry = setup.scrolls.length;
     setup.setVisible(false);
     await setup.flush();
-    expect(setup.tree().verticalScrollBar.focused).toBe(false);
+    expect(setup.tree().focused).toBe(false);
     expect(setup.tree().focusable).toBe(false);
     expect(setup.scrolls).toHaveLength(telemetry);
-    expect(
-      setup.registry.dispatchMode(setup.tree().verticalScrollBar, parseNavKey({ name: "down" })),
-    ).toBe("declined");
+    expect(setup.registry.dispatchMode(setup.tree(), parseNavKey({ name: "down" }))).toBe(
+      "declined",
+    );
     setup.live("other").focus();
     setup.setVisible(true);
     await setup.flush();
@@ -420,16 +428,16 @@ test("page collapse deactivates before hiding despite normalized native height a
     expect(setup.tree().focusable).toBe(false);
     expect(disclosure.focused).toBe(false);
     expect(disclosure.disabled).toBe(true);
-    expect(setup.tree().verticalScrollBar.focusable).toBe(false);
     expect(setup.scrolls).toHaveLength(count);
     // Native hidden layout may clamp its transport; this must not publish a
     // new saved offset, and hidden input must not change that transport further.
     const collapsedOffset = setup.tree().scrollTop;
     disclosure.focus();
     disclosure.press();
-    setup.tree().verticalScrollBar.focus();
+    // Since 0.9 the collapsed ScrollBox is the region's only focus target.
+    setup.tree().focus();
     expect(disclosure.focused).toBe(false);
-    expect(setup.tree().verticalScrollBar.focused).toBe(false);
+    expect(setup.tree().focused).toBe(false);
     expect(setup.toggles).toEqual([]);
     setup.live("other").focus();
     await press(setup, "ARROW_DOWN");
@@ -461,9 +469,13 @@ test("a captured native scrollbar drag cannot mutate a deactivated Tree", async 
   ];
   const setup = await fixture({ rows, expanded: ["root"], initialScrollTop: 30 });
   try {
-    const slider = setup.tree().verticalScrollBar.slider;
-    const x = slider.screenX;
-    const y = slider.screenY + 2;
+    // Since 0.9 the bar is native geometry on the ScrollBox; pressing its
+    // track starts the same draggable session a thumb press used to.
+    const bar = setup.tree().verticalScrollBar;
+    expect(bar.visible).toBe(true);
+    expect(bar.height).toBeGreaterThan(2);
+    const x = bar.screenX;
+    const y = bar.screenY + 2;
     await setup.mockMouse.pressDown(x, y);
     await setup.mockMouse.emitMouseEvent("drag", x, y + 1);
     await setup.flush();
@@ -541,15 +553,15 @@ test("restored scrolling, wheel and native scrollbar preserve selection until tr
     await setup.flush();
     expect(tree.scrollTop).toBeGreaterThan(before);
     expect(setup.selected()).toBe("root");
-    const slider = tree.verticalScrollBar.slider;
+    // Since 0.9 the bar is native state of the ScrollBox rather than separate
+    // focusable renderables; pressing its track jumps toward that position.
     const bar = tree.verticalScrollBar;
-    expect(setup.registry.ownerOf(bar)).toBe("browser");
-    expect(setup.registry.ownerOf(slider)).toBe("browser");
-    await setup.mockMouse.click(slider.screenX, slider.screenY + slider.height - 2);
+    const scrolled = tree.scrollTop;
+    await setup.mockMouse.click(bar.screenX, bar.screenY + bar.height - 1);
     await setup.flush();
-    expect(tree.scrollTop).toBeGreaterThan(before);
+    expect(tree.scrollTop).toBeGreaterThan(scrolled);
     expect(setup.selected()).toBe("root");
-    expect(setup.renderer.currentFocusedRenderable === bar).toBe(true);
+    expect(setup.renderer.currentFocusedRenderable === tree).toBe(true);
     expect(setup.registry.target("browser")).toBe(tree);
     await press(setup, "ARROW_DOWN");
     expect(setup.selected()).toBe("item-0");

@@ -5,6 +5,7 @@ import type { WorkspaceView } from "@skctl/core";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
@@ -77,7 +78,7 @@ function projection(): WorkspaceView {
 for (const width of [140, 80, 60]) {
   test(`query / Filter / views are keyboard reachable from cold startup at ${width} columns`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(projection())} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
       { width, height: 32 },
     );
     try {
@@ -111,7 +112,7 @@ for (const width of [140, 80, 60]) {
 
   test(`Collections open into rows and ownership has a safe Back at ${width} columns`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(projection())} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
       { width, height: 32 },
     );
     try {

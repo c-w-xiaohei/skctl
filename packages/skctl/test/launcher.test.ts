@@ -26,11 +26,12 @@ test("compiled sibling canonical, host release then PATH; source never searches 
     "/bin/sktui",
     "/tools/sktui",
   ]);
+  // Windows embeds modules under B:/~BUN/root (Bun BASE_PUBLIC_PATH), not /$bunfs/.
   expect(
     installedTuiCandidates({
       ...runtime,
       platform: "win32",
-      main: "B:/$bunfs/root/main.js",
+      main: "B:/~BUN/root/main.js",
       execPath: "C:\\installed\\skctl.exe",
       cwd: "C:\\work",
       path: "C:\\tools",
@@ -40,6 +41,31 @@ test("compiled sibling canonical, host release then PATH; source never searches 
     "C:\\installed\\sktui-windows-x64.exe",
     "C:\\tools\\sktui.exe",
   ]);
+  // Bun matches the embedded root ignoring the drive-letter case.
+  expect(
+    installedTuiCandidates({
+      ...runtime,
+      platform: "win32",
+      main: "b:/~BUN/root/main.js",
+      execPath: "C:\\installed\\skctl.exe",
+      cwd: "C:\\work",
+      path: "C:\\tools",
+    }),
+  ).toEqual([
+    "C:\\installed\\sktui.exe",
+    "C:\\installed\\sktui-windows-x64.exe",
+    "C:\\tools\\sktui.exe",
+  ]);
+  expect(
+    installedTuiCandidates({
+      ...runtime,
+      platform: "win32",
+      main: "C:\\work\\main.ts",
+      execPath: "C:\\tools\\bun.exe",
+      cwd: "C:\\work",
+      path: "C:\\tools",
+    }),
+  ).toEqual(["C:\\tools\\sktui.exe"]);
 });
 
 test("resolver checks files and executable eligibility before selecting a candidate", async () => {

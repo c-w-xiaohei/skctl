@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { CliRenderEvents, MarkdownRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
+import { pendingOperation, testCoreRuntime } from "./test-core-runtime";
 import { selectScrollOffset, setSelectScrollOffset } from "../src/select-scroll";
 import { directSourceCore, openReaderFromInspector } from "./direct-source.fixture";
 import {
@@ -38,26 +40,20 @@ async function openProblems(setup: Awaited<ReturnType<typeof testRender>>) {
   await setup.waitFor(() => !!setup.renderer.root.findDescendantById("problems-browser"));
   await focusLive(setup, "problems-browser");
 }
+function problemsBrowser(setup: Awaited<ReturnType<typeof testRender>>) {
+  const browser = setup.renderer.root.findDescendantById("problems-browser");
+  if (!(browser instanceof SelectRenderable)) throw new Error("Expected the Problems browser");
+  return browser;
+}
 test("RENDER initial Workspace projection applies once and defers reader focus until its target registers", async () => {
-  let loads = 0;
-  let initialSignal: AbortSignal | undefined;
-  let resolveWorkspace:
-    | ((value: {
-        readonly value: ReturnType<typeof readerProjection>;
-        readonly diagnostics: [];
-      }) => void)
-    | undefined;
+  const workspace = pendingOperation<"getWorkspace">();
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          getWorkspace: (_environment: import("@skctl/core").CoreOptions, options) =>
-            new Promise((resolve) => {
-              loads += 1;
-              initialSignal = options?.signal;
-              resolveWorkspace = resolve;
-            }),
-          loadInstalledSkill: async () => readerContent,
+          getWorkspace: () => workspace.effect,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -66,13 +62,14 @@ test("RENDER initial Workspace projection applies once and defers reader focus u
   );
   try {
     await setup.renderOnce();
-    expect(loads).toBe(1);
+    expect(workspace.calls).toHaveLength(1);
     expect(setup.captureCharFrame()).toContain("Loading");
     setup.resize(100, 30);
     await setup.renderOnce();
-    expect(loads).toBe(1);
-    expect(initialSignal?.aborted).toBe(false);
-    resolveWorkspace!({ value: readerProjection(), diagnostics: [] });
+    expect(workspace.calls).toHaveLength(1);
+    const initial = workspace.calls[0]!;
+    expect(initial.signal.aborted).toBe(false);
+    initial.resolve({ value: readerProjection(), diagnostics: [] });
     await setup.renderOnce();
     await openInstalledSkills(setup);
     await openReaderFromInspector(setup);
@@ -82,17 +79,19 @@ test("RENDER initial Workspace projection applies once and defers reader focus u
   }
 });
 test("RENDER App aborts its unresolved initial Workspace request when unmounted", async () => {
-  let loads = 0;
-  let initialSignal: AbortSignal | undefined;
+  const workspace = pendingOperation<"getWorkspace">();
+  let interruptions = 0;
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          getWorkspace: (_environment: import("@skctl/core").CoreOptions, options) =>
-            new Promise(() => {
-              loads += 1;
-              initialSignal = options?.signal;
-            }),
+          getWorkspace: () =>
+            Effect.onInterrupt(workspace.effect, () =>
+              Effect.sync(() => {
+                interruptions++;
+              }),
+            ),
         })}
         exit={() => {}}
       />
@@ -100,10 +99,44 @@ test("RENDER App aborts its unresolved initial Workspace request when unmounted"
     { width: 120, height: 40 },
   );
   await setup.renderOnce();
-  expect(loads).toBe(1);
-  expect(initialSignal?.aborted).toBe(false);
+  expect(workspace.calls).toHaveLength(1);
+  const { signal } = workspace.calls[0]!;
+  expect(signal.aborted).toBe(false);
+  expect(interruptions).toBe(0);
   setup.renderer.destroy();
-  expect(initialSignal?.aborted).toBe(true);
+  expect(signal.aborted).toBe(true);
+  await setup.renderer.closed;
+  expect(interruptions).toBe(1);
+});
+test("RENDER switching Skills cancels the pending Reader and keeps the new selection visible", async () => {
+  const pending = pendingOperation<"loadInstalledSkill">();
+  const core = directSourceCore(readerProjection(), {
+    loadInstalledSkill: ({ address }) =>
+      address.path === readerSecondAddress.path
+        ? Effect.succeed(readerSecondContent)
+        : pending.effect,
+  });
+  await using setup = await testRender(
+    () => <App {...testCoreRuntime()} core={core} exit={() => {}} />,
+    { width: 120, height: 40 },
+  );
+  await openAllInstalledSkills(setup);
+  await parsedEnter(setup);
+  await setup.waitFor(() => pending.calls.length === 1);
+  const first = pending.calls[0]!;
+  expect(first.signal.aborted).toBe(false);
+  const browser = await focusLive(setup, "installed-skill-browser");
+  if (!(browser instanceof SelectRenderable)) throw new Error("Expected the Skill browser");
+  setup.mockInput.pressArrow("down");
+  await waitForReaderBody(setup, "reference needle");
+  expect(first.signal.aborted).toBe(true);
+  first.resolve(readerContent);
+  await setup.flush();
+  expect(browser.getSelectedOption()?.value).toBe(
+    JSON.stringify([readerSecondAddress.source, readerSecondAddress.path]),
+  );
+  expect(setup.captureCharFrame()).toContain("reference needle");
+  expect(setup.captureCharFrame()).not.toContain("needle in prose");
 });
 test.serial(
   "RENDER App keeps the second native Markdown Reader visible after Details returns to the browser",
@@ -111,11 +144,12 @@ test.serial(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) =>
-              request.address.path === readerSecondAddress.path
-                ? readerSecondContent
-                : readerContent,
+            loadInstalledSkill: ({ address }) =>
+              Effect.succeed(
+                address.path === readerSecondAddress.path ? readerSecondContent : readerContent,
+              ),
           })}
           exit={() => {}}
         />
@@ -131,14 +165,14 @@ test.serial(
       await setup.waitFor(
         () => !!setup.renderer.root.findDescendantById("installed-skill-browser"),
       );
-      const browser = setup.renderer.root.findDescendantById("installed-skill-browser")!;
+      const browser = setup.renderer.root.findDescendantById("installed-skill-browser");
+      if (!(browser instanceof SelectRenderable)) throw new Error("Expected the Skill browser");
       browser.focus();
       await setup.waitFor(() => setup.renderer.currentFocusedRenderable === browser);
       setup.mockInput.pressArrow("down");
       await setup.renderOnce();
       await setup.waitFor(() => {
-        const value = (browser as import("@opentui/core").SelectRenderable).getSelectedOption()
-          ?.value;
+        const value = browser.getSelectedOption()?.value;
         return value === JSON.stringify([readerSecondAddress.source, readerSecondAddress.path]);
       });
       await parsedEnter(setup);
@@ -156,7 +190,8 @@ test.serial(
       const markdown = setup.renderer.root
         .findDescendantById("reader-scrollbox")!
         .getChildren()
-        .find((child) => child instanceof MarkdownRenderable) as MarkdownRenderable;
+        .find((child) => child instanceof MarkdownRenderable);
+      if (!(markdown instanceof MarkdownRenderable)) throw new Error("Expected native Markdown");
       expect(markdown.content).toBe(readerSecondContent.markdownText);
     } finally {
       setup.renderer.destroy();
@@ -167,8 +202,9 @@ test("RENDER App ignores a queued browser owner while Reader remains the narrow 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -203,8 +239,9 @@ test("RENDER App teardown rejects a queued focus reconciliation", async () => {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -227,7 +264,9 @@ test("RENDER App teardown rejects a queued focus reconciliation", async () => {
 });
 test("RENDER closing the palette settles focus back on the originating browser, never the task surface", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -246,7 +285,9 @@ test("RENDER closing the palette settles focus back on the originating browser, 
 });
 test("RENDER an unregistered physical focus event does not request a new desired target", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -280,7 +321,9 @@ test("RENDER an unregistered physical focus event does not request a new desired
 });
 test("RENDER nested palette close restores the original browser focus", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -321,7 +364,10 @@ test("RENDER Problems Installed Skill drill-in opens Reader and restores its bro
   const setup = await testRender(
     () => (
       <App
-        core={directSourceCore(projection, { loadInstalledSkill: async () => readerContent })}
+        {...testCoreRuntime()}
+        core={directSourceCore(projection, {
+          loadInstalledSkill: () => Effect.succeed(readerContent),
+        })}
         exit={() => {}}
       />
     ),
@@ -329,9 +375,7 @@ test("RENDER Problems Installed Skill drill-in opens Reader and restores its bro
   );
   try {
     await openProblems(setup);
-    const firstProblem = setup.renderer.root.findDescendantById(
-      "problems-browser",
-    ) as SelectRenderable;
+    const firstProblem = problemsBrowser(setup);
     const firstProblemValue = firstProblem.getSelectedOption()?.value;
     await parsedEnter(setup);
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("reader-views"));
@@ -339,11 +383,7 @@ test("RENDER Problems Installed Skill drill-in opens Reader and restores its bro
     await parsedEscape(setup);
     await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "problems-browser");
     expect(setup.renderer.root.findDescendantById("problems-browser")).toBeDefined();
-    expect(
-      (
-        setup.renderer.root.findDescendantById("problems-browser") as SelectRenderable
-      ).getSelectedOption()?.value,
-    ).toBe(firstProblemValue);
+    expect(problemsBrowser(setup).getSelectedOption()?.value).toBe(firstProblemValue);
   } finally {
     setup.renderer.destroy();
   }
@@ -374,11 +414,12 @@ test("RENDER Problems diagnostic query keeps its exact Reader Skill and restores
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection, {
-            loadInstalledSkill: async (_environment, request) =>
-              request.address.path === readerSecondAddress.path
-                ? readerSecondContent
-                : readerContent,
+            loadInstalledSkill: ({ address }) =>
+              Effect.succeed(
+                address.path === readerSecondAddress.path ? readerSecondContent : readerContent,
+              ),
           })}
           exit={() => {}}
         />
@@ -390,14 +431,8 @@ test("RENDER Problems diagnostic query keeps its exact Reader Skill and restores
       const query = setup.renderer.root.findDescendantById("problems-query")!;
       query.focus();
       for (const character of "SECOND_DIAGNOSTIC") setup.mockInput.pressKey(character);
-      await setup.waitFor(
-        () =>
-          (setup.renderer.root.findDescendantById("problems-browser") as SelectRenderable).options
-            .length === 1,
-      );
-      const filtered = setup.renderer.root.findDescendantById(
-        "problems-browser",
-      ) as SelectRenderable;
+      await setup.waitFor(() => problemsBrowser(setup).options.length === 1);
+      const filtered = problemsBrowser(setup);
       filtered.focus();
       await setup.waitFor(() => setup.renderer.currentFocusedRenderable === filtered);
       const selected = filtered.getSelectedOption()?.value;
@@ -406,9 +441,7 @@ test("RENDER Problems diagnostic query keeps its exact Reader Skill and restores
       expect(!!setup.renderer.root.findDescendantById("problems-browser")).toBe(false);
       await parsedEscape(setup);
       await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "problems-browser");
-      const restored = setup.renderer.root.findDescendantById(
-        "problems-browser",
-      ) as SelectRenderable;
+      const restored = problemsBrowser(setup);
       expect(restored.getSelectedOption()?.value).toBe(selected);
     } finally {
       setup.renderer.destroy();
@@ -435,12 +468,12 @@ test("RENDER Problems exposes distinct native values for structurally distinct d
     ],
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 32 },
   );
   try {
     await openProblems(setup);
-    const browser = setup.renderer.root.findDescendantById("problems-browser") as SelectRenderable;
+    const browser = problemsBrowser(setup);
     expect(browser.options).toHaveLength(2);
     expect(browser.options[0]!.value).not.toBe(browser.options[1]!.value);
     setup.mockInput.pressArrow("down");
@@ -468,6 +501,7 @@ test("RENDER Problems Reader return restores a non-first diagnostic row", async 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...base,
           diagnostics: [first, second],
@@ -483,7 +517,7 @@ test("RENDER Problems Reader return restores a non-first diagnostic row", async 
   );
   try {
     await openProblems(setup);
-    const browser = setup.renderer.root.findDescendantById("problems-browser") as SelectRenderable;
+    const browser = problemsBrowser(setup);
     setup.mockInput.pressArrow("down");
     await setup.waitFor(() => browser.getSelectedIndex() === 1);
     const selected = browser.getSelectedOption()?.value;
@@ -491,7 +525,7 @@ test("RENDER Problems Reader return restores a non-first diagnostic row", async 
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("reader-views"));
     await parsedEscape(setup);
     await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "problems-browser");
-    const restored = setup.renderer.root.findDescendantById("problems-browser") as SelectRenderable;
+    const restored = problemsBrowser(setup);
     expect(restored.getSelectedOption()?.value).toBe(selected);
     expect(restored.getSelectedIndex()).toBe(1);
   } finally {
@@ -509,6 +543,7 @@ test("RENDER Problems drill-in restores native viewport and selected semantic ro
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...base,
           diagnostics,
@@ -521,7 +556,7 @@ test("RENDER Problems drill-in restores native viewport and selected semantic ro
   );
   try {
     await openProblems(setup);
-    const browser = setup.renderer.root.findDescendantById("problems-browser") as SelectRenderable;
+    const browser = problemsBrowser(setup);
     browser.setSelectedIndex(12);
     setSelectScrollOffset(browser, 5);
     await setup.renderOnce();
@@ -531,7 +566,7 @@ test("RENDER Problems drill-in restores native viewport and selected semantic ro
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("reader-views"));
     await parsedEscape(setup);
     await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "problems-browser");
-    const restored = setup.renderer.root.findDescendantById("problems-browser") as SelectRenderable;
+    const restored = problemsBrowser(setup);
     expect(restored.getSelectedIndex()).toBe(12);
     expect(selectScrollOffset(restored)).toBe(scroll);
     expect(setup.renderer.currentFocusedRenderable?.id).toBe("problems-browser");

@@ -124,6 +124,7 @@ export async function scanDefault(target: IntegrationTarget, reads: Capture) {
       names.push(...fallbackNames);
     }
     let preferred: string | undefined;
+    const pending: IntegrationEntry[] = [];
     for (const name of new Set(names)) {
       const file = join(directory, name);
       if (directory === root) candidates.push(file);
@@ -132,7 +133,7 @@ export async function scanDefault(target: IntegrationTarget, reads: Capture) {
       if (!preferred && snapshot.text.trim()) preferred = file;
       const block = instructionBlock(snapshot.text);
       if (block.status)
-        entries.push({
+        pending.push({
           mechanism: "default",
           file,
           status: block.status,
@@ -140,8 +141,12 @@ export async function scanDefault(target: IntegrationTarget, reads: Capture) {
           selected: "unknown",
         });
     }
-    for (const entry of entries.filter((e) => dirname(e.file) === directory))
-      entry.selected = entry.file === preferred ? "selected" : "shadowed";
+    for (const entry of pending)
+      entries.push(
+        dirname(entry.file) === directory
+          ? { ...entry, selected: entry.file === preferred ? "selected" : "shadowed" }
+          : entry,
+      );
     if (directory === root && preferred) selected = preferred;
   }
   return { root, selected, candidates, entries };

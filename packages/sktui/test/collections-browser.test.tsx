@@ -6,6 +6,7 @@ import {
   type BaseRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import {
@@ -27,6 +28,7 @@ import { selectScrollOffset, setSelectScrollOffset } from "../src/select-scroll"
 import { skillAddressKey } from "../src/types";
 import { filterSkills } from "../src/skills-filter";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import {
   enterLive,
   openWorkspaceProblems,
@@ -935,7 +937,7 @@ test("RENDER Problems uses native search and filters, routes subjects, and keeps
     ],
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 30 },
   );
   try {
@@ -1031,11 +1033,13 @@ test("RENDER narrow Problems handoff reads the exact installed subject and Escap
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: (_environment: import("@skctl/core").CoreOptions, request) => {
-            loads.push(request.address.path);
-            return Promise.resolve(readerContent);
-          },
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              loads.push(request.address.path);
+              return Effect.succeed(readerContent);
+            }),
         })}
         exit={() => {}}
       />
@@ -1093,7 +1097,7 @@ test("RENDER invalid Config diagnostic detail preserves exact row selection and 
   );
   for (const width of [120, 80, 43] as const) {
     const setup = await testRender(
-      () => <App core={directSourceCore(projection)} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
       { width, height: 30 },
     );
     try {
@@ -1201,7 +1205,7 @@ test("RENDER unavailable Agent access routes to authoritative Problems without i
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 30 },
   );
   try {
@@ -1273,7 +1277,7 @@ test("RENDER empty Agent Collection Enter opens its preview and Open Collection 
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 30 },
   );
   try {
@@ -1590,15 +1594,17 @@ test("RENDER Collection producer Open Source navigates to its owning Source", as
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: (_environment: import("@skctl/core").CoreOptions, request) => {
-            loads.push(request.address.path);
-            const result =
-              request.address.path === readerSecondAddress.path
-                ? readerSecondContent
-                : readerContent;
-            return Promise.resolve(result);
-          },
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              loads.push(request.address.path);
+              const result =
+                request.address.path === readerSecondAddress.path
+                  ? readerSecondContent
+                  : readerContent;
+              return Effect.succeed(result);
+            }),
         })}
         exit={() => {}}
       />

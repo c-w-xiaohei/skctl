@@ -4,14 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Stream } from "effect";
+import { ChildProcessSpawner } from "effect/process";
+import { systemError } from "effect/PlatformError";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { discoverSource, withPreparedSkills } from "../../src/source/service";
 import { withRepository } from "../../src/source/service/remote/cache";
 import type { Repository, RepositoryReader } from "../../src/source/service/remote/types";
+import type { TreeObject } from "isomorphic-git";
 import { GitHubTransfer } from "../../src/source/service/remote/github";
 import { GitObjects } from "../../src/source/service/remote/objects";
-import * as network from "../../src/source/service/remote/network";
+import { makeSourceOperation } from "../../src/source/service/remote/network";
 import { skillTree, candidateMarkers } from "../../src/source/service/skills";
+import { environmentLayer } from "../../src/runtime/environment";
 import { runProcess } from "../../src/runtime/process";
+import { publicFailure } from "../../src/errors";
 import { createExecutableFixture } from "../executable-fixture";
 import { repositoryFixture, serveRepository } from "./repository-fixture";
 
@@ -51,108 +58,226 @@ async function fixture(files?: Readonly<Record<string, string>>) {
   return value;
 }
 
-test("unsafe resource names do not block metadata checks; blob reuse and cancelled cache hits stay correct", async () => {
+const layer = (env: { githubApiBaseUrl?: string; sourceTransport?: () => string | undefined }) =>
+  Layer.merge(environmentLayer({ cwd: "/", ...env }), BunServices.layer);
+
+const failureTag = (exit: Exit.Exit<unknown, unknown>) => {
+  if (!Exit.isFailure(exit)) return undefined;
+  const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+  return failure instanceof Error && "_tag" in failure && typeof failure._tag === "string"
+    ? failure._tag
+    : undefined;
+};
+
+/** Wraps the real spawner so matching commands drain a delayed failing stdout. */
+const failingSpawner = (needle: string, secret: string) =>
+  Layer.effect(
+    ChildProcessSpawner.ChildProcessSpawner,
+    Effect.gen(function* () {
+      const base = yield* ChildProcessSpawner.ChildProcessSpawner;
+      return ChildProcessSpawner.make((command) =>
+        Effect.map(base.spawn(command), (handle) => {
+          const args = command._tag === "StandardCommand" ? command.args.map(String) : [];
+          if (!args.some((arg) => arg.includes(needle))) return handle;
+          return {
+            ...handle,
+            stdout: Stream.fromEffect(
+              Effect.andThen(
+                Effect.sleep(40),
+                Effect.fail(
+                  systemError({
+                    _tag: "Unknown",
+                    module: "ChildProcess",
+                    method: "spawn.stdout",
+                    description: `nested pipe drain failed; token=${secret}`,
+                  }),
+                ),
+              ),
+            ),
+          };
+        }),
+      );
+    }),
+  ).pipe(Layer.provide(BunServices.layer));
+
+test("unsafe resource names do not block metadata checks; blob reuse and interrupted cache reads stay correct", async () => {
   const value = await fixture({
     "SKILL.md": "---\nname: reviewed\ndescription: Reviewed\n---\n",
     "notes\\draft.txt": "unsafe resource",
   });
-  const api = serveRepository(value),
-    controller = new AbortController();
-  const request = {
-    ...binding,
-    githubApiBaseUrl: api.server.url.toString(),
-    signal: controller.signal,
-  };
+  const api = serveRepository(value);
+  const remote = { origin, kind: "github" as const, ref: "main" };
   try {
-    await withRepository(request, async (reader) => {
-      const version = await reader.revision({ commit: value.commit });
-      expect(await skillTree(version!, version!.version.tree, "")).toBe(version!.version.tree);
-      const marker = (await version!.readTree(version!.version.tree)).find(
-        (entry) => entry.path === "SKILL.md",
-      )!;
-      await version!.blobs([marker.oid]);
-      await version!.blobs([marker.oid]);
-      expect(api.requests.filter((path) => path.includes("/blobs/"))).toHaveLength(1);
-      controller.abort();
-      await expect(version!.blobs([marker.oid])).rejects.toHaveProperty("code", "CANCELLED");
-    });
-    await expect(
-      withPreparedSkills(
-        { binding, githubApiBaseUrl: api.server.url.toString() },
-        [""],
-        value.commit,
-        async () => {},
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(remote, (repository) =>
+          Effect.gen(function* () {
+            const version = yield* repository.revision({ commit: value.commit });
+            expect(yield* skillTree(version, version.version.tree, "")).toBe(version.version.tree);
+            const marker = (yield* version.readTree(version.version.tree)).find(
+              (entry) => entry.path === "SKILL.md",
+            )!;
+            yield* version.blobs([marker.oid]);
+            yield* version.blobs([marker.oid]);
+            expect(api.requests.filter((path) => path.includes("/blobs/"))).toHaveLength(1);
+            // A cancelled in-flight read exits as a pure interrupt and never
+            // poisons the operation's other readers.
+            const original = GitObjects.prototype.blobs;
+            let hold = false;
+            spyOn(GitObjects.prototype, "blobs").mockImplementation(
+              function (this: GitObjects, ids, maxBytes) {
+                return Effect.gen({ self: this }, function* () {
+                  if (hold) yield* Effect.sleep(5_000);
+                  return yield* original.call(this, ids, maxBytes);
+                });
+              },
+            );
+            hold = true;
+            const pending = yield* Effect.forkChild(version.blobs([marker.oid]));
+            yield* Effect.yieldNow;
+            yield* Fiber.interrupt(pending);
+            const interrupted = yield* Fiber.await(pending);
+            expect(Exit.isFailure(interrupted)).toBe(true);
+            if (Exit.isFailure(interrupted))
+              expect(Cause.hasInterruptsOnly(interrupted.cause)).toBe(true);
+            hold = false;
+            expect((yield* version.blobs([marker.oid])).has(marker.oid)).toBe(true);
+          }),
+        ),
+        layer({ githubApiBaseUrl: api.server.url.toString() }),
       ),
-    ).rejects.toHaveProperty("code", "INVALID_RESOURCE_PATH");
+    );
+    const prepared = await Effect.runPromiseExit(
+      Effect.provide(
+        withPreparedSkills({ binding }, [""], value.commit, () => Effect.void),
+        layer({ githubApiBaseUrl: api.server.url.toString() }),
+      ),
+    );
+    expect(failureTag(prepared)).toBe("INVALID_RESOURCE_PATH");
   } finally {
     await api.server.stop(true);
   }
 });
 
-test("GitHub cancellation during blob acquisition releases the lock, preserves valid metadata and permits a clean retry", async () => {
+test("GitHub interruption during blob acquisition releases the lock, preserves valid metadata and permits a clean retry", async () => {
+  // Blob responses hang only while the gate holds: the first acquisition is
+  // genuinely in flight when interrupted. The retry must observe real traffic,
+  // so the gate opens before it and later blob requests follow the fixture.
+  let blobsHang = true;
   const value = await fixture(),
-    api = serveRepository(value);
-  let ready!: () => void;
-  const started = new Promise<void>((resolve) => {
-    ready = resolve;
-  });
-  const fetch = network.sourceFetch;
-  const admission = spyOn(network, "sourceFetch").mockImplementation((operation) => {
-    const client = fetch(operation);
-    return async (input, init) => {
-      if (String(input).includes("/blobs/")) {
-        ready();
-        await new Promise<void>((resolve) =>
-          operation.signal.addEventListener("abort", () => resolve(), { once: true }),
-        );
-        operation.throwIfAborted("fixture blob");
-      }
-      return client(input, init);
-    };
-  });
-  const controller = new AbortController();
-  const context = { binding, githubApiBaseUrl: api.server.url.toString() };
-  const pending = discoverSource({ ...context, signal: controller.signal });
+    api = serveRepository(value, (request) =>
+      blobsHang && new URL(request.url).pathname.includes("/blobs/")
+        ? new Response(new ReadableStream({ start() {} }))
+        : undefined,
+    );
+  const context = { binding };
+  const env = layer({ githubApiBaseUrl: api.server.url.toString() });
+  const fiber = Effect.runFork(Effect.provide(discoverSource(context), env));
   try {
-    await started;
-    controller.abort();
-    await expect(pending).rejects.toHaveProperty("code", "CANCELLED");
-    admission.mockRestore();
-    expect((await discoverSource(context)).candidates).toHaveLength(1);
+    for (
+      let attempt = 0;
+      attempt < 200 && !api.requests.some((path) => path.includes("/blobs/"));
+      attempt++
+    )
+      await Bun.sleep(5);
+    expect(api.requests.some((path) => path.includes("/blobs/"))).toBe(true);
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(publicFailure(exit.cause)).toEqual({
+        code: "CANCELLED",
+        message: "Operation cancelled",
+      });
+    }
+    // The interrupted attempt is exactly one blob request. Only the first
+    // stream hangs, so the count before opening the gate proves the attempt
+    // never silently retried inside the cancelled operation.
+    const interruptedBlobs = api.requests.filter((path) => path.includes("/blobs/")).length;
+    blobsHang = false;
+    // A clean retry reuses the already-published metadata exactly once.
+    const retry = await Effect.runPromise(Effect.provide(discoverSource(context), env));
+    expect(retry.candidates).toHaveLength(1);
     expect(api.requests.filter((path) => path.includes("/trees/"))).toHaveLength(1);
+    // Candidates require the marker content, so a successful retry must have
+    // completed real blob traffic beyond the interrupted attempt.
+    expect(api.requests.filter((path) => path.includes("/blobs/")).length).toBeGreaterThan(
+      interruptedBlobs,
+    );
     expect(await readdir(join(root, "cache", "locks"))).toEqual([]);
   } finally {
-    controller.abort();
-    await pending.catch(() => {});
+    await Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {});
     await api.server.stop(true);
   }
 });
 
-test("warmed tree reads respect cancellation and marker acquisition cannot swallow its deadline", async () => {
+test("interrupted warmed tree reads cancel the operation and marker acquisition cannot swallow its deadline", async () => {
   const value = await fixture(),
     api = serveRepository(value, (request) =>
       new URL(request.url).pathname.includes("/blobs/")
         ? new Response(new ReadableStream({ start() {} }))
         : undefined,
     );
-  const controller = new AbortController();
-  const request = { ...binding, githubApiBaseUrl: api.server.url.toString() };
+  const remote = { origin, kind: "github" as const, ref: "main" };
+  const env = layer({ githubApiBaseUrl: api.server.url.toString() });
   try {
-    await withRepository({ ...request, signal: controller.signal }, async (reader) => {
-      const version = await reader.revision({ commit: value.commit });
-      controller.abort();
-      await expect(version!.readTree(version!.version.tree)).rejects.toHaveProperty(
-        "code",
-        "CANCELLED",
-      );
+    // Handshake gate: the first object-tree read signals its entry and then
+    // parks inside the real cache read path. Interrupting there is a genuine
+    // mid-read cancellation rather than a race against the fiber's phase, so
+    // the entry count is deterministic: exactly one read is ever in flight.
+    const original = GitObjects.prototype.tree;
+    const inflight = await Effect.runPromise(Deferred.make<void>()),
+      gate = await Effect.runPromise(Deferred.make<void>());
+    let entered = 0;
+    spyOn(GitObjects.prototype, "tree").mockImplementation(function (this: GitObjects, oid) {
+      return Effect.gen({ self: this }, function* () {
+        ++entered;
+        if (entered === 1) {
+          yield* Deferred.succeed(inflight, undefined);
+          yield* Deferred.await(gate);
+        }
+        return yield* original.call(this, oid);
+      });
     });
-    await expect(
-      withRepository({ ...request, budgetMs: 80 }, async (reader) => {
-        const version = await reader.revision({ commit: value.commit });
-        const markers = await candidateMarkers(version!, version!.version.tree);
-        await version!.blobs(markers.map((entry) => entry.oid));
-      }),
-    ).rejects.toHaveProperty("code", "PROVIDER_TIMEOUT");
+    const fiber = Effect.runFork(
+      Effect.provide(
+        withRepository(remote, (repository) =>
+          Effect.gen(function* () {
+            const version = yield* repository.revision({ commit: value.commit });
+            yield* version.readTree(version.version.tree);
+            yield* Effect.never;
+          }),
+        ),
+        env,
+      ),
+    );
+    await Effect.runPromise(Deferred.await(inflight));
+    expect(entered).toBe(1);
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(publicFailure(exit.cause)).toEqual({
+        code: "CANCELLED",
+        message: "Operation cancelled",
+      });
+    }
+    mock.restore();
+    const timed = await Effect.runPromiseExit(
+      Effect.provide(
+        withRepository({ ...remote, budgetMs: 80 }, (repository) =>
+          Effect.gen(function* () {
+            const version = yield* repository.revision({ commit: value.commit });
+            const markers = yield* candidateMarkers(version, version.version.tree);
+            yield* version.blobs(markers.map((entry) => entry.oid));
+          }),
+        ),
+        env,
+      ),
+    );
+    expect(failureTag(timed)).toBe("PROVIDER_TIMEOUT");
   } finally {
     await api.server.stop(true);
   }
@@ -165,7 +290,14 @@ test("discovery ignores OTHER_SKILL.md rather than inventing or shadowing a Root
     api = serveRepository(value);
   try {
     expect(
-      (await discoverSource({ binding, githubApiBaseUrl: api.server.url.toString() })).candidates,
+      (
+        await Effect.runPromise(
+          Effect.provide(
+            discoverSource({ binding }),
+            layer({ githubApiBaseUrl: api.server.url.toString() }),
+          ),
+        )
+      ).candidates,
     ).toEqual([]);
     expect(api.requests.some((path) => path.includes("/blobs/"))).toBe(false);
   } finally {
@@ -174,46 +306,54 @@ test("discovery ignores OTHER_SKILL.md rather than inventing or shadowing a Root
 });
 
 test.each([false, true])(
-  "owned cancellation stops a pipe-closed descendant; failed drain precedence = %s",
+  "owned interruption stops a pipe-closed descendant; failed drain precedence = %s",
   async (failDrain) => {
-    const pidFile = join(root, "pid"),
-      original = Bun.spawn;
-    if (failDrain)
-      spyOn(Bun, "spawn").mockImplementation((...args) => {
-        const child = Reflect.apply(original, Bun, args);
-        return new Proxy(child, {
-          get(target, key) {
-            if (key === "stdout")
-              return new ReadableStream({
-                start(controller) {
-                  setTimeout(() => controller.error(new Error("fixture pipe read failed")), 40);
-                },
-              });
-            return Reflect.get(target, key, target);
-          },
-        });
-      });
-    const controller = new AbortController();
-    const pending = runProcess({
+    const pidFile = join(root, "pid");
+    const termFile = join(root, "term");
+    const token = `drain-${Math.random().toString(36).slice(2)}`;
+    const process = runProcess({
       cmd: [
         "/bin/sh",
         "-c",
-        `trap 'exit 0' TERM; /bin/sh -c 'trap "" TERM; echo $$ > "${pidFile}"; exec >/dev/null 2>&1; while :; do sleep 1; done' & wait`,
+        `trap 'exit 0' TERM; /bin/sh -c 'trap ": > \\"${termFile}\\"" TERM; echo $$ > "${pidFile}"; exec >/dev/null 2>&1; while :; do sleep 1; done' & wait`,
+        ...(failDrain ? [token] : []),
       ],
-      signal: controller.signal,
-    }).catch((error: unknown) => error);
+    });
+    const fiber = Effect.runFork(
+      Effect.provide(
+        process,
+        failDrain ? failingSpawner(token, `${token}-secret`) : BunServices.layer,
+      ),
+    );
     try {
       for (let i = 0; i < 100 && !(await Bun.file(pidFile).exists()); i++) await Bun.sleep(10);
       expect(await Bun.file(pidFile).exists()).toBe(true);
-      if (failDrain) await Bun.sleep(70);
-      controller.abort();
-      expect(String(await pending)).toContain(failDrain ? "fixture pipe read failed" : "cancelled");
+      if (failDrain) {
+        // Interrupt only after termination evidence exists. Before this fiber
+        // is interrupted the only possible trigger for the SIGTERM trap is the
+        // drain failure completing its deferred, so the drain failure is
+        // guaranteed to have been recorded ahead of the interruption.
+        for (let i = 0; i < 100 && !(await Bun.file(termFile).exists()); i++) await Bun.sleep(10);
+        expect(await Bun.file(termFile).exists()).toBe(true);
+      }
+      await Effect.runPromise(Fiber.interrupt(fiber));
+      const exit = await Effect.runPromise(Fiber.await(fiber));
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const failure = publicFailure(exit.cause);
+        if (failDrain) {
+          expect(failure.code).toBe("CLEANUP_FAILED");
+          expect(failure.message).toContain("pipe drain failed");
+          expect(Cause.pretty(exit.cause)).not.toContain(`${token}-secret`);
+        } else {
+          expect(failure).toEqual({ code: "CANCELLED", message: "Operation cancelled" });
+        }
+      }
       const pid = Number(await readFile(pidFile, "utf8")),
         stat = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
       expect(!stat || /^\d+ \(.*\) Z /u.test(stat)).toBe(true);
     } finally {
-      controller.abort();
-      await pending;
+      await Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {});
     }
   },
 );
@@ -240,24 +380,37 @@ test("enterprise credentials are host-specific; meta separates auth, unavailable
     [200, '{"installed_version":"fixture"}', "success"],
   ] as const) {
     const seen: string[] = [];
-    const fetch = spyOn(network, "sourceFetch").mockReturnValue(async (input, init) => {
-      expect(String(input)).toBe("https://enterprise.invalid/api/v3/meta");
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+      input: unknown,
+      init?: RequestInit,
+    ) => {
+      expect(String(input instanceof Request ? input.url : input)).toBe(
+        "https://enterprise.invalid/api/v3/meta",
+      );
       seen.push(new Headers(init?.headers).get("authorization") ?? "");
       return new Response(body, { status, headers: { "content-type": "application/json" } });
-    });
-    const operation = network.createSourceOperation({ source: "enterprise" });
+    }) as typeof fetch);
     try {
-      const pending = GitHubTransfer.create(
-        "https://enterprise.invalid/acme/skills",
-        new GitObjects(join(root, "objects.git")),
-        operation,
-      );
-      if (code === "success") expect(await pending).toBeInstanceOf(GitHubTransfer);
-      else if (code) await expect(pending).rejects.toHaveProperty("code", code);
-      else expect(await pending).toBeUndefined();
+      const create = Effect.gen(function* () {
+        const operation = yield* makeSourceOperation({ source: "enterprise" });
+        return yield* GitHubTransfer.create(
+          "https://enterprise.invalid/acme/skills",
+          new GitObjects(join(root, "objects.git")),
+          operation,
+        );
+      });
+      if (code === "success") {
+        const transfer = await Effect.runPromise(Effect.provide(create, BunServices.layer));
+        expect(transfer).toBeInstanceOf(GitHubTransfer);
+      } else if (code) {
+        const exit = await Effect.runPromiseExit(Effect.provide(create, BunServices.layer));
+        expect(failureTag(exit)).toBe(code);
+      } else {
+        expect(await Effect.runPromise(Effect.provide(create, BunServices.layer))).toBeUndefined();
+      }
       expect(seen).toEqual(["token enterprise-token"]);
     } finally {
-      fetch.mockRestore();
+      fetchSpy.mockRestore();
     }
   }
   expect(
@@ -266,20 +419,44 @@ test("enterprise credentials are host-specific; meta separates auth, unavailable
       .split("\n")
       .every((line) => line === "auth token --hostname enterprise.invalid"),
   ).toBe(true);
-  spyOn(Bun, "spawn").mockImplementation(() => {
-    throw Object.assign(new Error("credential executable permission denied"), { code: "EACCES" });
-  });
-  const operation = network.createSourceOperation({ source: "enterprise" });
-  await expect(
-    GitHubTransfer.create(
-      "https://enterprise.invalid/acme/skills",
-      new GitObjects(join(root, "objects.git")),
-      operation,
+  // A credential executable that cannot spawn is a transport failure, not a
+  // missing token: injection replaces the platform spawner since the child
+  // process seam moved off Bun.spawn.
+  const spawnDenied = Layer.effect(
+    ChildProcessSpawner.ChildProcessSpawner,
+    Effect.succeed(
+      ChildProcessSpawner.make(() =>
+        Effect.fail(
+          systemError({
+            _tag: "Unknown",
+            module: "ChildProcess",
+            method: "spawn",
+            description: "credential executable permission denied",
+          }),
+        ),
+      ),
     ),
-  ).rejects.toMatchObject({
-    code: "PROVIDER_UNAVAILABLE",
-    message: expect.stringContaining("credentials startup"),
-  });
+  );
+  const denied = await Effect.runPromiseExit(
+    Effect.provide(
+      Effect.gen(function* () {
+        const operation = yield* makeSourceOperation({ source: "enterprise" });
+        return yield* GitHubTransfer.create(
+          "https://enterprise.invalid/acme/skills",
+          new GitObjects(join(root, "objects.git")),
+          operation,
+        );
+      }),
+      spawnDenied,
+    ),
+  );
+  expect(failureTag(denied)).toBe("PROVIDER_UNAVAILABLE");
+  if (Exit.isFailure(denied)) {
+    const failure = Option.getOrNull(Cause.findErrorOption(denied.cause));
+    expect(failure && "message" in failure ? String(failure.message) : "").toContain(
+      "credentials startup",
+    );
+  }
 });
 
 test("actual body failures are sanitized and primary/fallback diagnostics do not emit secondary logs", async () => {
@@ -290,18 +467,19 @@ test("actual body failures are sanitized and primary/fallback diagnostics do not
   });
   await new Promise<void>((resolve) => broken.listen(0, "127.0.0.1", resolve));
   try {
-    await expect(
-      withRepository(
-        {
-          ...binding,
-          githubApiBaseUrl: `http://127.0.0.1:${(broken.address() as AddressInfo).port}`,
-        },
-        async (reader) => reader.revision({ commit: "a".repeat(40) }),
+    const exit = await Effect.runPromiseExit(
+      Effect.provide(
+        withRepository({ origin, kind: "github", ref: "main" }, (repository) =>
+          repository.revision({ commit: "a".repeat(40) }),
+        ),
+        layer({ githubApiBaseUrl: `http://127.0.0.1:${(broken.address() as AddressInfo).port}` }),
       ),
-    ).rejects.toMatchObject({
-      code: "PROVIDER_UNAVAILABLE",
-      message: expect.stringContaining("body"),
-    });
+    );
+    expect(failureTag(exit)).toBe("PROVIDER_UNAVAILABLE");
+    if (Exit.isFailure(exit)) {
+      const failure = Option.getOrNull(Cause.findErrorOption(exit.cause));
+      expect(failure && "message" in failure ? String(failure.message) : "").toContain("body");
+    }
   } finally {
     broken.closeAllConnections();
     await new Promise<void>((resolve) => broken.close(() => resolve()));
@@ -320,25 +498,30 @@ test("actual body failures are sanitized and primary/fallback diagnostics do not
     );
   const warn = spyOn(console, "warn");
   try {
-    const error = await discoverSource({
-      binding,
-      githubApiBaseUrl: api.server.url.toString(),
-      transport: () => "/unavailable",
-    }).catch((error: unknown) => error);
-    const message = String(error);
-    expect(error).toMatchObject({
-      code: "PROVIDER_UNAVAILABLE",
-      message: expect.stringContaining("GitHub"),
-    });
-    expect(message).toContain("Git");
-    expect(message).not.toContain("secondary-secret");
+    const exit = await Effect.runPromiseExit(
+      Effect.provide(
+        discoverSource({ binding }),
+        layer({
+          githubApiBaseUrl: api.server.url.toString(),
+          sourceTransport: () => "/unavailable",
+        }),
+      ),
+    );
+    expect(failureTag(exit)).toBe("PROVIDER_UNAVAILABLE");
+    if (Exit.isFailure(exit)) {
+      const failure = Option.getOrNull(Cause.findErrorOption(exit.cause));
+      const message = failure && "message" in failure ? String(failure.message) : "";
+      expect(message).toContain("GitHub");
+      expect(message).toContain("Git");
+      expect(message).not.toContain("secondary-secret");
+    }
     expect(warn).not.toHaveBeenCalled();
   } finally {
     await api.server.stop(true);
   }
 });
 
-test("cancelling an in-flight API failure never admits fallback work", async () => {
+test("interrupting an in-flight API failure never admits fallback work", async () => {
   const value = await fixture();
   let ready!: () => void, finish!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -356,64 +539,118 @@ test("cancelling an in-flight API failure never admits fallback work", async () 
       return new Response("unavailable", { status: 503 });
     },
   });
-  const controller = new AbortController();
-  const pending = discoverSource({
-    binding,
-    signal: controller.signal,
-    githubApiBaseUrl: server.url.toString(),
-    transport: () => value.bare,
-  });
+  const fiber = Effect.runFork(
+    Effect.provide(
+      discoverSource({ binding }),
+      layer({
+        githubApiBaseUrl: server.url.toString(),
+        sourceTransport: () => value.bare,
+      }),
+    ),
+  );
   try {
     await started;
-    controller.abort();
+    await Effect.runPromise(Fiber.interrupt(fiber));
     finish();
-    await expect(pending).rejects.toHaveProperty("code", "CANCELLED");
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(publicFailure(exit.cause)).toEqual({
+        code: "CANCELLED",
+        message: "Operation cancelled",
+      });
+    }
     const key = new Bun.CryptoHasher("sha256").update(origin).digest("hex");
     expect(
       await readdir(join(root, "cache", "origins", key, "objects.git", "objects", "pack")),
     ).toEqual([]);
   } finally {
-    controller.abort();
     finish();
-    await pending.catch(() => {});
+    await Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {});
     await server.stop(true);
   }
 });
 
-test("cache handles cannot escape their scope and independent callers survive another caller's abort", async () => {
+test("cache handles cannot escape their scope and independent callers survive another caller's interruption", async () => {
   const value = await fixture(),
     api = serveRepository(value);
   let escaped: Repository | undefined;
   let escapedVersion: RepositoryReader | undefined;
-  const request = { ...binding, githubApiBaseUrl: api.server.url.toString() };
+  const remote = { origin, kind: "github" as const, ref: "main" };
+  const env = layer({ githubApiBaseUrl: api.server.url.toString() });
+  let cancelled: Fiber.Fiber<unknown, unknown> | undefined;
+  let independent: Fiber.Fiber<TreeObject, unknown> | undefined;
   try {
-    await withRepository(request, async (reader) => {
-      escaped = reader;
-      escapedVersion = await reader.revision({ commit: value.commit });
-    });
-    await expect(escaped!.revision({ commit: value.commit })).rejects.toHaveProperty(
-      "code",
-      "INTERNAL",
+    await Effect.runPromise(
+      Effect.provide(
+        withRepository(remote, (repository) =>
+          Effect.gen(function* () {
+            escaped = repository;
+            escapedVersion = yield* repository.revision({ commit: value.commit });
+          }),
+        ),
+        env,
+      ),
     );
-    await expect(escapedVersion!.readTree(value.tree)).rejects.toHaveProperty("code", "INTERNAL");
-    const controller = new AbortController();
-    const cancelled = withRepository({ ...request, signal: controller.signal }, async (reader) => {
-      const version = await reader.revision({ commit: value.commit });
-      controller.abort();
-      return version!.readTree(version!.version.tree);
-    }).catch((error: unknown) => error);
-    const independent = withRepository(request, async (reader) => {
-      const version = await reader.revision({ commit: value.commit });
-      return version!.readTree(version!.version.tree);
-    });
-    expect(await cancelled).toMatchObject({ code: "CANCELLED" });
-    expect(await independent).toHaveLength(1);
+    const escapedRevision = await Effect.runPromiseExit(
+      Effect.provide(escaped!.revision({ commit: value.commit }), env),
+    );
+    expect(Exit.isFailure(escapedRevision)).toBe(true);
+    if (Exit.isFailure(escapedRevision))
+      expect(publicFailure(escapedRevision.cause).code).toBe("INTERNAL");
+    const escapedRead = await Effect.runPromiseExit(
+      Effect.provide(escapedVersion!.readTree(value.tree), env),
+    );
+    expect(Exit.isFailure(escapedRead)).toBe(true);
+    if (Exit.isFailure(escapedRead)) expect(publicFailure(escapedRead.cause).code).toBe("INTERNAL");
+    // The cancelled caller parks inside its own repository session after
+    // publishing readiness. Interrupting it there is a real interruption of
+    // cache-owned work rather than a test-injected delay. The independent
+    // caller starts only after that readiness, then shares the same cache.
+    const inFlight = await Effect.runPromise(Deferred.make<void>());
+    // The local keeps runFork's precise inference so awaiting it yields a
+    // Cause of the operation's real error type; only the widened outer slot
+    // feeds the finally interrupt, where any fiber is acceptable.
+    const parked = Effect.runFork(
+      Effect.provide(
+        withRepository(remote, (repository) =>
+          Effect.gen(function* () {
+            yield* repository.revision({ commit: value.commit });
+            yield* Deferred.succeed(inFlight, undefined);
+            return yield* Effect.never;
+          }),
+        ),
+        env,
+      ),
+    );
+    cancelled = parked;
+    await Effect.runPromise(Deferred.await(inFlight));
+    independent = Effect.runFork(
+      Effect.provide(
+        withRepository(remote, (repository) =>
+          Effect.gen(function* () {
+            const version = yield* repository.revision({ commit: value.commit });
+            return yield* version.readTree(version.version.tree);
+          }),
+        ),
+        env,
+      ),
+    );
+    await Effect.runPromise(Fiber.interrupt(parked));
+    const cancelledExit = await Effect.runPromise(Fiber.await(parked));
+    expect(Exit.isFailure(cancelledExit)).toBe(true);
+    if (Exit.isFailure(cancelledExit))
+      expect(publicFailure(cancelledExit.cause).code).toBe("CANCELLED");
+    expect(await Effect.runPromise(Fiber.join(independent))).toHaveLength(1);
   } finally {
+    if (cancelled) await Effect.runPromise(Fiber.interrupt(cancelled)).catch(() => {});
+    if (independent) await Effect.runPromise(Fiber.interrupt(independent)).catch(() => {});
     await api.server.stop(true);
   }
 });
 
-test("cancelling a real Git metadata/ref child leaves the next caller usable and cached reads cancellable", async () => {
+test("interrupting a real Git metadata/ref child leaves the next caller usable and operations cancellable from the start", async () => {
   const value = await fixture(),
     executable = await createExecutableFixture();
   roots.push(executable);
@@ -426,85 +663,116 @@ test("cancelling a real Git metadata/ref child leaves the next caller usable and
     { mode: 0o755 },
   );
   process.env.PATH = `${executable}/bin:${saved.PATH}`;
-  const request = { ...binding, kind: "git" as const, transport: () => value.bare };
+  const remote = { origin, kind: "git" as const, ref: "main" };
+  const env = layer({ sourceTransport: () => value.bare });
   for (const target of [{ commit: value.commit }, { current: true }] as const) {
     await writeFile(block, "");
-    const controller = new AbortController();
-    const pending = withRepository({ ...request, signal: controller.signal }, async (reader) =>
-      reader.revision(target),
+    const fiber = Effect.runFork(
+      Effect.provide(
+        withRepository(remote, (repository) => repository.revision(target)),
+        env,
+      ),
     );
     try {
       for (let i = 0; i < 100 && !(await Bun.file(ready).exists()); i++) await Bun.sleep(10);
       expect(await Bun.file(ready).exists()).toBe(true);
-      controller.abort();
-      await expect(pending).rejects.toHaveProperty("code", "CANCELLED");
+      await Effect.runPromise(Fiber.interrupt(fiber));
+      const exit = await Effect.runPromise(Fiber.await(fiber));
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+        expect(publicFailure(exit.cause)).toEqual({
+          code: "CANCELLED",
+          message: "Operation cancelled",
+        });
+      }
     } finally {
-      controller.abort();
-      await pending.catch(() => {});
+      await Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {});
       await rm(block);
       await rm(ready, { force: true });
     }
   }
-  await withRepository(request, async (reader) => {
-    const version = await reader.revision({ current: true });
-    expect((await version!.readTree(version!.version.tree)).length).toBe(1);
-  });
-  await expect(
-    withRepository({ ...request, signal: AbortSignal.abort() }, async (reader) =>
-      reader.revision({ current: true }),
+  await Effect.runPromise(
+    Effect.provide(
+      withRepository(remote, (repository) =>
+        Effect.gen(function* () {
+          const version = yield* repository.revision({ current: true });
+          expect((yield* version.readTree(version.version.tree)).length).toBe(1);
+        }),
+      ),
+      env,
     ),
-  ).rejects.toHaveProperty("code", "CANCELLED");
+  );
+  // An operation interrupted before any child starts still performs no work.
+  const preempted = Effect.runFork(
+    Effect.provide(
+      withRepository(remote, (repository) => repository.revision({ current: true })),
+      env,
+    ),
+  );
+  await Effect.runPromise(Fiber.interrupt(preempted));
+  const preemptedExit = await Effect.runPromise(Fiber.await(preempted));
+  expect(Exit.isFailure(preemptedExit)).toBe(true);
+  if (Exit.isFailure(preemptedExit))
+    expect(publicFailure(preemptedExit.cause)).toEqual({
+      code: "CANCELLED",
+      message: "Operation cancelled",
+    });
 });
 
-test("nested fallback preserves a real pipe-drain failure ahead of cancellation and sanitizes it", async () => {
+test("nested fallback preserves a real pipe-drain failure ahead of interruption and sanitizes it", async () => {
   const value = await fixture(),
     api = serveRepository(value, () => new Response("unavailable", { status: 503 }));
-  const original = Bun.spawn,
-    ready = join(root, "ready"),
-    controller = new AbortController();
-  let failDrain!: () => void;
-  spyOn(Bun, "spawn").mockImplementation((...args) => {
-    const [command] = args,
-      cmd = Array.isArray(command) ? command : command.cmd;
-    if (cmd[0] !== "git" || !cmd.includes("fetch")) return Reflect.apply(original, Bun, args);
-    const child = original(
-      ["/bin/sh", "-c", `: > '${ready}'; trap '' TERM; while :; do sleep 1; done`],
-      { stdout: "pipe", stderr: "pipe", detached: true },
-    );
-    const failed = new ReadableStream<Uint8Array>({
-      start(pipe) {
-        failDrain = () => pipe.error(new Error("nested pipe drain failed; token=drain-secret"));
-      },
-    });
-    return new Proxy(child, {
-      get(target, key) {
-        return key === "stdout" ? failed : Reflect.get(target, key, target);
-      },
-    });
-  });
-  const pending = withRepository(
-    {
-      ...binding,
-      signal: controller.signal,
-      githubApiBaseUrl: api.server.url.toString(),
-      transport: () => value.bare,
-    },
-    async (reader) => reader.revision({ current: true }),
-  ).catch((error: unknown) => error);
+  const executable = await createExecutableFixture();
+  roots.push(executable);
+  await mkdir(join(executable, "bin"));
+  const ready = join(root, "ready"),
+    termFile = join(root, "term"),
+    secret = `drain-${Math.random().toString(36).slice(2)}-secret`;
+  // The git shim blocks every fetch so the drain failure and the caller
+  // interruption really overlap inside one live child. The SIGTERM trap is
+  // installed before the ready marker, so observing the marker guarantees the
+  // trap can record termination evidence.
+  await writeFile(
+    join(executable, "bin", "git"),
+    `#!/bin/sh\ncase " $* " in *' fetch '*) trap ': > "${termFile}"' TERM; : > '${ready}'; while :; do sleep 1; done;; esac\nexec /usr/bin/git "$@"\n`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${executable}/bin:${saved.PATH}`;
+  const fiber = Effect.runFork(
+    Effect.provide(
+      withRepository({ origin, kind: "github", ref: "main" }, (repository) =>
+        repository.revision({ current: true }),
+      ),
+      Layer.merge(
+        layer({
+          githubApiBaseUrl: api.server.url.toString(),
+          sourceTransport: () => value.bare,
+        }),
+        failingSpawner("fetch", secret),
+      ),
+    ),
+  );
   try {
     for (let i = 0; i < 100 && !(await Bun.file(ready).exists()); i++) await Bun.sleep(10);
     expect(await Bun.file(ready).exists()).toBe(true);
-    expect(failDrain).toBeDefined();
-    failDrain();
-    controller.abort();
-    expect(await pending).toMatchObject({
-      code: "CLEANUP_FAILED",
-      message: expect.stringContaining("pipe drain failed"),
-    });
-    expect(String(await pending)).not.toContain("drain-secret");
+    // Interrupt only after termination evidence exists. Before this fiber is
+    // interrupted the only possible trigger for the SIGTERM trap is the drain
+    // failure completing its deferred, so the drain failure is guaranteed to
+    // have been recorded ahead of the interruption.
+    for (let i = 0; i < 100 && !(await Bun.file(termFile).exists()); i++) await Bun.sleep(10);
+    expect(await Bun.file(termFile).exists()).toBe(true);
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const failure = publicFailure(exit.cause);
+      expect(failure.code).toBe("CLEANUP_FAILED");
+      expect(failure.message).toContain("pipe drain failed");
+      expect(Cause.pretty(exit.cause)).not.toContain(secret);
+    }
   } finally {
-    controller.abort();
-    await pending;
+    await Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {});
     await api.server.stop(true);
   }
 });

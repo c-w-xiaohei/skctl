@@ -11,12 +11,15 @@ import {
   enterLive,
   parsedEscape,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test.each([43, 100, 144])(
   "checked Skills have a one-row batch menu and explicit clear at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height: 13 },
     );
     try {
@@ -54,7 +57,9 @@ test.each([43, 100, 144])(
 
 test("43-column Skills enters the current Reader directly from its list", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 13 },
   );
   try {
@@ -70,7 +75,9 @@ test("43-column Skills enters the current Reader directly from its list", async 
 
 test("short Reader keeps routine actions and focused management controls inside its pane", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     {
       width: 80,
       height: 16,

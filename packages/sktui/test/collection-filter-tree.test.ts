@@ -33,6 +33,7 @@ function projection(collectionViews: readonly CollectionView[]): WorkspaceView {
       collections: collectionViews.map(({ id }) => id),
       collectionsView: collectionViews,
       use: [],
+      useEntries: { collections: [], skills: [] },
       managed: false,
       agent: { ...base.effective.agent, status: "unavailable" },
     },

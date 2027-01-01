@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { testCoreRuntime } from "./test-core-runtime";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import type { CollectionView, WorkspaceView } from "@skctl/core";
@@ -63,10 +64,13 @@ function projection(): WorkspaceView {
 }
 
 async function mount(width = 144, height = 40) {
-  setup = await testRender(() => <App core={directSourceCore(projection())} exit={() => {}} />, {
-    width,
-    height,
-  });
+  setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
+    {
+      width,
+      height,
+    },
+  );
   await openAllInstalledSkills(setup);
   await focusLive(setup, "open-skills-filter");
   await parsedEnter(setup);

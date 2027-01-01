@@ -1,9 +1,11 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import type { ConfigDeclarationOwner, MembershipBatchImpact } from "@skctl/core";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { enterLive } from "./reader-test-controls";
 import { openMainPage } from "./main-page-controls";
@@ -57,47 +59,45 @@ for (const fault of [
     });
     const requests: unknown[] = [];
     let writes = 0;
-    core.editMembers = async () => {
-      writes++;
-      throw new Error("Guard must not write");
-    };
-    core.previewMembershipBatch = async (
-      _environment: import("@skctl/core").CoreOptions,
-      request,
-    ) => {
-      requests.push(request);
-      const declaration = collection.declared[0]!;
-      const receipt: MembershipBatchImpact = {
-        kind: "membership-batch",
-        collection: request.collection,
-        decision: {
-          kind: "direct",
-          owner: {
-            ...declaration,
-            ...(fault === "receipt-level" ? { level: "local" } : {}),
-            ...(fault === "receipt-file" ? { file: "/different/config.jsonc" } : {}),
-            ...(fault === "receipt-pointer" ? { pointer: "/collections/other" } : {}),
+    core.editMembers = () => Effect.die(new Error("Guard must not write"));
+    core.previewMembershipBatch = (request) =>
+      Effect.suspend(() => {
+        requests.push(request);
+        const declaration = collection.declared[0]!;
+        const receipt: MembershipBatchImpact = {
+          kind: "membership-batch",
+          collection: request.collection,
+          decision: {
+            kind: "direct",
+            owner: {
+              ...declaration,
+              ...(fault === "receipt-level" ? { level: "local" } : {}),
+              ...(fault === "receipt-file" ? { file: "/different/config.jsonc" } : {}),
+              ...(fault === "receipt-pointer" ? { pointer: "/collections/other" } : {}),
+            },
           },
-        },
-        additions: request.additions,
-        removals: request.removals.map((item) => ({
-          ...item,
-          ...(fault === "receipt-name" ? { name: "different" } : {}),
-          ...(fault === "receipt-address"
-            ? { expectedAddress: { ...item.expectedAddress, path: "different" } }
-            : {}),
-        })),
-        affected: [],
-        blockers: [],
-        effectful: true,
-        allowed: true,
-      };
-      return { value: receipt, diagnostics: [] };
-    };
-    const setup = await testRender(() => <App core={core} exit={() => {}} />, {
-      width: 144,
-      height: 40,
-    });
+          additions: request.additions,
+          removals: request.removals.map((item) => ({
+            ...item,
+            ...(fault === "receipt-name" ? { name: "different" } : {}),
+            ...(fault === "receipt-address"
+              ? { expectedAddress: { ...item.expectedAddress, path: "different" } }
+              : {}),
+          })),
+          affected: [],
+          blockers: [],
+          effectful: true,
+          allowed: true,
+        };
+        return Effect.succeed({ value: receipt, diagnostics: [] });
+      });
+    const setup = await testRender(
+      () => <App {...testCoreRuntime()} core={core} exit={() => {}} />,
+      {
+        width: 144,
+        height: 40,
+      },
+    );
     try {
       await setup.flush();
       await openMainPage(setup, "collections");

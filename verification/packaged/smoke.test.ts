@@ -17,7 +17,7 @@ const version = (await Bun.file(join(root, "packages/skctl/package.json")).json(
   .version as string;
 
 describe("packaged release orchestration", () => {
-  test("legacy UI journeys require an explicit opt-in instead of claiming default coverage", () => {
+  test("removed legacy UI journeys reject their retired opt-in as an unknown option", () => {
     const argv = [
       "--artifact",
       join(root, "dist", expectedArtifactName()),
@@ -26,13 +26,15 @@ describe("packaged release orchestration", () => {
       "--output-root",
       join(root, "tmp", "legacy-smoke-fixture"),
     ];
-    expect(parseSmokeOptions(argv).legacyJourneys).toBeUndefined();
-    expect(parseSmokeOptions([...argv, "--legacy-journeys"]).legacyJourneys).toBe(true);
+    expect(() => parseSmokeOptions(argv)).not.toThrow();
+    expect(() => parseSmokeOptions([...argv, "--legacy-journeys"])).toThrow(
+      "Unknown option --legacy-journeys",
+    );
   });
   test("publishes import-safe native and plugin build metadata", () => {
     expect(buildMetadata.nativeArtifact).toBe(expectedArtifactName());
     expect(buildMetadata.tuiArtifact).toBe(expectedArtifactName().replace("skctl-", "sktui-"));
-    expect(buildMetadata.nativeTarget).toBe(
+    expect<string>(buildMetadata.nativeTarget).toBe(
       `bun-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}-modern`,
     );
     expect(buildMetadata.pluginEntry).toBe("opencode-adapter.js");
@@ -46,7 +48,7 @@ describe("packaged release orchestration", () => {
     expect(packagedChecks.map((check) => check.name)).toEqual([
       "native-artifact",
       "local-register-discover-install",
-      "collection-use-managed-agent-browse-load-read",
+      "collection-use-agent-browse-load-read",
       "agent-run",
       "agent-download",
       "tui-start-render-input-exit",
@@ -176,7 +178,8 @@ describe("packaged release orchestration", () => {
         `${pathToFileURL(join(packageRoot, "dist/index.js")).href}?test=${Date.now()}`
       );
       expect(Object.keys(exported)).toEqual(["default"]);
-      expect(typeof exported.default).toBe("function");
+      expect(exported.default?.id).toBe("skctl.managed-catalog");
+      expect(typeof exported.default?.setup).toBe("function");
     } finally {
       await rm(output, { recursive: true, force: true });
       await rm(pluginOutput, { recursive: true, force: true });
@@ -205,6 +208,8 @@ describe("packaged release orchestration", () => {
       expect(await built.exited).toBe(0);
       expect((await readdir(output)).sort()).toEqual([
         "SHA256SUMS",
+        "opencode-adapter.js",
+        "opencode-adapter.tgz",
         "release-metadata.json",
         buildMetadata.nativeArtifact,
       ]);
@@ -218,11 +223,19 @@ describe("packaged release orchestration", () => {
       expect(await builtTui.exited).toBe(0);
       const metadata = JSON.parse(await readFile(join(output, "release-metadata.json"), "utf8"));
       expect(Object.keys(metadata.artifacts)).toEqual([
+        "opencode-adapter.js",
+        "opencode-adapter.tgz",
         buildMetadata.nativeArtifact,
         buildMetadata.tuiArtifact,
       ]);
+      expect(metadata.binaries.cli.compile).toBe("normal");
+      expect(metadata.binaries.tui.compile).toBe("normal");
       expect(await Bun.file(join(output, buildMetadata.nativeArtifact)).text()).not.toBe("stale");
       const plugin = join(output, "opencode-adapter.js");
+      const sha256 = async (path: string) =>
+        new Bun.CryptoHasher("sha256").update(await readFile(path)).digest("hex");
+      const pluginShaBefore = await sha256(plugin);
+      const tuiShaBefore = await sha256(join(output, buildMetadata.tuiArtifact));
       await writeFile(plugin, "plugin");
       const rebuilt = Bun.spawn([
         process.execPath,
@@ -232,9 +245,16 @@ describe("packaged release orchestration", () => {
         output,
       ]);
       expect(await rebuilt.exited).toBe(0);
-      expect(await Bun.file(plugin).text()).toBe("plugin");
+      // The CLI rebuild regenerates the embedded plugin artifact in place: the
+      // placeholder is replaced by the exact original bytes, while the TUI
+      // binary it does not rebuild keeps its own digest untouched.
+      expect(await sha256(plugin)).toBe(pluginShaBefore);
+      expect(await sha256(join(output, buildMetadata.tuiArtifact))).toBe(tuiShaBefore);
+      const sums = await readFile(join(output, "SHA256SUMS"), "utf8");
+      expect(sums).toContain(`${pluginShaBefore}  opencode-adapter.js`);
+      expect(sums).toContain(`${tuiShaBefore}  ${buildMetadata.tuiArtifact}`);
       expect(await Bun.file(join(output, buildMetadata.tuiArtifact)).exists()).toBe(true);
-      expect(await Bun.file(join(output, "SHA256SUMS")).text()).toContain("opencode-adapter.js");
+      expect(sums).toContain("opencode-adapter.js");
     } finally {
       await rm(output, { recursive: true, force: true });
     }

@@ -6,22 +6,21 @@ import { App } from "../src/app";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { parsedEnter, parsedEscape } from "./reader-test-controls";
+import { clickOperable } from "./main-page-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
+// Pointer presses share the main-page readiness pump: a control that exists but
+// is not yet painted and hit-testable is exactly what real users cannot press.
 async function clickVisible(setup: Setup, id: string) {
-  await setup.waitFor(() => !!setup.renderer.root.findDescendantById(id));
-  const target = setup.renderer.root.findDescendantById(id)!;
-  expect(target.width).toBeGreaterThan(0);
-  expect(target.height).toBeGreaterThan(0);
-  expect(target.screenX).toBeGreaterThanOrEqual(0);
-  expect(target.screenX + target.width).toBeLessThanOrEqual(setup.renderer.width);
-  await setup.mockMouse.click(target.screenX + 1, target.screenY);
-  await setup.flush();
+  await clickOperable(setup, id);
 }
 
 test("wide Source Enter keeps the selected inventory beside its object", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 144, height: 30 },
   );
   try {
@@ -41,7 +40,9 @@ test("wide Source Enter keeps the selected inventory beside its object", async (
 
 test("Agent onboarding opens Collection creation from its visible task", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 30 },
   );
   try {
@@ -56,10 +57,13 @@ test("Agent onboarding opens Collection creation from its visible task", async (
 
 test("Agent onboarding opens Source registration when no Sources exist", async () => {
   const input = workspaceProjection({ includeDirect: false, includeContribution: false });
-  const setup = await testRender(() => <App core={directSourceCore(input)} exit={() => {}} />, {
-    width: 120,
-    height: 30,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(input)} exit={() => {}} />,
+    {
+      width: 120,
+      height: 30,
+    },
+  );
   try {
     await clickVisible(setup, "shell-section-tab-agent");
     await setup.waitForFrame((frame) => frame.includes("Add your first Source"));
@@ -88,10 +92,13 @@ test("Agent configuration error opens Problems via its visible action", async ()
       agent: base.effective.agent,
     },
   };
-  const setup = await testRender(() => <App core={directSourceCore(input)} exit={() => {}} />, {
-    width: 120,
-    height: 30,
-  });
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(input)} exit={() => {}} />,
+    {
+      width: 120,
+      height: 30,
+    },
+  );
   try {
     await clickVisible(setup, "shell-section-tab-agent");
     await setup.waitForFrame((frame) => frame.includes("View configuration error"));
@@ -107,7 +114,9 @@ test.each([43, 80])(
   "compact Pages chooser exposes full page names and opens the chosen page at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height: 24 },
     );
     try {
@@ -147,7 +156,9 @@ test.each([43, 80])(
 
 test("Source installed-Skills relationship restores its initiating control on Back", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 144, height: 30 },
   );
   try {

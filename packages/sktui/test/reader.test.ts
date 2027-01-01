@@ -1,9 +1,43 @@
 import { expect, test } from "bun:test";
-import { SkctlError } from "@skctl/core";
+import { Effect } from "effect";
+import { ConfigInvalid, ResourceNotFound, TextTooLarge } from "@skctl/core";
 import { createReaderOwner, type ReaderAddress } from "../src/reader/state";
 import type { TuiCore } from "../src/session";
+import { pendingOperation, testCoreBoundary } from "./test-core-runtime";
 import { directSourceCore, testEffects, workspaceProjection } from "./direct-source.fixture";
-import { deferred, installedContent, observeReader, pendingReader } from "./reader-owner.fixture";
+import { installedContent, observeReader, pendingReader } from "./reader-owner.fixture";
+
+type LoadedInstalledSkill = Effect.Success<ReturnType<TuiCore["loadInstalledSkill"]>>;
+
+/** One pending Effect per evaluation, recording the request beside the manual controls.
+ *  Cancellation is real fiber interruption; failures are real members of the lane's
+ *  error union. */
+function recordedReads() {
+  type LaneError = Effect.Error<ReturnType<TuiCore["loadInstalledSkill"]>>;
+  const calls: {
+    readonly address: ReaderAddress;
+    readonly signal: AbortSignal;
+    resolve(value: LoadedInstalledSkill): void;
+    reject(error: LaneError): void;
+    interrupt(): void;
+  }[] = [];
+  let pending: ReaderAddress | undefined;
+  const loadInstalledSkill: TuiCore["loadInstalledSkill"] = (request) => {
+    pending = request.address;
+    return Effect.callback<LoadedInstalledSkill, LaneError>((resume, signal) => {
+      const address = pending!;
+      calls.push({
+        address,
+        signal,
+        resolve: (value) => resume(Effect.succeed(value)),
+        reject: (error) => resume(Effect.fail(error)),
+        interrupt: () => resume(Effect.interrupt),
+      });
+    });
+  };
+  return { calls, loadInstalledSkill };
+}
+
 const address = { source: "team-main", path: "guide" };
 test("Reader restores resource navigation for its exact address without restoring stale bytes", () => {
   const { owner } = pendingReader();
@@ -58,19 +92,20 @@ test("Reader restores per-Skill Details disclosure state without replacing cache
 });
 test("STATE-014/015 replaces only the Reader lane and suppresses stale content failures", async () => {
   let firstAbort = 0;
-  const second = deferred<Awaited<ReturnType<TuiCore["loadInstalledSkill"]>>>();
+  const settleSecond: ((value: LoadedInstalledSkill) => void)[] = [];
   const core = directSourceCore(workspaceProjection(), {
-    loadInstalledSkill: (_environment: import("@skctl/core").CoreOptions, request, options) =>
-      request.address.path === "first"
-        ? new Promise((_, reject) =>
-            options?.signal?.addEventListener("abort", () => {
+    loadInstalledSkill: ({ address: requested }) =>
+      requested.path === "first"
+        ? Effect.callback<never>((_resume, signal) => {
+            signal.addEventListener("abort", () => {
               firstAbort++;
-              reject(new SkctlError("CANCELLED", "first cancelled"));
-            }),
-          )
-        : second.promise,
+            });
+          })
+        : Effect.callback<LoadedInstalledSkill>((resume) => {
+            settleSecond.push((value) => resume(Effect.succeed(value)));
+          }),
   });
-  const owner = createReaderOwner(core);
+  const owner = createReaderOwner(core, testCoreBoundary());
   const observed = observeReader(owner);
   const firstAddress = { ...address, path: "first" };
   const secondAddress = { ...address, path: "second" };
@@ -78,7 +113,7 @@ test("STATE-014/015 replaces only the Reader lane and suppresses stale content f
   const first = owner.load(firstAddress);
   owner.select(secondAddress);
   const current = owner.load(secondAddress);
-  second.resolve(installedContent(secondAddress, "second"));
+  settleSecond[0]!(installedContent(secondAddress, "second"));
   await Promise.all([first, current]);
   expect(firstAbort).toBe(1);
   expect(owner.current()).toMatchObject({ address: secondAddress, text: "second", loading: false });
@@ -125,23 +160,19 @@ test("Reader cache, epochs, and stale guards keep colliding display shorthands i
 });
 test("STATE-014/015 keeps concurrent SKILL.md content and resource-list transports independent", async () => {
   const calls: unknown[] = [];
-  const content = deferred<Awaited<ReturnType<TuiCore["loadInstalledSkill"]>>>();
-  const resources = deferred<Awaited<ReturnType<TuiCore["listInstalledResources"]>>>();
-  let contentSignal: AbortSignal | undefined;
-  let resourceSignal: AbortSignal | undefined;
+  const content = pendingOperation<"loadInstalledSkill">();
+  const resources = pendingOperation<"listInstalledResources">();
   const core = directSourceCore(workspaceProjection(), {
-    loadInstalledSkill: (_environment: import("@skctl/core").CoreOptions, request, options) => {
+    loadInstalledSkill: (request) => {
       calls.push({ type: "content", request });
-      contentSignal = options?.signal;
-      return content.promise;
+      return content.effect;
     },
-    listInstalledResources: (_environment: import("@skctl/core").CoreOptions, request, options) => {
+    listInstalledResources: (request) => {
       calls.push({ type: "resources", request });
-      resourceSignal = options?.signal;
-      return resources.promise;
+      return resources.effect;
     },
   });
-  const owner = createReaderOwner(core);
+  const owner = createReaderOwner(core, testCoreBoundary());
   owner.select(address);
   const loading = owner.load(address);
   const listing = owner.list(address);
@@ -149,19 +180,19 @@ test("STATE-014/015 keeps concurrent SKILL.md content and resource-list transpor
     { type: "content", request: { address } },
     { type: "resources", request: { address } },
   ]);
-  expect(contentSignal?.aborted).toBe(false);
-  expect(resourceSignal?.aborted).toBe(false);
-  resources.resolve([{ path: "docs", kind: "directory" }]);
+  expect(content.calls[0]!.signal.aborted).toBe(false);
+  expect(resources.calls[0]!.signal.aborted).toBe(false);
+  resources.calls[0]!.resolve([{ path: "docs", kind: "directory" }]);
   await listing;
-  expect(contentSignal?.aborted).toBe(false);
+  expect(content.calls[0]!.signal.aborted).toBe(false);
   expect(owner.current()).toMatchObject({
     loading: true,
     resourceLoading: false,
     resources: [{ path: "docs", kind: "directory" }],
   });
-  content.resolve(installedContent(address, "# Guide"));
+  content.calls[0]!.resolve(installedContent(address, "# Guide"));
   await loading;
-  expect(resourceSignal?.aborted).toBe(false);
+  expect(resources.calls[0]!.signal.aborted).toBe(false);
   expect(owner.current()).toMatchObject({
     loading: false,
     resourceLoading: false,
@@ -176,30 +207,27 @@ test("STATE-014 replaces resource list and read requests in the Reader lane with
   let readAborts = 0;
   let discoveryAborts = 0;
   const core = directSourceCore(workspaceProjection(), {
-    listInstalledResources: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-      new Promise((_, reject) =>
-        options?.signal?.addEventListener("abort", () => {
+    listInstalledResources: () =>
+      Effect.callback<never>((_resume, signal) => {
+        signal.addEventListener("abort", () => {
           listAborts++;
-          reject(new SkctlError("CANCELLED", "list cancelled"));
-        }),
-      ),
-    readInstalledResource: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-      new Promise((_, reject) =>
-        options?.signal?.addEventListener("abort", () => {
+        });
+      }),
+    readInstalledResource: () =>
+      Effect.callback<never>((_resume, signal) => {
+        signal.addEventListener("abort", () => {
           readAborts++;
-          reject(new SkctlError("CANCELLED", "read cancelled"));
-        }),
-      ),
-    discoverSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-      new Promise((_, reject) =>
-        options?.signal?.addEventListener("abort", () => {
+        });
+      }),
+    discoverSkills: () =>
+      Effect.callback<never>((_resume, signal) => {
+        signal.addEventListener("abort", () => {
           discoveryAborts++;
-          reject(new SkctlError("CANCELLED", "discovery cancelled"));
-        }),
-      ),
+        });
+      }),
   });
   const effects = testEffects(core);
-  const owner = createReaderOwner(core);
+  const owner = createReaderOwner(core, testCoreBoundary());
   owner.select(address);
   const source = effects.discover({ kind: "source-discovery", source: "team-main" });
   const list = owner.list(address);
@@ -218,23 +246,21 @@ test("STATE-014 selecting a Reader target aborts only the prior Reader request w
   let readerAborts = 0;
   let sourceAborts = 0;
   const core = directSourceCore(workspaceProjection(), {
-    loadInstalledSkill: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-      new Promise((_, reject) =>
-        options?.signal?.addEventListener("abort", () => {
+    loadInstalledSkill: () =>
+      Effect.callback<never>((_resume, signal) => {
+        signal.addEventListener("abort", () => {
           readerAborts++;
-          reject(new SkctlError("CANCELLED", "reader cancelled"));
-        }),
-      ),
-    discoverSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-      new Promise((_, reject) =>
-        options?.signal?.addEventListener("abort", () => {
+        });
+      }),
+    discoverSkills: () =>
+      Effect.callback<never>((_resume, signal) => {
+        signal.addEventListener("abort", () => {
           sourceAborts++;
-          reject(new SkctlError("CANCELLED", "source cancelled"));
-        }),
-      ),
+        });
+      }),
   });
   const effects = testEffects(core);
-  const owner = createReaderOwner(core);
+  const owner = createReaderOwner(core, testCoreBoundary());
   owner.select({ ...address, path: "first" });
   const source = effects.discover({ kind: "source-discovery", source: "team-main" });
   const first = owner.load({ ...address, path: "first" });
@@ -257,7 +283,9 @@ test("STATE-015 stale resource list failure cannot replace a newer resource read
   reads[0]!.resolve({ kind: "text", path: "guide.md", text: "current", format: "text" });
   await read;
   const state = owner.current();
-  lists[0]!.reject(new SkctlError("RESOURCE_NOT_FOUND", "stale list"));
+  // The list lane cannot produce ResourceNotFound; TextTooLarge is its closest real
+  // union member. The message and the stale-suppression semantics are unchanged.
+  lists[0]!.reject(new TextTooLarge({ message: "stale list" }));
   await list;
   expect(owner.current()).toBe(state);
   expect(owner.current()).toMatchObject({ resource: { path: "guide.md", text: "current" } });
@@ -279,11 +307,9 @@ test.each(["resources", "resource"] as const)(
     const settleRead = () =>
       reads[0]!.resolve({ kind: "text", path: "guide.md", text: "old", format: "text" });
     (request === "resources" ? settleList : settleRead)();
-    expect(await old).toEqual(
-      request === "resources"
-        ? [{ path: "old.md", kind: "file" }]
-        : { kind: "text", path: "guide.md", text: "old", format: "text" },
-    );
+    // Reads run on interruptible fibers: the abort is the interruption itself,
+    // so even a manually resolved late settlement cannot deliver to the caller.
+    expect(await old).toBeUndefined();
     expect(owner.current()).toMatchObject({ resourceLoading: true, resources: [] });
     expect(owner.current()?.resource).toBeUndefined();
     expect(owner.current()?.error).toBeUndefined();
@@ -291,11 +317,7 @@ test.each(["resources", "resource"] as const)(
     owner.dispose();
     expect(currentCall.signal?.aborted).toBe(true);
     (request === "resources" ? settleRead : settleList)();
-    expect(await current).toEqual(
-      request === "resources"
-        ? { kind: "text", path: "guide.md", text: "old", format: "text" }
-        : [{ path: "old.md", kind: "file" }],
-    );
+    expect(await current).toBeUndefined();
     expect(observed.values).toHaveLength(count);
     observed.dispose();
   },
@@ -303,18 +325,28 @@ test.each(["resources", "resource"] as const)(
 test.each(["resources", "resource"] as const)(
   "Reader %s preserves direct success values, failure conversion, and cancellation silence",
   async (request) => {
-    let error: unknown;
+    let interrupted = false;
+    let failed = false;
     const core = directSourceCore(workspaceProjection(), {
-      listInstalledResources: async () => {
-        if (error) throw error;
-        return [{ path: "guide.md", kind: "file" }];
-      },
-      readInstalledResource: async () => {
-        if (error) throw error;
-        return { kind: "text", path: "guide.md", text: "current", format: "text" };
-      },
+      listInstalledResources: () =>
+        interrupted
+          ? Effect.interrupt
+          : failed
+            ? Effect.fail(new ConfigInvalid({ message: "read failed" }))
+            : Effect.succeed([{ path: "guide.md", kind: "file" as const }]),
+      readInstalledResource: () =>
+        interrupted
+          ? Effect.interrupt
+          : failed
+            ? Effect.fail(new ConfigInvalid({ message: "read failed" }))
+            : Effect.succeed({
+                kind: "text" as const,
+                path: "guide.md",
+                text: "current",
+                format: "text" as const,
+              }),
     });
-    const owner = createReaderOwner(core);
+    const owner = createReaderOwner(core, testCoreBoundary());
     owner.select(address);
     const observed = observeReader(owner);
     const run = () =>
@@ -335,14 +367,15 @@ test.each(["resources", "resource"] as const)(
     ]);
     if (request === "resources") expect(owner.current()?.resourcesLoaded).toBe(true);
     else expect(owner.current()?.resource?.path).toBe("guide.md");
-    error = new Error("read failed");
+    failed = true;
     expect(await run()).toBeUndefined();
     expect(owner.current()?.error).toEqual({
-      code: "INTERNAL",
+      code: "CONFIG_INVALID",
       severity: "warning",
       message: "read failed",
     });
-    error = new SkctlError("CANCELLED", "read cancelled");
+    failed = false;
+    interrupted = true;
     const count = observed.values.length;
     expect(await run()).toBeUndefined();
     expect(observed.values).toHaveLength(count + 1);
@@ -355,24 +388,12 @@ test.each(["resources", "resource"] as const)(
   },
 );
 function pendingContentReads() {
-  const calls: {
-    readonly address: ReaderAddress;
-    readonly signal?: AbortSignal;
-    readonly resolve: (value: Awaited<ReturnType<TuiCore["loadInstalledSkill"]>>) => void;
-    readonly reject: (error: unknown) => void;
-  }[] = [];
-  const load: TuiCore["loadInstalledSkill"] = (_environment, request, options) =>
-    new Promise((resolve, reject) => {
-      calls.push({
-        address: request.address,
-        signal: options?.signal,
-        resolve: (value) => resolve(value),
-        reject,
-      });
-    });
-  const core = directSourceCore(workspaceProjection(), { loadInstalledSkill: load });
-  const owner = createReaderOwner(core);
-  return { owner, calls };
+  const reads = recordedReads();
+  const core = directSourceCore(workspaceProjection(), {
+    loadInstalledSkill: reads.loadInstalledSkill,
+  });
+  const owner = createReaderOwner(core, testCoreBoundary());
+  return { owner, calls: reads.calls };
 }
 test("rapid A-B-A clears canceled caches and ignores late canceled successes and diagnostics", async () => {
   const a = { ...address, path: "a" };
@@ -416,7 +437,7 @@ test("switching to a cached Skill can cancel pending content without stranding i
   const firstB = owner.load(b);
   owner.cancelContent();
   owner.select(a);
-  calls[1]!.reject(new Error("late B failure"));
+  calls[1]!.reject(new ConfigInvalid({ message: "late B failure" }));
   await firstB;
   expect(owner.current()).toMatchObject({ address: a, text: "cached A", loading: false });
   expect(owner.current()?.error).toBeUndefined();
@@ -434,7 +455,7 @@ test("Core content cancellation without a replacement remains reloadable", async
   const { owner, calls } = pendingContentReads();
   owner.select(address);
   const read = owner.load(address);
-  calls[0]!.reject(new SkctlError("CANCELLED", "content canceled"));
+  calls[0]!.interrupt();
   await read;
   expect(owner.current()).toMatchObject({ address, loading: false });
   expect(owner.current()?.text).toBeUndefined();
@@ -446,24 +467,36 @@ test("Core content cancellation without a replacement remains reloadable", async
   owner.dispose();
 });
 test("explicit content navigation cancellation does not cancel a pending Source operation", async () => {
-  const pending = deferred<Awaited<ReturnType<TuiCore["loadInstalledSkill"]>>>();
+  let lateReject: (() => void) | undefined;
   let contentSignal: AbortSignal | undefined;
   let sourceSignal: AbortSignal | undefined;
   const core = directSourceCore(workspaceProjection(), {
-    loadInstalledSkill: (_environment: import("@skctl/core").CoreOptions, _request, options) => {
-      contentSignal = options?.signal;
-      return pending.promise;
-    },
-    discoverSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-      new Promise((_, reject) => {
-        sourceSignal = options?.signal;
-        sourceSignal?.addEventListener("abort", () =>
-          reject(new SkctlError("CANCELLED", "source canceled on teardown")),
-        );
+    // The interruptible probe observes cancellation synchronously like the legacy
+    // options.signal, while the operation itself stays alive inside an
+    // uninterruptible Core region and fails late, exactly like the legacy
+    // transport rejection after cancellation. Interruption still dominates the
+    // outcome at the mask boundary, so the owner observes the same CANCELLED
+    // classification; the read cannot settle before the late failure arrives.
+    loadInstalledSkill: () =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.andThen(
+          restore(
+            Effect.callback<never>((_resume, signal) => {
+              contentSignal = signal;
+            }),
+          ).pipe(Effect.catchCause(() => Effect.void)),
+          Effect.callback<never>((resume) => {
+            lateReject = () => resume(Effect.interrupt);
+          }),
+        ),
+      ),
+    discoverSkills: () =>
+      Effect.callback<never>((_resume, signal) => {
+        sourceSignal = signal;
       }),
   });
   const effects = testEffects(core);
-  const owner = createReaderOwner(core);
+  const owner = createReaderOwner(core, testCoreBoundary());
   owner.select(address);
   const source = effects.discover({ kind: "source-discovery", source: "team-main" });
   const read = owner.load(address);
@@ -471,7 +504,7 @@ test("explicit content navigation cancellation does not cancel a pending Source 
   expect(contentSignal?.aborted).toBe(true);
   expect(sourceSignal?.aborted).toBe(false);
   expect(effects.pendingKind()).toBe("observe");
-  pending.reject(new SkctlError("CANCELLED", "content canceled"));
+  lateReject!();
   await read;
   owner.dispose();
   effects.teardown();
@@ -487,7 +520,7 @@ test("B failure and explicit retry retain B identity and never reuse A content",
   await readA;
   owner.select(b);
   const readB = owner.load(b);
-  calls[1]!.reject(new SkctlError("RESOURCE_NOT_FOUND", "B SKILL.md missing"));
+  calls[1]!.reject(new ResourceNotFound({ message: "B SKILL.md missing" }));
   await readB;
   expect(owner.current()).toMatchObject({
     address: b,
@@ -537,24 +570,26 @@ test("accepted failure notification follows committed state for either lane only
   owner.select(address);
   owner.patch({ resourceLevel: "content" });
   const content = owner.load(address);
-  loads[0]!.reject(new Error("content failed"));
+  loads[0]!.reject(new ConfigInvalid({ message: "content failed" }));
   await content;
-  expect(notified).toEqual([{ code: "INTERNAL", severity: "warning", message: "content failed" }]);
+  expect(notified).toEqual([
+    { code: "CONFIG_INVALID", severity: "warning", message: "content failed" },
+  ]);
   expect(notified[0]).toBe(owner.current()?.error);
   const body = owner.read(address, "guide.md");
-  reads[0]!.reject(new Error("body failed"));
+  reads[0]!.reject(new ConfigInvalid({ message: "body failed" }));
   await body;
   expect(notified).toHaveLength(2);
   expect(notified[1]).toBe(owner.current()?.error);
   owner.patch({ resourceLevel: "list" });
   const listView = owner.load(address);
-  loads[1]!.reject(new Error("no content focus"));
+  loads[1]!.reject(new ConfigInvalid({ message: "no content focus" }));
   await listView;
   expect(owner.current()?.error?.message).toBe("no content focus");
   expect(notified).toHaveLength(2);
   owner.dispose();
 });
-test("Reader dispose suppresses late content and resource writes without changing resource promise results", async () => {
+test("Reader dispose suppresses late content and resource writes", async () => {
   const { owner, loads, reads } = pendingReader();
   owner.select(address);
   const observed = observeReader(owner);
@@ -567,12 +602,7 @@ test("Reader dispose suppresses late content and resource writes without changin
   loads[0]!.resolve(installedContent(address, "late prose"));
   reads[0]!.resolve({ kind: "text", path: "guide.md", text: "late body", format: "text" });
   expect(await content).toBeUndefined();
-  expect(await resource).toEqual({
-    kind: "text",
-    path: "guide.md",
-    text: "late body",
-    format: "text",
-  });
+  expect(await resource).toBeUndefined();
   expect(observed.values).toHaveLength(count);
   expect(owner.current()).toMatchObject({ loading: false, resourceLoading: true });
   expect(owner.current()?.text).toBeUndefined();

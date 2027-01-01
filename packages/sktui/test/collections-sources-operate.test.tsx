@@ -9,12 +9,14 @@ import {
 } from "@opentui/core";
 import type { WorkspaceView, SkillAddress } from "@skctl/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { collectionFilterPathKey } from "../src/collections/collection-filter-tree";
 import {
@@ -35,58 +37,64 @@ async function mount(
   const reads: SkillAddress[] = [];
   const sideEffects: string[] = [];
   const checks: string[] = [];
-  const unexpected = async () => {
-    sideEffects.push("unexpected acquisition/mutation");
-    throw new Error("Browsing must not acquire or mutate Skills");
-  };
+  const unexpected = () =>
+    Effect.suspend(() => {
+      sideEffects.push("unexpected acquisition/mutation");
+      return Effect.die(new Error("Browsing must not acquire or mutate Skills"));
+    });
   const core = directSourceCore(projection, {
     discoverSkills: unexpected,
     removeSource: unexpected,
     installSkills: unexpected,
     updateSkills: unexpected,
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => {
-      reads.push(address);
-      const skill = projection.installedSkills.find(
-        (skill) => skill.address.source === address.source && skill.address.path === address.path,
-      )!;
-      const text = `# ${skill.name}\n\nInstalled ${address.source}/${address.path}`;
-      return {
-        address,
-        name: skill.name,
-        description: skill.description,
-        rawText: text,
-        markdownText: text,
-      };
-    },
-    getUpdateBaseline: async () => ({ value: "operate-baseline", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-      checks.push(source);
-      return {
-        value: {
-          source,
-          kind: "github",
-          exactRevision: "a".repeat(40),
-          baseline: "operate-baseline",
-          changed: [],
-          removed: [],
-          added: [],
-          unchanged: projection.installedSkills
-            .filter((skill) => skill.address.source === source)
-            .map((skill) => ({
-              path: skill.address.path,
-              name: skill.name,
-              description: skill.description,
-            })),
-        },
-        diagnostics: [],
-      };
-    },
+    loadInstalledSkill: ({ address }) =>
+      Effect.suspend(() => {
+        reads.push(address);
+        const skill = projection.installedSkills.find(
+          (skill) => skill.address.source === address.source && skill.address.path === address.path,
+        )!;
+        const text = `# ${skill.name}\n\nInstalled ${address.source}/${address.path}`;
+        return Effect.succeed({
+          address,
+          name: skill.name,
+          description: skill.description,
+          rawText: text,
+          markdownText: text,
+        });
+      }),
+    getUpdateBaseline: () => Effect.succeed({ value: "operate-baseline", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks.push(source);
+        return Effect.succeed({
+          value: {
+            source,
+            kind: "github" as const,
+            exactRevision: "a".repeat(40),
+            baseline: "operate-baseline",
+            changed: [],
+            removed: [],
+            added: [],
+            unchanged: projection.installedSkills
+              .filter((skill) => skill.address.source === source)
+              .map((skill) => ({
+                path: skill.address.path,
+                name: skill.name,
+                description: skill.description,
+              })),
+          },
+          diagnostics: [],
+        });
+      }),
   });
   core.createCollection = unexpected;
   core.addMember = unexpected;
   core.removeMember = unexpected;
   core.editMembers = unexpected;
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+    width,
+    height,
+  });
   const initialSources = new Set(projection.installedSkills.map((skill) => skill.address.source));
   if (projection.effective.status === "complete" && initialSources.size)
     await setup.waitFor(() => checks.length >= initialSources.size);

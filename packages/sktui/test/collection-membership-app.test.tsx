@@ -1,18 +1,21 @@
 import { expect, test } from "bun:test";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
-import {
-  SkctlError,
-  type WorkspaceView,
-  type MembershipBatchImpact,
-  type OperationResult,
-} from "@skctl/core";
+import { Effect, Schema } from "effect";
+import { type WorkspaceView, type MembershipBatchImpact, type OperationResult } from "@skctl/core";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import { CollectionsPage } from "../src/collections-page";
 import { createCollectionsState } from "../src/collections/state";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
+import { pendingOperation, testCoreRuntime } from "./test-core-runtime";
 import { enterLive, focusLive, parsedEnter, openAllInstalledSkills } from "./reader-test-controls";
+
+/** SOURCE_NOT_FOUND exists in Core but is not exported through the public index. */
+class SourceNotFound extends Schema.TaggedError<SourceNotFound>()("SOURCE_NOT_FOUND", {
+  message: Schema.String,
+}) {}
+
 const result = <T,>(value: T): OperationResult<T> => ({
   value,
   diagnostics: [],
@@ -91,17 +94,22 @@ test("Collection discovery retry and Back preserve the target and checked draft"
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(membershipProjection(), {
-          discoverSkills: async (_environment, { source }) => {
-            if (++attempts <= 2)
-              throw new SkctlError("SOURCE_NOT_FOUND", "Temporarily unavailable");
-            return result({
-              source,
-              kind: "local",
-              candidates:
-                attempts < 5 ? [{ name: "new", path: "new", description: "New Skill" }] : [],
-            });
-          },
+          discoverSkills: ({ source }) =>
+            Effect.suspend(() => {
+              attempts++;
+              if (attempts <= 2)
+                return Effect.fail(new SourceNotFound({ message: "Temporarily unavailable" }));
+              return Effect.succeed(
+                result({
+                  source,
+                  kind: "local",
+                  candidates:
+                    attempts < 5 ? [{ name: "new", path: "new", description: "New Skill" }] : [],
+                }),
+              );
+            }),
         })}
         exit={() => {}}
       />
@@ -179,15 +187,28 @@ test.each([false, true])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(membershipProjection(), {
-            discoverSkills: async (_environment, _request, options) => {
-              started = true;
-              options?.signal?.addEventListener("abort", () => {
-                aborted = true;
-              });
-              if (!pending) throw new SkctlError("SOURCE_NOT_FOUND", "Unavailable");
-              return discovery.promise;
-            },
+            discoverSkills: () =>
+              Effect.suspend(() => {
+                started = true;
+                if (!pending) return Effect.fail(new SourceNotFound({ message: "Unavailable" }));
+                // The wait is the provider's interruptible region where
+                // cancellation lands. Once it does, the release of the pending
+                // work is the provider's uninterruptible cleanup: it finishes
+                // before the fiber reports the interruption, exactly like the
+                // real discovery lane, whose finalizers run uninterruptibly.
+                return Effect.callback<Awaited<typeof discovery.promise>>((resume, signal) => {
+                  signal.addEventListener("abort", () => {
+                    aborted = true;
+                  });
+                  void discovery.promise.then((value) => resume(Effect.succeed(value)));
+                }).pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.promise(() => discovery.promise.then(() => undefined)),
+                  ),
+                );
+              }),
           })}
           exit={() => {}}
         />
@@ -224,22 +245,23 @@ test("Collection addition keeps its draft and explains a blocked Core preview", 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(membershipProjection(), {
-          previewMembershipBatch: async (_environment, request) =>
-            result({
-              kind: "membership-batch",
-              collection: request.collection,
-              decision: { kind: "direct", owner: collectionOwner },
-              additions: request.additions,
-              removals: [],
-              affected: [],
-              blockers: [{ reason: "incomplete" }],
-              effectful: false,
-              allowed: false,
-            }),
-          editMembers: async () => {
-            throw new Error("Blocked preview must not execute");
-          },
+          previewMembershipBatch: (request) =>
+            Effect.succeed(
+              result({
+                kind: "membership-batch",
+                collection: request.collection,
+                decision: { kind: "direct", owner: collectionOwner },
+                additions: request.additions,
+                removals: [],
+                affected: [],
+                blockers: [{ reason: "incomplete" }],
+                effectful: false,
+                allowed: false,
+              }),
+            ),
+          editMembers: () => Effect.die(new Error("Blocked preview must not execute")),
         })}
         exit={() => {}}
       />
@@ -285,7 +307,7 @@ test.each(["team", "team/" + "长目录/".repeat(20)])(
       },
     };
     const setup = await testRender(
-      () => <App core={directSourceCore(workspace)} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(workspace)} exit={() => {}} />,
       { width: 43, height: 13 },
     );
     try {
@@ -315,7 +337,9 @@ test.each(["team", "team/" + "长目录/".repeat(20)])(
 
 test("Collection acquisition inherits its owner; Back preserves selection and Cancel ends the task", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(membershipProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(membershipProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -371,66 +395,72 @@ test("Space batch Add preserves slash-containing Source IDs and publishes select
   let loads = 0;
   const projection = membershipProjection();
   const base = directSourceCore(projection);
+  const workspaceRefresh = pendingOperation<"getWorkspace">();
   const core = {
     ...base,
-    getWorkspace: async () => {
-      refreshes++;
-      return result(projection);
-    },
-    loadInstalledSkill: async () => {
-      loads++;
-      return {
-        address: { source: "team/main", path: "guide" },
-        name: "guide",
-        description: "Guide",
-        rawText: "# Guide",
-        markdownText: "# Guide",
-      };
-    },
-    previewMembershipBatch: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: {
-        readonly level: "global" | "project" | "local";
-        readonly collection: string;
-        readonly additions: readonly {
-          readonly name: string;
-          readonly address: {
-            readonly source: string;
-            readonly path: string;
-          };
-        }[];
-        readonly removals: readonly {
-          readonly name: string;
-          readonly expectedAddress: {
-            readonly source: string;
-            readonly path: string;
-          };
-        }[];
-      },
-    ) => {
-      previews.push(request);
-      const impact: MembershipBatchImpact = {
-        kind: "membership-batch",
-        collection: request.collection,
-        decision: { kind: "direct", owner: collectionOwner },
-        additions: request.additions,
-        removals: request.removals,
-        affected: [],
-        blockers: [],
-        effectful: true,
-        allowed: true,
-      };
-      return result(impact);
-    },
-    editMembers: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.editMembers>[1],
-    ) => {
-      changes.push(request);
-      return result({ level: "project" as const, file: "skctl.jsonc", changed: true });
-    },
+    getWorkspace: () =>
+      Effect.suspend(() => {
+        refreshes++;
+        // The publish-triggered refresh is a real, controllable pending Core
+        // operation: while it is in flight the execute chain cannot settle, so
+        // the chooser keeps its checked draft exactly as it would for a user
+        // watching a slow refresh.
+        if (refreshes === 2) return workspaceRefresh.effect;
+        return Effect.succeed(result(projection));
+      }),
+    loadInstalledSkill: () =>
+      Effect.suspend(() => {
+        loads++;
+        return Effect.succeed({
+          address: { source: "team/main", path: "guide" },
+          name: "guide",
+          description: "Guide",
+          rawText: "# Guide",
+          markdownText: "# Guide",
+        });
+      }),
+    previewMembershipBatch: (request: {
+      readonly level: "global" | "project" | "local";
+      readonly collection: string;
+      readonly additions: readonly {
+        readonly name: string;
+        readonly address: {
+          readonly source: string;
+          readonly path: string;
+        };
+      }[];
+      readonly removals: readonly {
+        readonly name: string;
+        readonly expectedAddress: {
+          readonly source: string;
+          readonly path: string;
+        };
+      }[];
+    }) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        const impact: MembershipBatchImpact = {
+          kind: "membership-batch",
+          collection: request.collection,
+          decision: { kind: "direct", owner: collectionOwner },
+          additions: request.additions,
+          removals: request.removals,
+          affected: [],
+          blockers: [],
+          effectful: true,
+          allowed: true,
+        };
+        return Effect.succeed(result(impact));
+      }),
+    editMembers: (request: Parameters<typeof base.editMembers>[0]) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.succeed(
+          result({ level: "project" as const, file: "skctl.jsonc", changed: true }),
+        );
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -520,6 +550,11 @@ test("Space batch Add preserves slash-containing Source IDs and publishes select
     expect(previews).toHaveLength(1);
     expect(changes).toHaveLength(1);
     expect(setup.captureCharFrame()).toContain("2 selected");
+    workspaceRefresh.calls[0]!.resolve(result(projection));
+    await setup.waitFor(() => !setup.renderer.root.findDescendantById("installed-skill-choice"));
+    expect(setup.renderer.currentFocusedRenderable?.id).toBe("collection-relationships");
+    expect(previews).toHaveLength(1);
+    expect(changes).toHaveLength(1);
   } finally {
     setup.renderer.destroy();
   }
@@ -569,16 +604,20 @@ test("repository-derived Add Membership creates its fixed ID then opens an owned
   const base = directSourceCore(repository);
   const core = {
     ...base,
-    getWorkspace: async () => result(++refreshes === 1 ? repository : created),
-    createCollection: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.createCollection>[1],
-    ) => {
-      changes.push(request);
-      return result({ level: "project" as const, file: "skctl.jsonc", changed: true });
-    },
+    getWorkspace: () =>
+      Effect.suspend(() => {
+        refreshes++;
+        return Effect.succeed(result(refreshes === 1 ? repository : created));
+      }),
+    createCollection: (request: Parameters<typeof base.createCollection>[0]) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.succeed(
+          result({ level: "project" as const, file: "skctl.jsonc", changed: true }),
+        );
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -643,19 +682,18 @@ test("Workspace Collection create selects a level, blocks duplicate submit, and 
   const base = directSourceCore(projection);
   const core = {
     ...base,
-    getWorkspace: async () => {
-      refreshes++;
-      return result(created);
-    },
-    createCollection: (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.createCollection>[1],
-    ) => {
-      changes.push(request);
-      return writing.promise;
-    },
+    getWorkspace: () =>
+      Effect.suspend(() => {
+        refreshes++;
+        return Effect.succeed(result(created));
+      }),
+    createCollection: (request: Parameters<typeof base.createCollection>[0]) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.promise(() => writing.promise);
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });

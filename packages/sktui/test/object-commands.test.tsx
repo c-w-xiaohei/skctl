@@ -70,6 +70,10 @@ test("Actions groups real commands and distinguishes their object, scope, and op
   );
   try {
     await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "palette-choices");
+    // Row text carries measured width columns: the palette assigns them once its
+    // first painted frame exists, so the width-dependent read belongs after one
+    // pumped frame, same as the detail reads below.
+    await setup.renderOnce();
     const choices = setup.renderer.currentFocusedRenderable as SelectRenderable;
     expect(choices.options.map((option) => option.value.id)).toEqual([
       "current",

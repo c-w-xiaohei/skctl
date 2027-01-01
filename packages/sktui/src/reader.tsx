@@ -61,7 +61,9 @@ const readerViews = [
 
 function NativeMarkdown(props: { readonly content: () => string }) {
   const tokens = useTheme();
-  const syntaxStyle = SyntaxStyle.create();
+  const renderer = useRenderer();
+  // The style must belong to the same scene as the Markdown rendering it.
+  const syntaxStyle = SyntaxStyle.create(renderer.nativeScene);
   const content = createMemo(() => props.content().replace(/^(?:\s*<!--[\s\S]*?-->\s*)+/, ""));
   createEffect(() => {
     syntaxStyle.registerStyle("default", { fg: tokens().colors.foreground });

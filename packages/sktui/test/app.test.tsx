@@ -3,11 +3,14 @@ import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
 import {
-  SkctlError,
+  InvalidArgument,
+  ProviderUnavailable,
+  WriteFailed,
   type CollectionView,
   type WorkspaceView,
   type MembershipBatchImpact,
 } from "@skctl/core";
+import type { TuiCore } from "../src/session";
 import { directOwner, directSourceCore, workspaceProjection } from "./direct-source.fixture";
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -296,15 +299,19 @@ test("RENDER cancelled Import preview settles before opening a fresh Collection 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={{
           ...base,
-          previewImport: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            requests.push(request);
-            return previewA.promise.then((value) => {
-              consumedA++;
-              return value;
-            });
-          },
+          previewImport: (request) =>
+            Effect.suspend(() => {
+              requests.push(request);
+              return Effect.promise(() =>
+                previewA.promise.then((value) => {
+                  consumedA++;
+                  return value;
+                }),
+              );
+            }),
         }}
         exit={() => {}}
       />
@@ -382,20 +389,21 @@ test("RENDER cancelled Membership preview settles before a fresh draft is opened
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={{
           ...base,
-          previewMembershipBatch: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => {
-            requests.push(request);
-            return requests.length === 1
-              ? previewA.promise.then((value) => {
-                  consumedA++;
-                  return value;
-                })
-              : previewB.promise;
-          },
+          previewMembershipBatch: (request) =>
+            Effect.suspend(() => {
+              requests.push(request);
+              return Effect.promise(() =>
+                requests.length === 1
+                  ? previewA.promise.then((value) => {
+                      consumedA++;
+                      return value;
+                    })
+                  : previewB.promise,
+              );
+            }),
         }}
         exit={() => {}}
       />
@@ -484,16 +492,18 @@ test("RENDER cancelled Membership draft ignores a late preview without changing 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={{
           ...base,
-          previewMembershipBatch: async () => preview.promise,
-          editMembers: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            changes.push(request);
-            return {
-              value: { level: "project" as const, file: "skctl.jsonc", changed: true },
-              diagnostics: [],
-            };
-          },
+          previewMembershipBatch: () => Effect.promise(() => preview.promise),
+          editMembers: (request) =>
+            Effect.suspend(() => {
+              changes.push(request);
+              return Effect.succeed({
+                value: { level: "project" as const, file: "skctl.jsonc", changed: true },
+                diagnostics: [],
+              });
+            }),
         }}
         exit={() => {}}
       />
@@ -561,23 +571,24 @@ test("RENDER cancelled Membership removal settles before a fresh removal and nev
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={{
           ...base,
-          previewMembershipBatch: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => {
-            requests.push(request);
-            return requests.length === 1
-              ? previewA.promise.then((value) => {
-                  consumedA++;
-                  return value;
-                })
-              : previewB.promise.then((value) => {
-                  consumedB++;
-                  return value;
-                });
-          },
+          previewMembershipBatch: (request) =>
+            Effect.suspend(() => {
+              requests.push(request);
+              return Effect.promise(() =>
+                requests.length === 1
+                  ? previewA.promise.then((value) => {
+                      consumedA++;
+                      return value;
+                    })
+                  : previewB.promise.then((value) => {
+                      consumedB++;
+                      return value;
+                    }),
+              );
+            }),
         }}
         exit={() => {}}
       />
@@ -737,23 +748,24 @@ test("RENDER stale Collection removal preview completion cannot replace a newer 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={{
           ...base,
-          previewCollectionRemoval: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => {
-            requests.push(request);
-            return requests.length === 1
-              ? previewA.promise.then((value) => {
-                  consumedA++;
-                  return value;
-                })
-              : previewB.promise.then((value) => {
-                  consumedB++;
-                  return value;
-                });
-          },
+          previewCollectionRemoval: (request) =>
+            Effect.suspend(() => {
+              requests.push(request);
+              return Effect.promise(() =>
+                requests.length === 1
+                  ? previewA.promise.then((value) => {
+                      consumedA++;
+                      return value;
+                    })
+                  : previewB.promise.then((value) => {
+                      consumedB++;
+                      return value;
+                    }),
+              );
+            }),
         }}
         exit={() => {}}
       />
@@ -848,7 +860,9 @@ async function openSourceRemoval(setup: Awaited<ReturnType<typeof testRender>>) 
 }
 test("RENDER keyboard Sources browser selects a contributed Source then exposes its named Config Source command", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     {
       width: 120,
       height: 40,
@@ -894,17 +908,19 @@ test("RENDER zero-owned Source exposes its named Installed Skills command and re
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection({ includeDirect: false }), {
-          loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            loads++;
-            return {
-              address: request.address,
-              name: request.address.path,
-              description: "",
-              rawText: "",
-              markdownText: "",
-            };
-          },
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              loads++;
+              return Effect.succeed({
+                address: request.address,
+                name: request.address.path,
+                description: "",
+                rawText: "",
+                markdownText: "",
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -953,27 +969,30 @@ test("RENDER Add Skills selects observed eligible roots, disables installed root
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          discoverSkills: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-            value: {
-              source: request.source,
-              kind: "github",
-              exactRevision: "reviewed",
-              candidates: [
-                {
-                  path: "installed",
-                  name: "installed",
-                  description: "Already here",
-                },
-                { path: "new", name: "new", description: "Install me" },
-              ],
-            },
-            diagnostics: [],
-          }),
-          installSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            calls.push(request);
-            return { value: [], diagnostics: [] };
-          },
+          discoverSkills: (request) =>
+            Effect.succeed({
+              value: {
+                source: request.source,
+                kind: "github",
+                exactRevision: "reviewed",
+                candidates: [
+                  {
+                    path: "installed",
+                    name: "installed",
+                    description: "Already here",
+                  },
+                  { path: "new", name: "new", description: "Install me" },
+                ],
+              },
+              diagnostics: [],
+            }),
+          installSkills: (request) =>
+            Effect.suspend(() => {
+              calls.push(request);
+              return Effect.succeed({ value: [], diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -1000,25 +1019,37 @@ test("RENDER Add Skills selects observed eligible roots, disables installed root
   }
 });
 test("RENDER Source observation Cancel waits for an abort-ignoring provider and never publishes selection", async () => {
-  let resolveDiscovery:
-    | ((value: {
-        readonly value: {
-          readonly source: string;
-          readonly kind: "github";
-          readonly exactRevision: string;
-          readonly candidates: [];
-        };
-        readonly diagnostics: [];
-      }) => void)
-    | undefined;
+  const pending = deferred<Effect.Success<ReturnType<TuiCore["discoverSkills"]>>>();
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
           discoverSkills: () =>
-            new Promise((resolve) => {
-              resolveDiscovery = resolve;
-            }),
+            // Abort-ignoring provider: interruption is unrecoverable inside
+            // interruptible regions, so the conversion sits behind an
+            // uninterruptible boundary. The interruptible wait is where the
+            // cancellation lands, and the answer continues in the
+            // uninterruptible remainder until the pending release arrives;
+            // the interruption already requested dominates the late success
+            // exactly as the runtime's own redelivery would.
+            Effect.uninterruptible(
+              Effect.interruptible(
+                Effect.callback<Effect.Success<ReturnType<TuiCore["discoverSkills"]>>>((resume) => {
+                  void pending.promise.then((value) => resume(Effect.succeed(value)));
+                }),
+              ).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterrupts(cause)
+                    ? Effect.callback<Effect.Success<ReturnType<TuiCore["discoverSkills"]>>>(
+                        (resume) => {
+                          void pending.promise.then((value) => resume(Effect.succeed(value)));
+                        },
+                      ).pipe(Effect.flatMap(() => Effect.interrupt))
+                    : Effect.failCause(cause),
+                ),
+              ),
+            ),
         })}
         exit={() => {}}
       />
@@ -1034,7 +1065,7 @@ test("RENDER Source observation Cancel waits for an abort-ignoring provider and 
     setup.mockInput.pressKey("p", { ctrl: true });
     await setup.waitForFrame((frame) => frame.includes("Stopping."));
     expect(!!setup.renderer.root.findDescendantById("palette-choices")).toBe(false);
-    resolveDiscovery!({
+    pending.resolve({
       value: {
         source: "team-main",
         kind: "github",
@@ -1057,29 +1088,41 @@ test("RENDER Source observation Cancel waits for an abort-ignoring provider and 
 });
 test("RENDER retry observation Cancel retains cancellation ownership until its late result settles", async () => {
   let attempts = 0;
-  let resolveRetry:
-    | ((value: {
-        readonly value: {
-          readonly source: string;
-          readonly kind: "github";
-          readonly exactRevision: string;
-          readonly candidates: [];
-        };
-        readonly diagnostics: [];
-      }) => void)
-    | undefined;
+  const pending = deferred<Effect.Success<ReturnType<TuiCore["discoverSkills"]>>>();
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          discoverSkills: () => {
-            attempts++;
-            if (attempts === 1)
-              return Promise.reject(new SkctlError("PROVIDER_UNAVAILABLE", "offline"));
-            return new Promise((resolve) => {
-              resolveRetry = resolve;
-            });
-          },
+          discoverSkills: () =>
+            Effect.suspend(() => {
+              attempts++;
+              if (attempts === 1)
+                return Effect.fail(new ProviderUnavailable({ message: "offline" }));
+              // Same abort-ignoring provider shape as the initial-observation
+              // cancel test: the interruptible wait receives the cancellation,
+              // and the uninterruptible remainder waits for the pending release
+              // before the interruption dominates the late success.
+              return Effect.uninterruptible(
+                Effect.interruptible(
+                  Effect.callback<Effect.Success<ReturnType<TuiCore["discoverSkills"]>>>(
+                    (resume) => {
+                      void pending.promise.then((value) => resume(Effect.succeed(value)));
+                    },
+                  ),
+                ).pipe(
+                  Effect.catchCause((cause) =>
+                    Cause.hasInterrupts(cause)
+                      ? Effect.callback<Effect.Success<ReturnType<TuiCore["discoverSkills"]>>>(
+                          (resume) => {
+                            void pending.promise.then((value) => resume(Effect.succeed(value)));
+                          },
+                        ).pipe(Effect.flatMap(() => Effect.interrupt))
+                      : Effect.failCause(cause),
+                  ),
+                ),
+              );
+            }),
         })}
         exit={() => {}}
       />
@@ -1099,7 +1142,7 @@ test("RENDER retry observation Cancel retains cancellation ownership until its l
     setup.mockInput.pressKey("p", { ctrl: true });
     await setup.waitForFrame((frame) => frame.includes("Stopping."));
     expect(!!setup.renderer.root.findDescendantById("palette-choices")).toBe(false);
-    resolveRetry!({
+    pending.resolve({
       value: {
         source: "team-main",
         kind: "github",
@@ -1126,25 +1169,30 @@ test("RENDER Config observation Retry repeats observe and preview without checki
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(remoteConfigProjection(), {
-          observeConfigSource: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            calls.push(["observe", request]);
-            if (++observes === 1) throw new SkctlError("PROVIDER_UNAVAILABLE", "offline");
-            const observation = configObservation("retry-commit");
-            return { ...observation, value: { ...observation.value, id: request.id } };
-          },
-          previewConfigAdoption: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => {
-            calls.push(["preview", request]);
-            const impact = configImpact(request.exactRevision);
-            return { ...impact, value: { ...impact.value, id: request.id } };
-          },
-          checkUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            calls.push(["check-update", request]);
-            throw new Error("Config retry must not check Source updates");
-          },
+          observeConfigSource: (request) =>
+            Effect.suspend(() => {
+              calls.push(["observe", request]);
+              if (++observes === 1)
+                return Effect.fail(new ProviderUnavailable({ message: "offline" }));
+              const observation = configObservation("retry-commit");
+              return Effect.succeed({
+                ...observation,
+                value: { ...observation.value, id: request.id },
+              });
+            }),
+          previewConfigAdoption: (request) =>
+            Effect.suspend(() => {
+              calls.push(["preview", request]);
+              const impact = configImpact(request.exactRevision);
+              return Effect.succeed({ ...impact, value: { ...impact.value, id: request.id } });
+            }),
+          checkUpdate: (request) =>
+            Effect.suspend(() => {
+              calls.push(["check-update", request]);
+              return Effect.die(new Error("Config retry must not check Source updates"));
+            }),
         })}
         exit={() => {}}
       />
@@ -1186,15 +1234,21 @@ test("RENDER cancelled Config preview settles before a fresh observation without
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(remoteConfigProjection(), {
-          observeConfigSource: () => {
-            observes++;
-            return observes === 1
-              ? Promise.resolve(configObservation("preview-a"))
-              : observationB.promise;
-          },
+          observeConfigSource: () =>
+            Effect.suspend(() => {
+              observes++;
+              return observes === 1
+                ? Effect.succeed(configObservation("preview-a"))
+                : Effect.promise(() => observationB.promise);
+            }),
           previewConfigAdoption: () =>
-            ++previews === 1 ? previewA.promise : Promise.resolve(configImpact("preview-b")),
+            Effect.suspend(() =>
+              ++previews === 1
+                ? Effect.promise(() => previewA.promise)
+                : Effect.succeed(configImpact("preview-b")),
+            ),
         })}
         exit={() => {}}
       />
@@ -1238,22 +1292,27 @@ test("RENDER cancelled Config retry settles before a fresh observation without p
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(remoteConfigProjection(), {
-          observeConfigSource: () => {
-            observes++;
-            if (observes === 1)
-              return Promise.reject(new SkctlError("PROVIDER_UNAVAILABLE", "offline"));
-            if (observes === 2) return Promise.resolve(configObservation("retry-observation"));
-            return observationB.promise;
-          },
+          observeConfigSource: () =>
+            Effect.suspend(() => {
+              observes++;
+              if (observes === 1)
+                return Effect.fail(new ProviderUnavailable({ message: "offline" }));
+              if (observes === 2) return Effect.succeed(configObservation("retry-observation"));
+              return Effect.promise(() => observationB.promise);
+            }),
           previewConfigAdoption: () =>
-            ++previews === 1
-              ? retryPreview.promise
-              : Promise.resolve(configImpact("current-retry")),
-          adoptConfigSource: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            adopts.push(request);
-            return { value: undefined, diagnostics: [] };
-          },
+            Effect.suspend(() =>
+              ++previews === 1
+                ? Effect.promise(() => retryPreview.promise)
+                : Effect.succeed(configImpact("current-retry")),
+            ),
+          adoptConfigSource: (request) =>
+            Effect.suspend(() => {
+              adopts.push(request);
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -1316,7 +1375,9 @@ test("RENDER cancelled Config retry settles before a fresh observation without p
 });
 test("RENDER Source browser pointer opens direct and contributed rows exactly once", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -1353,14 +1414,16 @@ test("RENDER Project Source browser initializes its visual first row before cont
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          discoverSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            calls.push(request);
-            return {
-              value: { source: request.source, kind: "github", candidates: [] },
-              diagnostics: [],
-            };
-          },
+          discoverSkills: (request) =>
+            Effect.suspend(() => {
+              calls.push(request);
+              return Effect.succeed({
+                value: { source: request.source, kind: "github", candidates: [] },
+                diagnostics: [],
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -1381,23 +1444,26 @@ test("RENDER Project contributed Source installs selected observed roots at its 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          discoverSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            calls.push(["discover", request]);
-            return {
-              value: {
-                source: request.source,
-                kind: "github",
-                exactRevision: "contributed-install",
-                candidates: [{ path: "review", name: "review", description: "Review" }],
-              },
-              diagnostics: [],
-            };
-          },
-          installSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            calls.push(["install", request]);
-            return { value: [], diagnostics: [] };
-          },
+          discoverSkills: (request) =>
+            Effect.suspend(() => {
+              calls.push(["discover", request]);
+              return Effect.succeed({
+                value: {
+                  source: request.source,
+                  kind: "github",
+                  exactRevision: "contributed-install",
+                  candidates: [{ path: "review", name: "review", description: "Review" }],
+                },
+                diagnostics: [],
+              });
+            }),
+          installSkills: (request) =>
+            Effect.suspend(() => {
+              calls.push(["install", request]);
+              return Effect.succeed({ value: [], diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -1453,33 +1519,39 @@ test.each(["team-main", "team-config/lark"])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection, {
-            getUpdateBaseline: async () => ({ value: "reviewed-baseline", diagnostics: [] }),
-            checkUpdate: async (_environment: import("@skctl/core").CoreOptions, request) => {
-              return {
-                value: {
-                  source: request.source,
-                  kind: "github",
-                  exactRevision: "d".repeat(40),
-                  baseline: "reviewed-baseline",
-                  changed: [{ path: "changed", name: "changed", description: "Changed" }],
-                  added: [{ path: "new", name: "new", description: "New" }],
-                  removed: [{ path: "old", name: "old", description: "Removed" }],
-                  unchanged: [{ path: "same", name: "same", description: "Unchanged" }],
-                },
-                diagnostics: [],
-              };
-            },
-            updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-              calls.push(request);
-              return { value: undefined, diagnostics: [] };
-            },
-            installSkills: async () => {
-              throw new Error("Updates must not install new roots");
-            },
-            uninstallSkills: async () => {
-              throw new Error("Updates must not uninstall removed roots");
-            },
+            getUpdateBaseline: () =>
+              Effect.succeed({ value: "reviewed-baseline", diagnostics: [] }),
+            checkUpdate: (request) =>
+              Effect.suspend(() => {
+                return Effect.succeed({
+                  value: {
+                    source: request.source,
+                    kind: "github",
+                    exactRevision: "d".repeat(40),
+                    baseline: "reviewed-baseline",
+                    changed: [{ path: "changed", name: "changed", description: "Changed" }],
+                    added: [{ path: "new", name: "new", description: "New" }],
+                    removed: [{ path: "old", name: "old", description: "Removed" }],
+                    unchanged: [{ path: "same", name: "same", description: "Unchanged" }],
+                  },
+                  diagnostics: [],
+                });
+              }),
+            updateSkills: (request) =>
+              Effect.suspend(() => {
+                calls.push(request);
+                return Effect.succeed({ value: undefined, diagnostics: [] });
+              }),
+            installSkills: () =>
+              Effect.suspend(() => {
+                return Effect.die(new Error("Updates must not install new roots"));
+              }),
+            uninstallSkills: () =>
+              Effect.suspend(() => {
+                return Effect.die(new Error("Updates must not uninstall removed roots"));
+              }),
           })}
           exit={() => {}}
         />
@@ -1549,7 +1621,7 @@ test("RENDER contributed Source filters unhealthy Installed Skills and restores 
     ],
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -1582,12 +1654,12 @@ test("RENDER Escape aborts a pending Add Skills observation before it opens a se
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          discoverSkills: (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-            new Promise((_, reject) =>
-              options?.signal?.addEventListener("abort", () => {
+          discoverSkills: () =>
+            Effect.onInterrupt(Effect.never, () =>
+              Effect.sync(() => {
                 aborts++;
-                reject(new SkctlError("CANCELLED", "cancelled"));
               }),
             ),
         })}
@@ -1608,7 +1680,9 @@ test("RENDER Escape aborts a pending Add Skills observation before it opens a se
 });
 test("RENDER Open Config and Open Config Source route to their exact selected owner rows", async () => {
   const direct = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     {
       width: 120,
       height: 40,
@@ -1632,7 +1706,9 @@ test("RENDER Open Config and Open Config Source route to their exact selected ow
     direct.renderer.destroy();
   }
   const contributed = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     {
       width: 120,
       height: 40,
@@ -1658,29 +1734,31 @@ test("RENDER blocked impact repair select opens the exact Rebind repair form", a
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          previewSourceRemoval: async () => ({
-            value: {
-              kind: "source-removal",
-              source: "team-main",
-              owner: directOwner,
-              installed: [{ source: "team-main", path: "review" }],
-              repairs: [
-                {
-                  address: { source: "team-main", path: "review" },
-                  actions: ["rebind", "uninstall"],
-                },
-              ],
-              blockers: [
-                {
-                  reason: "installed",
-                  address: { source: "team-main", path: "review" },
-                },
-              ],
-              allowed: false,
-            },
-            diagnostics: [],
-          }),
+          previewSourceRemoval: () =>
+            Effect.succeed({
+              value: {
+                kind: "source-removal",
+                source: "team-main",
+                owner: directOwner,
+                installed: [{ source: "team-main", path: "review" }],
+                repairs: [
+                  {
+                    address: { source: "team-main", path: "review" },
+                    actions: ["rebind", "uninstall"],
+                  },
+                ],
+                blockers: [
+                  {
+                    reason: "installed",
+                    address: { source: "team-main", path: "review" },
+                  },
+                ],
+                allowed: false,
+              },
+              diagnostics: [],
+            }),
         })}
         exit={() => {}}
       />
@@ -1709,34 +1787,38 @@ test("RENDER source-removal uninstall repair executes then restores the same par
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(repairProjection(), {
-          previewSourceRemoval: async () => ({
-            value: blockedSourceRemoval(),
-            diagnostics: [],
-          }),
-          previewUninstall: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            previews++;
-            return {
-              value: {
-                kind: "uninstall" as const,
-                installed: request.paths.map((path) => ({
-                  source: request.source,
-                  path,
-                })),
-                directMemberships: [],
-                disappearingSelectors: [],
-                retainedSelectors: [],
-                blockers: [],
-                allowed: true,
-              },
+          previewSourceRemoval: () =>
+            Effect.succeed({
+              value: blockedSourceRemoval(),
               diagnostics: [],
-            };
-          },
-          uninstallSkills: async () => {
-            uninstalls++;
-            return { value: undefined, diagnostics: [] };
-          },
-          getWorkspace: async () => ({ value: repairProjection(), diagnostics: [] }),
+            }),
+          previewUninstall: (request) =>
+            Effect.suspend(() => {
+              previews++;
+              return Effect.succeed({
+                value: {
+                  kind: "uninstall" as const,
+                  installed: request.paths.map((path) => ({
+                    source: request.source,
+                    path,
+                  })),
+                  directMemberships: [],
+                  disappearingSelectors: [],
+                  retainedSelectors: [],
+                  blockers: [],
+                  allowed: true,
+                },
+                diagnostics: [],
+              });
+            }),
+          uninstallSkills: () =>
+            Effect.suspend(() => {
+              uninstalls++;
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
+          getWorkspace: () => Effect.succeed({ value: repairProjection(), diagnostics: [] }),
         })}
         exit={() => {}}
       />
@@ -1762,36 +1844,46 @@ test("RENDER source-removal uninstall repair executes then restores the same par
 });
 test("RENDER dismissed repair preview ignores an abort-ignoring success and closes its exact session", async () => {
   let aborts = 0;
-  let resolvePreview:
-    | ((value: {
-        readonly value: {
-          readonly kind: "uninstall";
-          readonly installed: readonly {
-            readonly source: string;
-            readonly path: string;
-          }[];
-          readonly directMemberships: [];
-          readonly disappearingSelectors: [];
-          readonly retainedSelectors: [];
-          readonly blockers: [];
-          readonly allowed: true;
-        };
-        readonly diagnostics: [];
-      }) => void)
-    | undefined;
+  const pending = deferred<Effect.Success<ReturnType<TuiCore["previewUninstall"]>>>();
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(repairProjection(), {
-          previewSourceRemoval: async () => ({
-            value: blockedSourceRemoval(),
-            diagnostics: [],
-          }),
-          previewUninstall: (_environment: import("@skctl/core").CoreOptions, request, options) =>
-            new Promise((resolve) => {
-              resolvePreview = resolve;
-              options?.signal?.addEventListener("abort", () => aborts++);
+          previewSourceRemoval: () =>
+            Effect.succeed({
+              value: blockedSourceRemoval(),
+              diagnostics: [],
             }),
+          previewUninstall: () =>
+            // Abort-ignoring provider: interruption is unrecoverable inside
+            // interruptible regions, so the conversion sits behind an
+            // uninterruptible boundary. The interruptible wait is where the
+            // cancellation lands — its abort signal counts the cancellation —
+            // and the uninterruptible remainder waits for the pending release,
+            // whose late success the interruption already requested dominates.
+            Effect.uninterruptible(
+              Effect.interruptible(
+                Effect.callback<Effect.Success<ReturnType<TuiCore["previewUninstall"]>>>(
+                  (resume, signal) => {
+                    signal.addEventListener("abort", () => {
+                      aborts++;
+                    });
+                    void pending.promise.then((value) => resume(Effect.succeed(value)));
+                  },
+                ),
+              ).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterrupts(cause)
+                    ? Effect.callback<Effect.Success<ReturnType<TuiCore["previewUninstall"]>>>(
+                        (resume) => {
+                          void pending.promise.then((value) => resume(Effect.succeed(value)));
+                        },
+                      ).pipe(Effect.flatMap(() => Effect.interrupt))
+                    : Effect.failCause(cause),
+                ),
+              ),
+            ),
         })}
         exit={() => {}}
       />
@@ -1804,7 +1896,7 @@ test("RENDER dismissed repair preview ignores an abort-ignoring success and clos
     await setup.waitForFrame((frame) => frame.includes("Reviewing impact"));
     await awaitParsedEscape(setup);
     await setup.waitForFrame((frame) => frame.includes("Cancelling preview"));
-    resolvePreview!({
+    pending.resolve({
       value: {
         kind: "uninstall",
         installed: [{ source: "team-main", path: "review" }],
@@ -1830,32 +1922,36 @@ test("RENDER source-removal rebind repair executes then restores the same parent
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(repairProjection(), {
-          previewSourceRemoval: async () => ({
-            value: blockedSourceRemoval(),
-            diagnostics: [],
-          }),
-          previewRebind: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-            value: {
-              kind: "rebind" as const,
-              address: { source: request.source, path: request.path },
-              owner: request.owner,
-              ownerPath: request.ownerPath ?? request.path,
-              proof: "proven" as const,
-              scope: "captured-workspace" as const,
-              limitation: "External projects are not inspected",
-              baseline: "fixture-baseline",
-              directMemberships: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          rebindSkill: async () => {
-            rebinds++;
-            return { value: undefined, diagnostics: [] };
-          },
-          getWorkspace: async () => ({ value: repairProjection(), diagnostics: [] }),
+          previewSourceRemoval: () =>
+            Effect.succeed({
+              value: blockedSourceRemoval(),
+              diagnostics: [],
+            }),
+          previewRebind: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "rebind" as const,
+                address: { source: request.source, path: request.path },
+                owner: request.owner,
+                ownerPath: request.ownerPath ?? request.path,
+                proof: "proven" as const,
+                scope: "captured-workspace" as const,
+                limitation: "External projects are not inspected",
+                baseline: "fixture-baseline",
+                directMemberships: [],
+                blockers: [],
+                allowed: true,
+              },
+              diagnostics: [],
+            }),
+          rebindSkill: () =>
+            Effect.suspend(() => {
+              rebinds++;
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
+          getWorkspace: () => Effect.succeed({ value: repairProjection(), diagnostics: [] }),
         })}
         exit={() => {}}
       />
@@ -1892,16 +1988,19 @@ test("RENDER failed repair preview returns to its source-removal parent and an e
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(repairProjection(), {
-          previewSourceRemoval: async () => {
-            sourceReviews++;
-            return { value: blockedSourceRemoval(), diagnostics: [] };
-          },
-          previewUninstall: async () => {
-            throw new SkctlError("WRITE_FAILED", "preview failed");
-          },
-          uninstallSkills: async () => ({ value: undefined, diagnostics: [] }),
-          getWorkspace: async () => ({ value: repairProjection(), diagnostics: [] }),
+          previewSourceRemoval: () =>
+            Effect.suspend(() => {
+              sourceReviews++;
+              return Effect.succeed({ value: blockedSourceRemoval(), diagnostics: [] });
+            }),
+          previewUninstall: () =>
+            Effect.suspend(() => {
+              return Effect.fail(new WriteFailed({ message: "preview failed" }));
+            }),
+          uninstallSkills: () => Effect.succeed({ value: undefined, diagnostics: [] }),
+          getWorkspace: () => Effect.succeed({ value: repairProjection(), diagnostics: [] }),
         })}
         exit={() => {}}
       />
@@ -1924,29 +2023,33 @@ test("RENDER failed uninstall repair restores its child review and physical Canc
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(repairProjection(), {
-          previewSourceRemoval: async () => ({
-            value: blockedSourceRemoval(),
-            diagnostics: [],
-          }),
-          previewUninstall: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-            value: {
-              kind: "uninstall" as const,
-              installed: request.paths.map((path) => ({
-                source: request.source,
-                path,
-              })),
-              directMemberships: [],
-              disappearingSelectors: [],
-              retainedSelectors: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          uninstallSkills: async () => {
-            throw new SkctlError("WRITE_FAILED", "repair failed");
-          },
+          previewSourceRemoval: () =>
+            Effect.succeed({
+              value: blockedSourceRemoval(),
+              diagnostics: [],
+            }),
+          previewUninstall: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "uninstall" as const,
+                installed: request.paths.map((path) => ({
+                  source: request.source,
+                  path,
+                })),
+                directMemberships: [],
+                disappearingSelectors: [],
+                retainedSelectors: [],
+                blockers: [],
+                allowed: true,
+              },
+              diagnostics: [],
+            }),
+          uninstallSkills: () =>
+            Effect.suspend(() => {
+              return Effect.fail(new WriteFailed({ message: "repair failed" }));
+            }),
         })}
         exit={() => {}}
       />
@@ -1975,29 +2078,33 @@ test("RENDER empty parent re-review closes after a completed uninstall repair", 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(repairProjection(), {
-          previewSourceRemoval: async () => {
-            sourceReviews++;
-            if (sourceReviews === 1) return { value: blockedSourceRemoval(), diagnostics: [] };
-            throw new SkctlError("WRITE_FAILED", "parent unavailable");
-          },
-          previewUninstall: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-            value: {
-              kind: "uninstall" as const,
-              installed: request.paths.map((path) => ({
-                source: request.source,
-                path,
-              })),
-              directMemberships: [],
-              disappearingSelectors: [],
-              retainedSelectors: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          uninstallSkills: async () => ({ value: undefined, diagnostics: [] }),
-          getWorkspace: async () => ({ value: repairProjection(), diagnostics: [] }),
+          previewSourceRemoval: () =>
+            Effect.suspend(() => {
+              sourceReviews++;
+              if (sourceReviews === 1)
+                return Effect.succeed({ value: blockedSourceRemoval(), diagnostics: [] });
+              return Effect.fail(new WriteFailed({ message: "parent unavailable" }));
+            }),
+          previewUninstall: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "uninstall" as const,
+                installed: request.paths.map((path) => ({
+                  source: request.source,
+                  path,
+                })),
+                directMemberships: [],
+                disappearingSelectors: [],
+                retainedSelectors: [],
+                blockers: [],
+                allowed: true,
+              },
+              diagnostics: [],
+            }),
+          uninstallSkills: () => Effect.succeed({ value: undefined, diagnostics: [] }),
+          getWorkspace: () => Effect.succeed({ value: repairProjection(), diagnostics: [] }),
         })}
         exit={() => {}}
       />
@@ -2026,35 +2133,39 @@ test("RENDER physical child Cancel waits for parent re-review to settle before r
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(repairProjection(), {
-          previewSourceRemoval: () => {
-            sourceReviews++;
-            if (sourceReviews === 1)
-              return Promise.resolve({
-                value: blockedSourceRemoval(),
-                diagnostics: [],
+          previewSourceRemoval: () =>
+            Effect.suspend(() => {
+              sourceReviews++;
+              if (sourceReviews === 1)
+                return Effect.succeed({
+                  value: blockedSourceRemoval(),
+                  diagnostics: [],
+                });
+              return Effect.callback((resume) => {
+                resolveRereview = () =>
+                  resume(Effect.succeed({ value: blockedSourceRemoval(), diagnostics: [] }));
               });
-            return new Promise((resolve) => {
-              resolveRereview = () => resolve({ value: blockedSourceRemoval(), diagnostics: [] });
-            });
-          },
-          previewUninstall: async (_environment: import("@skctl/core").CoreOptions, request) => ({
-            value: {
-              kind: "uninstall" as const,
-              installed: request.paths.map((path) => ({
-                source: request.source,
-                path,
-              })),
-              directMemberships: [],
-              disappearingSelectors: [],
-              retainedSelectors: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          uninstallSkills: async () => ({ value: undefined, diagnostics: [] }),
-          getWorkspace: async () => ({ value: repairProjection(), diagnostics: [] }),
+            }),
+          previewUninstall: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "uninstall" as const,
+                installed: request.paths.map((path) => ({
+                  source: request.source,
+                  path,
+                })),
+                directMemberships: [],
+                disappearingSelectors: [],
+                retainedSelectors: [],
+                blockers: [],
+                allowed: true,
+              },
+              diagnostics: [],
+            }),
+          uninstallSkills: () => Effect.succeed({ value: undefined, diagnostics: [] }),
+          getWorkspace: () => Effect.succeed({ value: repairProjection(), diagnostics: [] }),
         })}
         exit={() => {}}
       />
@@ -2086,7 +2197,9 @@ test("RENDER physical child Cancel waits for parent re-review to settle before r
 });
 test("RENDER Palette routes its Project destination and omits contributed removal", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(workspaceProjection())} exit={() => {}} />
+    ),
     {
       width: 120,
       height: 40,
@@ -2109,7 +2222,13 @@ test("RENDER Palette routes its Project destination and omits contributed remova
 test("RENDER normal Ctrl+C exits exactly once", async () => {
   let exits = 0;
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => exits++} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(workspaceProjection())}
+        exit={() => exits++}
+      />
+    ),
     {
       width: 120,
       height: 40,
@@ -2127,7 +2246,13 @@ test("RENDER normal Ctrl+C exits exactly once", async () => {
 test("RENDER modal Ctrl+C follows Escape dismissal without exiting", async () => {
   let exits = 0;
   const setup = await testRender(
-    () => <App core={directSourceCore(workspaceProjection())} exit={() => exits++} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(workspaceProjection())}
+        exit={() => exits++}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -2161,16 +2286,18 @@ test("RENDER Escape cancels a pending preview exactly once and late preview succ
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          previewSourceRemoval: (
-            _environment: import("@skctl/core").CoreOptions,
-            _request,
-            options,
-          ) =>
-            new Promise((resolve) => {
-              resolvePreview = resolve;
-              options?.signal?.addEventListener("abort", () => aborts++);
-            }),
+          previewSourceRemoval: () =>
+            Effect.onInterrupt(
+              Effect.callback((resume) => {
+                resolvePreview = (value) => resume(Effect.succeed(value));
+              }),
+              () =>
+                Effect.sync(() => {
+                  aborts++;
+                }),
+            ),
         })}
         exit={() => {}}
       />
@@ -2211,12 +2338,17 @@ test("RENDER collection removal preview failure closes the session and permits r
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={{
           ...baseCore,
-          previewCollectionRemoval: async () => {
-            previews++;
-            throw new Error("preview failed");
-          },
+          previewCollectionRemoval: () =>
+            Effect.suspend(() => {
+              previews++;
+              // Legacy rejections were untyped internal failures; the operation's
+              // own validation failure is the typed approximation that keeps the
+              // same message.
+              return Effect.fail(new InvalidArgument({ message: "preview failed" }));
+            }),
         }}
         exit={() => {}}
       />
@@ -2230,7 +2362,7 @@ test("RENDER collection removal preview failure closes the session and permits r
     await activatePaletteCommand(setup, "remove-collection");
     await setup.waitFor(() => previews === 1);
     await activateControl(setup, "process-error-details");
-    await setup.waitForFrame((frame) => frame.includes("INTERNAL: preview failed"));
+    await setup.waitForFrame((frame) => frame.includes("INVALID_ARGUMENT: preview failed"));
     await activateControl(setup, "diagnostic-log-close");
     expect(setup.captureCharFrame()).not.toContain("Remove Collection");
     setup.mockInput.pressKey("P", { ctrl: true });
@@ -2246,16 +2378,21 @@ test("RENDER allowed removal confirms once, refreshes once, and reselects the ne
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          removeSource: async () => {
-            removes++;
-            return { value: undefined, diagnostics: [] };
-          },
-          getWorkspace: async () => ({
-            value:
-              ++gets === 1 ? workspaceProjection() : workspaceProjection({ includeDirect: false }),
-            diagnostics: [],
-          }),
+          removeSource: () =>
+            Effect.suspend(() => {
+              removes++;
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
+          getWorkspace: () =>
+            Effect.succeed({
+              value:
+                ++gets === 1
+                  ? workspaceProjection()
+                  : workspaceProjection({ includeDirect: false }),
+              diagnostics: [],
+            }),
         })}
         exit={() => {}}
       />
@@ -2286,27 +2423,31 @@ test.each([120, 43])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(workspaceProjection(), {
-            previewSourceRemoval: async () => {
-              previews++;
-              if (previews === 1) throw new SkctlError("WRITE_FAILED", "preview disk full");
-              return {
-                value: {
-                  kind: "source-removal",
-                  source: "team-main",
-                  owner: directOwner,
-                  installed: [],
-                  repairs: [],
-                  blockers: [],
-                  allowed: true,
-                },
-                diagnostics: [],
-              };
-            },
-            removeSource: async () => {
-              removes++;
-              return { value: undefined, diagnostics: [] };
-            },
+            previewSourceRemoval: () =>
+              Effect.suspend(() => {
+                previews++;
+                if (previews === 1)
+                  return Effect.fail(new WriteFailed({ message: "preview disk full" }));
+                return Effect.succeed({
+                  value: {
+                    kind: "source-removal",
+                    source: "team-main",
+                    owner: directOwner,
+                    installed: [],
+                    repairs: [],
+                    blockers: [],
+                    allowed: true,
+                  },
+                  diagnostics: [],
+                });
+              }),
+            removeSource: () =>
+              Effect.suspend(() => {
+                removes++;
+                return Effect.succeed({ value: undefined, diagnostics: [] });
+              }),
           })}
           exit={() => {}}
         />
@@ -2340,22 +2481,25 @@ test("RENDER preview owner mismatch closes the preview, exposes TRANSACTION_CONF
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          previewSourceRemoval: async () => {
-            previews++;
-            return {
-              value: {
-                kind: "source-removal",
-                source: "team-main",
-                owner: previews === 1 ? { ...directOwner, pointer: "/sources/other" } : directOwner,
-                installed: [],
-                repairs: [],
-                blockers: [],
-                allowed: true,
-              },
-              diagnostics: [],
-            };
-          },
+          previewSourceRemoval: () =>
+            Effect.suspend(() => {
+              previews++;
+              return Effect.succeed({
+                value: {
+                  kind: "source-removal",
+                  source: "team-main",
+                  owner:
+                    previews === 1 ? { ...directOwner, pointer: "/sources/other" } : directOwner,
+                  installed: [],
+                  repairs: [],
+                  blockers: [],
+                  allowed: true,
+                },
+                diagnostics: [],
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -2386,20 +2530,21 @@ test("RENDER duplicate confirm while removal is pending is inert until one refre
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          removeSource: async () =>
-            new Promise<{
-              readonly value: undefined;
-              readonly diagnostics: [];
-            }>((resolve) => {
+          removeSource: () =>
+            Effect.callback((resume) => {
               removes++;
-              settleRemove = () => resolve({ value: undefined, diagnostics: [] });
+              settleRemove = () => resume(Effect.succeed({ value: undefined, diagnostics: [] }));
             }),
-          getWorkspace: async () => ({
-            value:
-              ++gets === 1 ? workspaceProjection() : workspaceProjection({ includeDirect: false }),
-            diagnostics: [],
-          }),
+          getWorkspace: () =>
+            Effect.succeed({
+              value:
+                ++gets === 1
+                  ? workspaceProjection()
+                  : workspaceProjection({ includeDirect: false }),
+              diagnostics: [],
+            }),
         })}
         exit={() => {}}
       />
@@ -2431,11 +2576,16 @@ test("RENDER Source removal execution failure restores its review and dismissal 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          removeSource: async () => {
-            removals++;
-            throw new Error("write denied");
-          },
+          removeSource: () =>
+            Effect.suspend(() => {
+              removals++;
+              // Legacy rejections were untyped internal failures; the publish
+              // failure the operation genuinely raises is the typed approximation
+              // that keeps the same message.
+              return Effect.fail(new WriteFailed({ message: "write denied" }));
+            }),
         })}
         exit={() => {}}
       />
@@ -2447,7 +2597,7 @@ test("RENDER Source removal execution failure restores its review and dismissal 
     await openSourceCommand(setup, "remove-source");
     await setup.waitForFrame((frame) => frame.includes("Remove this direct Source declaration?"));
     await activateControl(setup, "source-removal-confirm");
-    await setup.waitForFrame((frame) => frame.includes("INTERNAL: write denied"));
+    await setup.waitForFrame((frame) => frame.includes("WRITE_FAILED: write denied"));
     expect(removals).toBe(1);
     expect(setup.captureCharFrame()).toContain("Remove this direct Source declaration?");
     await awaitParsedEscape(setup);
@@ -2462,22 +2612,25 @@ test("RENDER cancelled Source preview settles without confirmation before reopen
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspaceProjection(), {
-          previewSourceRemoval: async () =>
-            new Promise((resolve) => {
+          previewSourceRemoval: () =>
+            Effect.callback((resume) => {
               resolvePreview = () =>
-                resolve({
-                  value: {
-                    kind: "source-removal",
-                    source: "team-main",
-                    owner: directOwner,
-                    installed: [],
-                    repairs: [],
-                    blockers: [],
-                    allowed: true,
-                  },
-                  diagnostics: [],
-                });
+                resume(
+                  Effect.succeed({
+                    value: {
+                      kind: "source-removal",
+                      source: "team-main",
+                      owner: directOwner,
+                      installed: [],
+                      repairs: [],
+                      blockers: [],
+                      allowed: true,
+                    },
+                    diagnostics: [],
+                  }),
+                );
             }),
         })}
         exit={() => {}}
@@ -2502,3 +2655,5 @@ test("RENDER cancelled Source preview settles without confirmation before reopen
   }
 });
 import { openSettingsCategory } from "./settings-test-controls";
+import { Cause, Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";

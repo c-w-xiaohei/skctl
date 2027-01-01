@@ -10,12 +10,15 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test.each([120, 80, 60])(
   "Skills page keeps its header and content origin when opening details at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height: 30 },
     );
     const geometry = (id: string) => {
@@ -66,7 +69,7 @@ test("long descriptions do not move the Skill action region", async () => {
       { ...second, description: "A long description with wrapping. ".repeat(100) },
     ],
   });
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -94,7 +97,9 @@ test("long descriptions do not move the Skill action region", async () => {
 
 test("short nonwide terminals bound Reader and restore inventory geometry", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 16 },
   );
   try {
@@ -123,7 +128,9 @@ test("short nonwide terminals bound Reader and restore inventory geometry", asyn
 
 test("resizing detail preserves the surface and returns to the same Skill", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 30 },
   );
   try {

@@ -2,12 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 import {
   BoxRenderable,
   CodeRenderable,
-  MarkdownRenderable,
   ScrollBoxRenderable,
   SelectRenderable,
   type BaseRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { App } from "../src/app";
@@ -20,7 +20,9 @@ import {
   openAllInstalledSkills,
   parsedEnter,
   parsedEscape,
+  waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 let setup: Awaited<ReturnType<typeof testRender>> | undefined;
 afterEach(() => {
   setup?.renderer.destroy();
@@ -95,64 +97,24 @@ async function capture(name: string) {
   await setup!.renderOnce();
   await writeFile(join(directory, `${name}.txt`), setup!.captureCharFrame());
 }
-async function waitForBody(text: string) {
-  const nodes = (node: BaseRenderable): BaseRenderable[] => [
-    node,
-    ...node.getChildren().flatMap(nodes),
-  ];
-  try {
-    await setup!.waitFor(() =>
-      nodes(setup!.renderer.root).some(
-        (node) => node instanceof CodeRenderable && node.plainText.includes(text),
-      ),
-    );
-    for (const node of nodes(setup!.renderer.root))
-      if (node instanceof CodeRenderable) await node.highlightingDone;
-    await setup!.renderOnce();
-    expect(setup!.captureCharFrame()).toContain(text);
-  } catch (error) {
-    console.error(
-      "Reader body diagnostic",
-      nodes(setup!.renderer.root)
-        .filter(
-          (node) =>
-            node.id === "reader-scrollbox" ||
-            node instanceof CodeRenderable ||
-            node instanceof MarkdownRenderable,
-        )
-        .map((node) => ({
-          id: node.id,
-          text:
-            node instanceof MarkdownRenderable
-              ? node.content
-              : node instanceof CodeRenderable
-                ? node.plainText
-                : undefined,
-        })),
-      setup!.captureCharFrame(),
-    );
-    throw error;
-  }
-}
 test("Right expands the catalog and Enter reads the selected Skill in a stable Reader", async () => {
   const reads: string[] = [];
   setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection(), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => {
-            reads.push(address.path);
-            return {
-              address,
-              name: address.path,
-              description: "",
-              markdownText: `# ${address.path}\n\nBody: ${address.path}`,
-              rawText: `Body: ${address.path}`,
-            };
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              reads.push(address.path);
+              return Effect.succeed({
+                address,
+                name: address.path,
+                description: "",
+                markdownText: `# ${address.path}\n\nBody: ${address.path}`,
+                rawText: `Body: ${address.path}`,
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -218,7 +180,7 @@ test("Right expands the catalog and Enter reads the selected Skill in a stable R
   );
   expect(setup.renderer.currentFocusedRenderable === tree).toBe(true);
   await parsedEnter(setup);
-  await waitForBody("Body: guide");
+  await waitForReaderBody(setup!, "Body: guide");
   const body = setup.renderer.root.findDescendantById("reader-scrollbox")!;
   expect(body).toBeDefined();
   expect(reads).toEqual(initialReads.includes("guide") ? initialReads : [...initialReads, "guide"]);
@@ -229,14 +191,14 @@ test("Right expands the catalog and Enter reads the selected Skill in a stable R
   await arrow("down");
   expect(reads).toEqual(initialReads.includes("guide") ? initialReads : [...initialReads, "guide"]);
   await parsedEnter(setup);
-  await waitForBody("Body: reference");
+  await waitForReaderBody(setup!, "Body: reference");
   await parsedEscape(setup);
   await setup.waitFor(
     () => setup!.renderer.currentFocusedRenderable?.id === "current-exposure-browser",
   );
   await arrow("up");
   await parsedEnter(setup);
-  await waitForBody("Body: guide");
+  await waitForReaderBody(setup!, "Body: guide");
   const afterSelections = [...reads];
   expect(afterSelections.filter((path) => path === "guide")).toHaveLength(1);
   expect(afterSelections.filter((path) => path === "reference")).toHaveLength(1);
@@ -247,14 +209,14 @@ test("Right expands the catalog and Enter reads the selected Skill in a stable R
     );
     await arrow("down");
     await parsedEnter(setup);
-    await waitForBody("Body: reference");
+    await waitForReaderBody(setup!, "Body: reference");
     await parsedEscape(setup);
     await setup.waitFor(
       () => setup!.renderer.currentFocusedRenderable?.id === "current-exposure-browser",
     );
     await arrow("up");
     await parsedEnter(setup);
-    await waitForBody("Body: guide");
+    await waitForReaderBody(setup!, "Body: guide");
   }
   expect(reads).toEqual(afterSelections);
   expect(peakSelectionListeners).toBeLessThanOrEqual(10);
@@ -279,10 +241,13 @@ test("Right expands the catalog and Enter reads the selected Skill in a stable R
   );
 });
 test("All Skills Collection tree filters descendants and survives popup clearing and responsive hiding", async () => {
-  setup = await testRender(() => <App core={directSourceCore(projection())} exit={() => {}} />, {
-    width: 144,
-    height: 40,
-  });
+  setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection())} exit={() => {}} />,
+    {
+      width: 144,
+      height: 40,
+    },
+  );
   await openAllInstalledSkills(setup);
   await openSkillsCollections(setup);
   await setup.waitFor(() => !!setup!.renderer.root.findDescendantById("collection-filter-tree"));
@@ -351,10 +316,13 @@ test("native Tree scrollbar focus keeps Tree commands and does not select anothe
       ],
     },
   };
-  setup = await testRender(() => <App core={directSourceCore(dense)} exit={() => {}} />, {
-    width: 100,
-    height: 24,
-  });
+  setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(dense)} exit={() => {}} />,
+    {
+      width: 100,
+      height: 24,
+    },
+  );
   await openMainPage(setup, "agent");
   await focusLive(setup, "current-exposure-browser");
   await setup.waitFor(
@@ -365,11 +333,16 @@ test("native Tree scrollbar focus keeps Tree commands and does not select anothe
   const tree = setup.renderer.root.findDescendantById(
     "current-exposure-browser",
   ) as ScrollBoxRenderable;
-  const thumb = tree.verticalScrollBar.slider;
   await setup.renderOnce();
-  await setup.mockMouse.click(thumb.screenX, thumb.screenY);
+  // Since 0.9 the bar is native geometry of the ScrollBox: there is no thumb
+  // renderable, but the track's top rows sit inside the thumb while the tree
+  // rests at scrollTop 0. Pressing there enters the Tree region through the
+  // ScrollBox, the same focus outcome the old thumb target produced.
+  const bar = tree.verticalScrollBar;
+  expect(bar.visible).toBe(true);
+  await setup.mockMouse.click(bar.screenX, bar.screenY);
   await setup.waitForFrame((frame) => frame.includes("Enter preview"));
-  expect(setup.renderer.currentFocusedRenderable === tree.verticalScrollBar).toBe(true);
+  expect(setup.renderer.currentFocusedRenderable === tree).toBe(true);
   expect(setup.captureCharFrame()).toContain("Root task description");
   setup.mockInput.pressArrow("left");
   await setup.flush();
@@ -393,10 +366,13 @@ test("an incomplete projection offers Problems without suggesting an unrelated M
       ],
     },
   };
-  setup = await testRender(() => <App core={directSourceCore(unavailable)} exit={() => {}} />, {
-    width: 100,
-    height: 24,
-  });
+  setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(unavailable)} exit={() => {}} />,
+    {
+      width: 100,
+      height: 24,
+    },
+  );
   await openMainPage(setup, "agent");
   await setup.waitFor(() => !!setup!.renderer.root.findDescendantById("skills-setup-primary"));
   expect(

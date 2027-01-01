@@ -11,23 +11,31 @@ import { testRender } from "@opentui/solid";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  CoreOptions,
-  OperationOptions,
-  OperationResult,
-  UpdateObservation,
-  WorkspaceView,
-  UpdatePreview,
+import {
+  ProviderUnavailable,
+  type OperationResult,
+  type UpdateObservation,
+  type WorkspaceView,
 } from "@skctl/core";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
+
 const revision = "a".repeat(40);
 const address = { source: "team-main", path: "guide" };
-const readyPreview: UpdatePreview = {
+// The hook's static contract is the production function's inferred success shape,
+// whose arrays are mutable; the exported schema type carries ReadonlyArray instead.
+const readyPreview: Extract<
+  Effect.Success<ReturnType<typeof import("@skctl/core").previewUpdate>>["value"],
+  { status: "ready" }
+> = {
   address,
   status: "ready",
+  // Production always carries the adopted revision the comparison started from.
+  installedRevision: "b".repeat(40),
   targetRevision: revision,
   removed: false,
   files: [
@@ -40,19 +48,24 @@ const readyPreview: UpdatePreview = {
 };
 async function mount(
   previewUpdate: typeof import("@skctl/core").previewUpdate,
-  checkUpdate: typeof import("@skctl/core").checkUpdate = async (_environment, { source }) => ({
-    value: {
-      source,
-      kind: "github",
-      exactRevision: revision,
-      baseline: "checked-baseline",
-      changed: [{ path: address.path, name: "Guide", description: "Updated Skill" }],
-      unchanged: [],
-      removed: [],
-      added: [],
-    },
-    diagnostics: [],
-  }),
+  checkUpdate: typeof import("@skctl/core").checkUpdate = ({
+    source,
+  }: {
+    readonly source: string;
+  }) =>
+    Effect.succeed({
+      value: {
+        source,
+        kind: "github" as const,
+        exactRevision: revision,
+        baseline: "checked-baseline",
+        changed: [{ path: address.path, name: "Guide", description: "Updated Skill" }],
+        unchanged: [],
+        removed: [],
+        added: [],
+      },
+      diagnostics: [],
+    }),
   initialStatus = "Updates available",
   options: {
     readonly width?: number;
@@ -88,27 +101,24 @@ async function mount(
   };
   const checks: string[] = [];
   let workspaceReads = 0;
-  const updates: Parameters<typeof import("@skctl/core").updateSkills>[1][] = [];
-  const updateSignals: (AbortSignal | undefined)[] = [];
-  function checked(
-    options: CoreOptions,
-    request: { source: string; observation: "retained" },
-    operation?: OperationOptions,
-  ): Promise<OperationResult<UpdateObservation | undefined>>;
-  function checked(
-    options: CoreOptions,
-    request: { source: string; observation?: "current" },
-    operation?: OperationOptions,
-  ): Promise<OperationResult<UpdateObservation>>;
-  function checked(
-    options: CoreOptions,
-    request: { source: string; observation?: "current" | "retained" },
-    operation?: OperationOptions,
-  ) {
+  const updates: Parameters<typeof import("@skctl/core").updateSkills>[0][] = [];
+  type CheckError = Effect.Error<ReturnType<typeof checkUpdate>>;
+  type CheckServices = Effect.Services<ReturnType<typeof checkUpdate>>;
+  function checked(request: {
+    source: string;
+    observation: "retained";
+  }): Effect.Effect<OperationResult<UpdateObservation | undefined>, CheckError, CheckServices>;
+  function checked(request: {
+    source: string;
+    observation?: "current";
+  }): Effect.Effect<OperationResult<UpdateObservation>, CheckError, CheckServices>;
+  function checked(request: { source: string; observation?: "current" | "retained" }) {
     checks.push(request.source);
-    return request.observation === "retained"
-      ? checkUpdate(options, { source: request.source, observation: "retained" }, operation)
-      : checkUpdate(options, { source: request.source }, operation);
+    // Narrowed literals route to the matching overload exactly like Core's own
+    // callers; the forwarded request preserves the retained/current contract.
+    if (request.observation === "retained")
+      return checkUpdate({ source: request.source, observation: "retained" });
+    return checkUpdate({ source: request.source });
   }
   let setup: Awaited<ReturnType<typeof testRender>> | undefined;
   const dispose = async () => {
@@ -121,27 +131,25 @@ async function mount(
     setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection, {
-            getUpdateBaseline: async () => ({ value: "checked-baseline", diagnostics: [] }),
-            getWorkspace: async () => {
-              workspaceReads++;
-              return { value: projection, diagnostics: [] };
-            },
+            getUpdateBaseline: () => Effect.succeed({ value: "checked-baseline", diagnostics: [] }),
+            getWorkspace: () =>
+              Effect.suspend(() => {
+                workspaceReads++;
+                return Effect.succeed({ value: projection, diagnostics: [] });
+              }),
             checkUpdate: checked,
             previewUpdate,
-            updateSkills: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-              context,
-            ) => {
-              updates.push(request);
-              updateSignals.push(context?.signal);
-              if (options.update) return options.update(_environment, request, context);
-              throw new Error("This return scenario must not submit an update");
-            },
-            loadInstalledSkill: async () => {
-              throw new Error("Updates preview must not load installed content");
-            },
+            updateSkills: (request) =>
+              Effect.suspend(() => {
+                updates.push(request);
+                return options.update
+                  ? options.update(request)
+                  : Effect.die(new Error("This return scenario must not submit an update"));
+              }),
+            loadInstalledSkill: () =>
+              Effect.die(new Error("Updates preview must not load installed content")),
           })}
           exit={() => {}}
         />
@@ -175,7 +183,6 @@ async function mount(
       setup: mounted,
       checks,
       updates,
-      updateSignals,
       workspaceReads: () => workspaceReads,
       dispose,
     };
@@ -186,15 +193,18 @@ async function mount(
 }
 test("RED shared Back closes a preview exactly once: aborts its read, ignores its late reply, and restores the source draft", async () => {
   const signals: AbortSignal[] = [];
-  const requests: Parameters<typeof import("@skctl/core").previewUpdate>[1][] = [];
-  const replies: ((
-    value: Awaited<ReturnType<typeof import("@skctl/core").previewUpdate>>,
-  ) => void)[] = [];
-  const mounted = await mount(async (_environment, request, options) => {
-    requests.push(request);
-    signals.push(options!.signal!);
-    return await new Promise((resolve) => replies.push(resolve));
-  });
+  const requests: Parameters<typeof import("@skctl/core").previewUpdate>[0][] = [];
+  type Reply = Effect.Success<ReturnType<typeof import("@skctl/core").previewUpdate>>;
+  const replies: ((value: Reply) => void)[] = [];
+  const mounted = await mount((request) =>
+    Effect.suspend(() => {
+      requests.push(request);
+      return Effect.callback<Reply>((resume, signal) => {
+        signals.push(signal);
+        replies.push((value) => resume(Effect.succeed(value)));
+      });
+    }),
+  );
   const { setup } = mounted;
   try {
     await enterLive(setup, "updates-browser");
@@ -323,7 +333,10 @@ test("RED shared Back closes a preview exactly once: aborts its read, ignores it
         setup.renderer.currentFocusedRenderable?.id === "source-updates-browser" &&
         !setup.renderer.root.findDescendantById("source-updates-preview-pane"),
     );
-    expect(signals[1]!.aborted).toBe(true);
+    // The second read was already fulfilled before this close, so aborting it is
+    // not observable through its signal; the proof of an exactly-once close is
+    // that no further read started: the recorded requests stay at two.
+    expect(requests).toHaveLength(2);
     expect(mounted.checks).toHaveLength(checksBefore);
     setup.mockInput.pressKey("p", { ctrl: true });
     await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "palette-choices");
@@ -338,11 +351,13 @@ test("RED shared Back closes a preview exactly once: aborts its read, ignores it
   }
 });
 test("RED shared Back owns feedback detail, while search Escape only cancels its draft", async () => {
+  // No schedule cache exists in these mounts, so no retained read ever starts;
+  // every check the session can make fails with the same provider error.
+  const failingCheck = () =>
+    Effect.fail(new ProviderUnavailable({ message: "Source check failed with diagnostic detail" }));
   const mounted = await mount(
-    async () => ({ value: readyPreview, diagnostics: [] }),
-    async () => {
-      throw new Error("Source check failed with diagnostic detail");
-    },
+    () => Effect.succeed({ value: readyPreview, diagnostics: [] }),
+    failingCheck,
     "Check needed",
   );
   const { setup } = mounted;
@@ -442,11 +457,13 @@ async function tabToFeedbackToolbar(
   await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === `${prefix}-${action}`);
 }
 async function feedbackFixture(source: boolean) {
+  // No schedule cache exists in these mounts, so no retained read ever starts;
+  // every check the session can make fails with the same provider error.
+  const failingCheck = () =>
+    Effect.fail(new ProviderUnavailable({ message: "FI-1 diagnostic detail" }));
   const mounted = await mount(
-    async () => ({ value: readyPreview, diagnostics: [] }),
-    async () => {
-      throw new Error("FI-1 diagnostic detail");
-    },
+    () => Effect.succeed({ value: readyPreview, diagnostics: [] }),
+    failingCheck,
     "Check needed",
     { width: 144, skillPaths: ["guide", "guide-two"] },
   );
@@ -697,34 +714,38 @@ test("FI-1 Source feedback ordinary Tab to toolbar then Tab Enter uses local Bac
 });
 test("FI-1 running Stop toolbar keeps local feedback Back without aborting or restarting its task", async () => {
   let settle: (() => void) | undefined;
+  let updateSignal: AbortSignal | undefined;
   const mounted = await mount(
-    async () => ({ value: readyPreview, diagnostics: [] }),
-    async (_environment, { source }) => {
-      if (source === address.source) throw new Error("FI-1 diagnostic detail");
-      return {
-        value: {
-          source,
-          kind: "github",
-          exactRevision: revision,
-          baseline: "checked-baseline",
-          changed: [{ path: "guide", name: "Guide", description: "Updated Skill" }],
-          unchanged: [],
-          removed: [],
-          added: [],
-        },
-        diagnostics: [],
+    () => Effect.succeed({ value: readyPreview, diagnostics: [] }),
+    ({ source }: { readonly source: string }) => {
+      // No schedule cache exists in these mounts, so no retained read ever
+      // starts; the Source-specific failure applies to every check it makes.
+      if (source === address.source)
+        return Effect.fail(new ProviderUnavailable({ message: "FI-1 diagnostic detail" }));
+      const observation: UpdateObservation = {
+        source,
+        kind: "github",
+        exactRevision: revision,
+        baseline: "checked-baseline",
+        changed: [{ path: "guide", name: "Guide", description: "Updated Skill" }],
+        unchanged: [],
+        removed: [],
+        added: [],
       };
+      return Effect.succeed({ value: observation, diagnostics: [] });
     },
     "Check needed",
     {
       width: 144,
       otherSource: true,
-      update: async () => {
-        await new Promise<void>((resolve) => {
-          settle = resolve;
-        });
-        return { value: undefined, diagnostics: [] };
-      },
+      update: () =>
+        // The mutation already passed its commit point: its wait stays inside the
+        // host's uninterruptible fiber, so the callback signal never aborts and a
+        // fulfilled settle publishes the real receipt.
+        Effect.callback<{ value: undefined; diagnostics: [] }>((resume, signal) => {
+          updateSignal = signal;
+          settle = () => resume(Effect.succeed({ value: undefined, diagnostics: [] }));
+        }),
     },
   );
   const { setup } = mounted;
@@ -743,7 +764,7 @@ test("FI-1 running Stop toolbar keeps local feedback Back without aborting or re
       exactRevision: revision,
       expectedBaseline: "checked-baseline",
     });
-    const signal = mounted.updateSignals[0]!;
+    const signal = updateSignal!;
     expect(signal.aborted).toBe(false);
     await focusLive(setup, "updates-browser");
     await setup.mockInput.typeText("d");

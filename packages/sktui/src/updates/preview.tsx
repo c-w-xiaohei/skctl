@@ -9,6 +9,7 @@ import { extend, useRenderer, useTerminalDimensions } from "@opentui/solid";
 import type { UpdateFileChange, UpdatePreview } from "@skctl/core";
 import { createTwoFilesPatch } from "diff";
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
+import type { CoreBoundary } from "../core-runtime";
 import type { FocusRegistry } from "../focus";
 import { isPlainNavKey, type NavKey } from "../navigation";
 import { usePageReturn } from "../page-navigation";
@@ -17,17 +18,15 @@ import { Button } from "../ui/button";
 import { DataList } from "../ui/data-list";
 import { useTheme } from "../ui/use-theme";
 import { tint } from "../ui/theme";
-// Native Diff is built in, but 0.5.14 omits its Solid prop declaration.
-// Use Solid's public extension API rather than casting the component props.
 extend({ skill_update_diff: DiffRenderable });
 declare module "@opentui/solid" {
   interface OpenTUIComponents {
     skill_update_diff: typeof DiffRenderable;
   }
 }
-export type UpdatePreviewRequest = Parameters<typeof import("@skctl/core").previewUpdate>[1];
+export type UpdatePreviewRequest = Parameters<typeof import("@skctl/core").previewUpdate>[0];
 export interface SkillUpdatePreviewProps {
-  readonly environment?: import("@skctl/core").CoreOptions;
+  readonly boundary: CoreBoundary;
   readonly request: UpdatePreviewRequest;
   readonly previewUpdate?: typeof import("@skctl/core").previewUpdate;
   readonly unavailableReason?: string;
@@ -105,11 +104,9 @@ export function SkillUpdatePreview(props: SkillUpdatePreviewProps) {
     if (props.unavailableReason) return;
     try {
       if (!props.previewUpdate) throw new Error("Update preview is unavailable");
-      const result = await props.previewUpdate(
-        props.environment ?? { cwd: process.cwd() },
-        props.request,
-        { signal: controller.signal },
-      );
+      const result = await props.boundary.runCore(props.previewUpdate(props.request), {
+        signal: controller.signal,
+      });
       if (
         result.value.address.source !== props.request.source ||
         result.value.address.path !== props.request.path ||

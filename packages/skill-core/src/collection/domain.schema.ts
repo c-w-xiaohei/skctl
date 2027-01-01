@@ -1,339 +1,392 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import {
   configDeclarationOwnerSchema as owner,
   configLevelSchema,
   configWriteResultSchema,
+  discloseLevelSchema,
 } from "../config/schema";
 import { skillAddressSchema as address } from "../source/schema";
 import { collectionSchema, referenceSchema } from "./schema";
 
-export const memberOriginPathSchema = v.variant("kind", [
-  v.object({
-    kind: v.literal("direct"),
-    collection: v.string(),
-    entryName: v.string(),
-    owner: v.optional(owner),
+export const memberOriginPathSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("direct"),
+    collection: Schema.String,
+    entryName: Schema.String,
+    owner: Schema.optionalKey(owner),
   }),
-  v.object({
-    kind: v.literal("via-link"),
-    links: v.pipe(
-      v.array(
-        v.object({
-          collection: v.string(),
-          linkedCollection: v.string(),
-          owner: v.optional(owner),
-        }),
-      ),
-      v.readonly(),
+  Schema.Struct({
+    kind: Schema.Literal("via-link"),
+    links: Schema.Array(
+      Schema.Struct({
+        collection: Schema.String,
+        linkedCollection: Schema.String,
+        owner: Schema.optionalKey(owner),
+      }),
     ),
   }),
-  v.object({
-    kind: v.literal("repository-derived"),
-    repository: v.string(),
-    source: v.string(),
-    path: v.string(),
+  Schema.Struct({
+    kind: Schema.Literal("repository-derived"),
+    repository: Schema.String,
+    source: Schema.String,
+    path: Schema.String,
   }),
 ]);
-const paths = v.pipe(v.array(memberOriginPathSchema), v.readonly());
-export const resolvedMemberSchema = v.object({ address, paths });
-export const installedIdentitySchema = v.object({
-  ...address.entries,
-  name: v.string(),
-  repository: v.optional(v.string()),
+const paths = Schema.Array(memberOriginPathSchema);
+export const resolvedMemberSchema = Schema.Struct({ address, paths });
+export const installedIdentitySchema = Schema.Struct({
+  ...address.fields,
+  name: Schema.String,
+  repository: Schema.optionalKey(Schema.String),
 });
-const repository = v.object({
-  derived: v.boolean(),
-  producers: v.pipe(v.array(address), v.readonly()),
+const repository = Schema.Struct({
+  derived: Schema.Boolean,
+  producers: Schema.Array(address),
 });
-const members = v.pipe(
-  v.array(v.object({ ...resolvedMemberSchema.entries, name: v.string() })),
-  v.readonly(),
+const members = Schema.Array(
+  Schema.Struct({ ...resolvedMemberSchema.fields, name: Schema.String }),
 );
-export const collectionViewSchema = v.object({
-  id: v.string(),
-  description: v.optional(v.string()),
-  instructions: collectionSchema.entries.instructions,
-  declared: v.pipe(v.array(owner), v.readonly()),
+export const collectionViewSchema = Schema.Struct({
+  id: Schema.String,
+  description: Schema.optionalKey(Schema.String),
+  instructions: collectionSchema.fields.instructions,
+  declared: Schema.Array(owner),
   repository,
   members,
-  references: v.pipe(
-    v.array(v.object({ ...referenceSchema.entries, name: v.string(), owner })),
-    v.readonly(),
+  references: Schema.Array(
+    Schema.Struct({ ...referenceSchema.fields, name: Schema.String, owner }),
   ),
-  links: v.pipe(v.array(v.object({ collection: v.string(), owner })), v.readonly()),
+  links: Schema.Array(Schema.Struct({ collection: Schema.String, owner })),
 });
-export const impactBlockerSchema = v.union([
-  v.object({ reason: v.literal("installed"), address }),
-  v.object({ reason: v.literal("membership"), owner }),
-  v.object({ reason: v.picklist(["use", "reference", "link"]), owner: v.optional(owner) }),
-  v.object({ reason: v.literal("cycle"), collections: v.pipe(v.array(v.string()), v.readonly()) }),
-  v.object({
-    reason: v.literal("conflict"),
-    name: v.optional(v.string()),
+export const impactBlockerSchema = Schema.Union([
+  Schema.Struct({ reason: Schema.Literal("installed"), address }),
+  Schema.Struct({ reason: Schema.Literal("membership"), owner }),
+  Schema.Struct({
+    reason: Schema.Literals(["use", "reference", "link"]),
+    owner: Schema.optionalKey(owner),
+  }),
+  Schema.Struct({ reason: Schema.Literal("cycle"), collections: Schema.Array(Schema.String) }),
+  Schema.Struct({
+    reason: Schema.Literal("conflict"),
+    name: Schema.optionalKey(Schema.String),
     existing: resolvedMemberSchema,
     proposed: resolvedMemberSchema,
   }),
-  v.object({
-    reason: v.literal("incomplete"),
-    owner: v.optional(owner),
-    collections: v.optional(v.pipe(v.array(v.string()), v.readonly())),
-    installed: v.optional(v.pipe(v.array(address), v.readonly())),
+  Schema.Struct({
+    reason: Schema.Literal("incomplete"),
+    owner: Schema.optionalKey(owner),
+    collections: Schema.optionalKey(Schema.Array(Schema.String)),
+    installed: Schema.optionalKey(Schema.Array(address)),
   }),
 ]);
-const blockers = v.pipe(v.array(impactBlockerSchema), v.readonly());
-export const identityWorkspaceSchema = v.object({
-  scope: v.literal("captured-workspace"),
-  limitation: v.string(),
-  baseline: v.string(),
+const blockers = Schema.Array(impactBlockerSchema);
+export const identityWorkspaceSchema = Schema.Struct({
+  scope: Schema.Literal("captured-workspace"),
+  limitation: Schema.String,
+  baseline: Schema.String,
 });
-export const collectionRenameRequestSchema = v.object({
-  collection: v.string(),
-  target: v.string(),
+export const collectionRenameRequestSchema = Schema.Struct({
+  collection: Schema.String,
+  target: Schema.String,
 });
-export const collectionRenameImpactSchema = v.object({
-  ...identityWorkspaceSchema.entries,
-  kind: v.literal("collection-rename"),
-  collection: v.string(),
-  target: v.string(),
-  declarations: v.pipe(v.array(owner), v.readonly()),
-  references: v.pipe(
-    v.array(v.object({ kind: v.picklist(["use", "reference", "link"]), owner })),
-    v.readonly(),
+export const collectionRenameImpactSchema = Schema.Struct({
+  ...identityWorkspaceSchema.fields,
+  kind: Schema.Literal("collection-rename"),
+  collection: Schema.String,
+  target: Schema.String,
+  declarations: Schema.Array(owner),
+  references: Schema.Array(
+    Schema.Struct({ kind: Schema.Literals(["use", "reference", "link"]), owner }),
   ),
-  addresses: v.pipe(v.array(v.object({ before: v.string(), after: v.string() })), v.readonly()),
-  blockers: v.pipe(
-    v.array(
-      v.object({
-        reason: v.picklist([
-          "incomplete",
-          "missing",
-          "collision",
-          "repository-derived",
-          "immutable",
-        ]),
-        owner: v.optional(owner),
-      }),
-    ),
-    v.readonly(),
+  addresses: Schema.Array(Schema.Struct({ before: Schema.String, after: Schema.String })),
+  blockers: Schema.Array(
+    Schema.Struct({
+      reason: Schema.Literals([
+        "incomplete",
+        "missing",
+        "collision",
+        "repository-derived",
+        "immutable",
+      ]),
+      owner: Schema.optionalKey(owner),
+    }),
   ),
-  allowed: v.boolean(),
+  allowed: Schema.Boolean,
 });
-export const reviewedCollectionRenameRequestSchema = v.object({
-  ...collectionRenameRequestSchema.entries,
+export const reviewedCollectionRenameRequestSchema = Schema.Struct({
+  ...collectionRenameRequestSchema.fields,
   reviewedImpact: collectionRenameImpactSchema,
 });
-export const membershipAffectedSchema = v.object({
-  ...resolvedMemberSchema.entries,
-  selector: v.string(),
+export const membershipAffectedSchema = Schema.Struct({
+  ...resolvedMemberSchema.fields,
+  selector: Schema.String,
 });
-const affected = v.pipe(v.array(membershipAffectedSchema), v.readonly());
-export const collectionEditDecisionSchema = v.variant("kind", [
-  v.object({ kind: v.literal("direct"), owner }),
-  v.object({ kind: v.literal("contributed"), owner }),
-  v.object({ kind: v.literal("repository-derived"), producers: repository.entries.producers }),
-  v.object({ kind: v.literal("via-link"), paths }),
-  v.object({ kind: v.literal("missing") }),
+const affected = Schema.Array(membershipAffectedSchema);
+export const collectionEditDecisionSchema = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("direct"), owner }),
+  Schema.Struct({ kind: Schema.Literal("contributed"), owner }),
+  Schema.Struct({
+    kind: Schema.Literal("repository-derived"),
+    producers: repository.fields.producers,
+  }),
+  Schema.Struct({ kind: Schema.Literal("via-link"), paths }),
+  Schema.Struct({ kind: Schema.Literal("missing") }),
 ]);
-export const collectionRequestSchema = v.object({
+export const collectionRequestSchema = Schema.Struct({
   level: configLevelSchema,
-  collection: v.string(),
-  expectedOwner: v.optional(owner),
+  collection: Schema.String,
+  expectedOwner: Schema.optional(owner),
 });
-export const createCollectionRequestSchema = v.object({
+export const createCollectionRequestSchema = Schema.Struct({
   level: configLevelSchema,
-  collection: v.string(),
-  description: collectionSchema.entries.description,
+  collection: Schema.String,
+  description: collectionSchema.fields.description,
 });
-export const setCollectionContentRequestSchema = v.object({
-  ...collectionRequestSchema.entries,
-  description: v.optional(v.nullable(v.unwrap(collectionSchema.entries.description))),
-  instructions: v.optional(v.nullable(v.unwrap(collectionSchema.entries.instructions))),
+export const setCollectionContentRequestSchema = Schema.Struct({
+  ...collectionRequestSchema.fields,
+  description: Schema.optional(
+    Schema.NullOr(Schema.requiredKey(collectionSchema.fields.description)),
+  ),
+  instructions: Schema.optional(
+    Schema.NullOr(Schema.requiredKey(collectionSchema.fields.instructions)),
+  ),
 });
-export const addMemberRequestSchema = v.object({
-  ...collectionRequestSchema.entries,
-  name: v.string(),
+export const addMemberRequestSchema = Schema.Struct({
+  ...collectionRequestSchema.fields,
+  name: Schema.String,
   address,
 });
-export const removeMemberRequestSchema = v.object({
-  ...collectionRequestSchema.entries,
-  name: v.string(),
-  expectedAddress: v.optional(address),
+export const removeMemberRequestSchema = Schema.Struct({
+  ...collectionRequestSchema.fields,
+  name: Schema.String,
+  expectedAddress: Schema.optional(address),
 });
-export const memberEditRequestSchema = v.object({
-  ...collectionRequestSchema.entries,
-  additions: v.pipe(v.array(v.object({ name: v.string(), address })), v.readonly()),
-  removals: v.pipe(v.array(v.object({ name: v.string(), expectedAddress: address })), v.readonly()),
+export const memberEditRequestSchema = Schema.Struct({
+  ...collectionRequestSchema.fields,
+  additions: Schema.Array(Schema.Struct({ name: Schema.String, address })),
+  removals: Schema.Array(Schema.Struct({ name: Schema.String, expectedAddress: address })),
 });
-export const reviewedMemberEditRequestSchema = v.object({
-  ...memberEditRequestSchema.entries,
+export const reviewedMemberEditRequestSchema = Schema.Struct({
+  ...memberEditRequestSchema.fields,
   reviewedAffected: affected,
 });
-export const importMembersRequestSchema = v.object({
+export const importMembersRequestSchema = Schema.Struct({
   level: configLevelSchema,
-  from: v.string(),
-  into: v.string(),
+  from: Schema.String,
+  into: Schema.String,
 });
-export const addReferenceRequestSchema = v.object({
-  ...collectionRequestSchema.entries,
-  name: v.string(),
-  target: v.string(),
-  description: v.string(),
+export const addReferenceRequestSchema = Schema.Struct({
+  ...collectionRequestSchema.fields,
+  name: Schema.String,
+  target: Schema.String,
+  description: Schema.String,
 });
-export const removeReferenceRequestSchema = v.object({
-  ...collectionRequestSchema.entries,
-  name: v.string(),
-  expected: v.optional(referenceSchema),
+export const removeReferenceRequestSchema = Schema.Struct({
+  ...collectionRequestSchema.fields,
+  name: Schema.String,
+  expected: Schema.optional(referenceSchema),
 });
-export const setLinkRequestSchema = v.object({
-  ...collectionRequestSchema.entries,
-  target: v.string(),
-  linked: v.boolean(),
+export const setLinkRequestSchema = Schema.Struct({
+  ...collectionRequestSchema.fields,
+  target: Schema.String,
+  linked: Schema.Boolean,
 });
-export const setUseRequestSchema = v.object({
+const useCollectionIds = Schema.Array(Schema.String);
+export const collectionUseImpactSchema = Schema.Struct({
+  kind: Schema.Literal("collection-use"),
+  // The baseline hashes byte-exact evidence, so a missing-then-created file is exactly as visible as edited bytes.
+  ...identityWorkspaceSchema.fields,
+  owner,
+  oldCollections: useCollectionIds,
+  newCollections: useCollectionIds,
+  affectedSelectors: affected,
+  newlyExposed: affected,
+  removedAtOwner: affected,
+  retained: Schema.Array(
+    Schema.Struct({
+      selector: Schema.String,
+      address,
+      alternateOwners: Schema.Array(owner),
+    }),
+  ),
+  alternateOwners: Schema.Array(owner),
+  currentComplete: Schema.Boolean,
+  proposedComplete: Schema.Boolean,
+  blockers,
+  allowed: Schema.Boolean,
+});
+export const setUseRequestSchema = Schema.Struct({
   level: configLevelSchema,
-  collections: v.pipe(v.array(v.string()), v.readonly()),
+  collections: useCollectionIds,
+  reviewedImpact: Schema.optionalKey(collectionUseImpactSchema),
 });
-export const useCollectionRequestSchema = v.object({
+export const useCollectionRequestSchema = Schema.Struct({
   level: configLevelSchema,
-  collection: v.string(),
+  collection: Schema.String,
+  disclose: Schema.optionalKey(discloseLevelSchema),
+  description: Schema.optionalKey(Schema.String),
 });
-export const useWriteResultSchema = v.object({
-  ...configWriteResultSchema.entries,
-  use: v.object({
-    before: setUseRequestSchema.entries.collections,
-    after: setUseRequestSchema.entries.collections,
+export const addSkillUseRequestSchema = Schema.Struct({
+  level: configLevelSchema,
+  address,
+  alias: Schema.optionalKey(Schema.String),
+  disclose: Schema.optionalKey(discloseLevelSchema),
+  description: Schema.optionalKey(Schema.String),
+});
+export const removeSkillUseRequestSchema = Schema.Struct({
+  level: configLevelSchema,
+  alias: Schema.String,
+});
+export const useWriteResultSchema = Schema.Struct({
+  ...configWriteResultSchema.fields,
+  use: Schema.Struct({
+    before: useCollectionIds,
+    after: useCollectionIds,
   }),
 });
-export const linkChangeImpactSchema = v.object({
-  kind: v.literal("link-change"),
-  collection: v.string(),
-  target: v.string(),
-  owner: v.optional(owner),
-  linkedOwner: v.optional(owner),
-  linked: v.boolean(),
+export const linkChangeImpactSchema = Schema.Struct({
+  kind: Schema.Literal("link-change"),
+  collection: Schema.String,
+  target: Schema.String,
+  owner: Schema.optionalKey(owner),
+  linkedOwner: Schema.optionalKey(owner),
+  linked: Schema.Boolean,
   members,
   disappearingSelectors: affected,
   retainedSelectors: affected,
   blockers,
-  allowed: v.boolean(),
+  allowed: Schema.Boolean,
 });
-export const addToCollectionImpactSchema = v.object({
-  kind: v.literal("add-to-collection"),
-  collection: v.string(),
+export const addToCollectionImpactSchema = Schema.Struct({
+  kind: Schema.Literal("add-to-collection"),
+  collection: Schema.String,
   address,
   decision: collectionEditDecisionSchema,
-  intent: v.optional(v.object({ owner, stableEntryName: v.string(), address })),
-  createDirectContribution: v.optional(
-    v.object({
-      collection: v.string(),
-      eligibleLevels: v.pipe(v.array(configLevelSchema), v.readonly()),
+  intent: Schema.optionalKey(Schema.Struct({ owner, stableEntryName: Schema.String, address })),
+  createDirectContribution: Schema.optionalKey(
+    Schema.Struct({
+      collection: Schema.String,
+      eligibleLevels: Schema.Array(configLevelSchema),
     }),
   ),
   existing: members,
   blockers,
-  allowed: v.boolean(),
+  allowed: Schema.Boolean,
 });
-export const membershipRemovalImpactSchema = v.object({
-  kind: v.literal("membership-removal"),
-  collection: v.string(),
-  name: v.string(),
+export const membershipRemovalImpactSchema = Schema.Struct({
+  kind: Schema.Literal("membership-removal"),
+  collection: Schema.String,
+  name: Schema.String,
   decision: collectionEditDecisionSchema,
   affected,
-  retained: v.pipe(v.array(v.object({ selector: v.string(), paths })), v.readonly()),
+  retained: Schema.Array(Schema.Struct({ selector: Schema.String, paths })),
   disappearing: affected,
-  linkActions: v.pipe(v.array(v.object({ owner: v.optional(owner), paths })), v.readonly()),
-  allowed: v.boolean(),
+  linkActions: Schema.Array(Schema.Struct({ owner: Schema.optionalKey(owner), paths })),
+  allowed: Schema.Boolean,
 });
-export const membershipBatchImpactSchema = v.object({
-  kind: v.literal("membership-batch"),
-  collection: v.string(),
+export const membershipBatchImpactSchema = Schema.Struct({
+  kind: Schema.Literal("membership-batch"),
+  collection: Schema.String,
   decision: collectionEditDecisionSchema,
-  additions: memberEditRequestSchema.entries.additions,
-  removals: memberEditRequestSchema.entries.removals,
+  additions: memberEditRequestSchema.fields.additions,
+  removals: memberEditRequestSchema.fields.removals,
   affected,
   blockers,
-  effectful: v.boolean(),
-  allowed: v.boolean(),
+  effectful: Schema.Boolean,
+  allowed: Schema.Boolean,
 });
-export const importImpactSchema = v.object({
-  kind: v.literal("collection-import"),
-  source: v.string(),
-  destination: v.string(),
-  owner: v.optional(owner),
-  additions: memberEditRequestSchema.entries.additions,
-  skipped: memberEditRequestSchema.entries.additions,
+export const importImpactSchema = Schema.Struct({
+  kind: Schema.Literal("collection-import"),
+  source: Schema.String,
+  destination: Schema.String,
+  owner: Schema.optionalKey(owner),
+  additions: memberEditRequestSchema.fields.additions,
+  skipped: memberEditRequestSchema.fields.additions,
   conflicts: blockers,
-  allowed: v.boolean(),
+  allowed: Schema.Boolean,
 });
-export const referenceImpactSchema = v.object({
-  kind: v.literal("reference"),
-  collection: v.string(),
-  name: v.string(),
-  referencedCollection: v.string(),
-  description: v.string(),
-  owner: v.optional(owner),
+export const referenceImpactSchema = Schema.Struct({
+  kind: Schema.Literal("reference"),
+  collection: Schema.String,
+  name: Schema.String,
+  referencedCollection: Schema.String,
+  description: Schema.String,
+  owner: Schema.optionalKey(owner),
   decision: collectionEditDecisionSchema,
-  allowed: v.boolean(),
+  allowed: Schema.Boolean,
 });
-export const collectionUseImpactSchema = v.object({
-  kind: v.literal("collection-use"),
-  owner,
-  oldCollections: setUseRequestSchema.entries.collections,
-  newCollections: setUseRequestSchema.entries.collections,
-  affectedSelectors: affected,
-  newlyExposed: affected,
-  removedAtOwner: affected,
-  retained: v.pipe(
-    v.array(
-      v.object({
-        selector: v.string(),
-        address,
-        alternateOwners: v.pipe(v.array(owner), v.readonly()),
-      }),
-    ),
-    v.readonly(),
-  ),
-  alternateOwners: v.pipe(v.array(owner), v.readonly()),
-  currentComplete: v.boolean(),
-  proposedComplete: v.boolean(),
-  blockers,
-  allowed: v.boolean(),
-});
-export const collectionRemovalImpactSchema = v.object({
-  kind: v.literal("collection-removal"),
-  owner: v.optional(owner),
-  decision: v.optional(
-    v.variant("kind", [
-      collectionEditDecisionSchema.options[0],
-      collectionEditDecisionSchema.options[1],
-      collectionEditDecisionSchema.options[2],
-      collectionEditDecisionSchema.options[4],
+export const collectionRemovalImpactSchema = Schema.Struct({
+  kind: Schema.Literal("collection-removal"),
+  owner: Schema.optionalKey(owner),
+  decision: Schema.optionalKey(
+    Schema.Union([
+      collectionEditDecisionSchema.members[0]!,
+      collectionEditDecisionSchema.members[1]!,
+      collectionEditDecisionSchema.members[2]!,
+      collectionEditDecisionSchema.members[4]!,
     ]),
   ),
   repository,
   disappearingSelectors: affected,
   retainedSelectors: affected,
   blockers,
-  allowed: v.boolean(),
+  allowed: Schema.Boolean,
 });
-export const collectionInspectionSchema = v.object({
-  ...v.pick(collectionViewSchema, [
-    "id",
-    "description",
-    "instructions",
-    "declared",
-    "members",
-    "references",
-    "links",
-  ]).entries,
-  catalogPreview: v.object({
-    skills: v.number(),
-    linkedSkills: v.number(),
-    collections: v.number(),
+const collectionViewInspectionFields = collectionViewSchema.mapFields((fields) => {
+  const {
+    id,
+    description,
+    instructions,
+    declared,
+    members: viewMembers,
+    references,
+    links,
+  } = fields;
+  return { id, description, instructions, declared, members: viewMembers, references, links };
+});
+export const collectionInspectionSchema = Schema.Struct({
+  ...collectionViewInspectionFields.fields,
+  catalogPreview: Schema.Struct({
+    skills: Schema.Number,
+    linkedSkills: Schema.Number,
+    collections: Schema.Number,
   }),
-  disclosure: v.object({
-    available: v.boolean(),
-    useRoot: v.boolean(),
-    referenceReachable: v.boolean(),
+  disclosure: Schema.Struct({
+    available: Schema.Boolean,
+    useRoot: Schema.Boolean,
+    referenceReachable: Schema.Boolean,
   }),
 });
+
+export type CollectionRenameRequest = typeof collectionRenameRequestSchema.Type;
+export type CollectionRenameImpact = typeof collectionRenameImpactSchema.Type;
+export type ReviewedCollectionRenameRequest = typeof reviewedCollectionRenameRequestSchema.Type;
+export type CollectionView = typeof collectionViewSchema.Type;
+export type UseWriteResult = typeof useWriteResultSchema.Type;
+export type ImpactBlocker = typeof impactBlockerSchema.Type;
+export type LinkChangeImpact = typeof linkChangeImpactSchema.Type;
+export type CollectionEditDecision = typeof collectionEditDecisionSchema.Type;
+export type AddToCollectionImpact = typeof addToCollectionImpactSchema.Type;
+export type MembershipRemovalImpact = typeof membershipRemovalImpactSchema.Type;
+export type MembershipAffected = typeof membershipAffectedSchema.Type;
+export type MembershipBatchImpact = typeof membershipBatchImpactSchema.Type;
+export type ImportImpact = typeof importImpactSchema.Type;
+export type ReferenceImpact = typeof referenceImpactSchema.Type;
+export type CollectionUseImpact = typeof collectionUseImpactSchema.Type;
+export type CollectionRemovalImpact = typeof collectionRemovalImpactSchema.Type;
+export type CollectionInspection = typeof collectionInspectionSchema.Type;
+export type CollectionRequest = typeof collectionRequestSchema.Type;
+export type CreateCollectionRequest = typeof createCollectionRequestSchema.Type;
+export type SetCollectionContentRequest = typeof setCollectionContentRequestSchema.Type;
+export type AddMemberRequest = typeof addMemberRequestSchema.Type;
+export type RemoveMemberRequest = typeof removeMemberRequestSchema.Type;
+export type MemberEditRequest = typeof memberEditRequestSchema.Type;
+export type ReviewedMemberEditRequest = typeof reviewedMemberEditRequestSchema.Type;
+export type ImportMembersRequest = typeof importMembersRequestSchema.Type;
+export type AddReferenceRequest = typeof addReferenceRequestSchema.Type;
+export type RemoveReferenceRequest = typeof removeReferenceRequestSchema.Type;
+export type SetLinkRequest = typeof setLinkRequestSchema.Type;
+export type SetUseRequest = typeof setUseRequestSchema.Type;
+export type UseCollectionRequest = typeof useCollectionRequestSchema.Type;
+export type AddSkillUseRequest = typeof addSkillUseRequestSchema.Type;
+export type RemoveSkillUseRequest = typeof removeSkillUseRequestSchema.Type;

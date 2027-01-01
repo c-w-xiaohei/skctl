@@ -52,7 +52,9 @@ These problems look different, but they share one cause. Where a Skill is stored
 
 skctl's integration writes a short entry into the coding agent's system prompt: when you need to find a Skill, call `skctl agent browse` first. The command returns the currently disclosed Skill catalog and a short usage guide, and the agent takes every later address from that catalog.
 
-What appears in the catalog is decided by `use` declarations: enable a few Collections and the catalog lists those entries, each with a short description. That is the first disclosure layer. If a task matches, the agent calls `skctl agent browse <collection>` to see the Collection's custom instructions and immediate member descriptions. Once it settles on a member, `skctl agent load <collection>:<member>` brings in the full instructions. Scripts and reference files are listed with `agent ls` and read with `agent read` only when needed. Each layer opens only when the one above it is not enough, and Skill instructions stay on disk until the agent asks for them.
+What appears in the catalog is decided by `use` declarations: enable a few Collections and the catalog lists those entries, each with a short description. That is the first disclosure layer. A standalone Skill can also be registered directly as its own entry, addressed by a stable `:alias`, without wrapping it in a Collection. Entries can expand further per project: an entry's disclosure level is `description` by default or `body` when you ask for its instructions and member descriptions up front, and the final expansion is the innermost scope's setting with field-by-field inheritance. Body expansion at project or local scope requires a one-time interactive approval of the exact content (`skctl use approve <address>`), because instructions enter the agent context verbatim; globally controlled entries expand without approval.
+
+If a task matches, the agent calls `skctl agent browse <collection>` to see the Collection's custom instructions and immediate member descriptions. Once it settles on a member, `skctl agent load <collection>:<member>` brings in the full instructions. Scripts and reference files are listed with `agent ls` and read with `agent read` only when needed. Each layer opens only when the one above it is not enough, and Skill instructions stay on disk until the agent asks for them.
 
 For example, a project enables two Collections, `frontend` and `docs`, and you ask the agent to restyle a button. The catalog shows the `frontend` entry; the agent browses in, finds a `css-conventions` member, loads the full instructions, and starts work. `docs` has nothing to do with the task, so the agent never enters it, and none of its members or instructions enter the context.
 
@@ -111,6 +113,24 @@ skctl use add task-review -g
 
 `use add` puts the Collection in the agent catalog.
 
+Entries can carry per-entry disclosure settings and a standalone Skill can be registered directly:
+
+```sh
+skctl use add opencli --scope project --disclose body
+skctl use add opencli --description "Browser automation for this project"
+skctl use add --skill team skills/review --as review
+skctl use remove :review
+skctl use list --effective
+```
+
+- `--disclose` is `description` or `body`; `--description` replaces the object's own text for this entry only. Both are recorded per scope, and inner scopes inherit field by field.
+- `--skill` validates the unique installed target before writing and stores its exact `{source, path}`; `--as` sets the stable alias, defaulting to the Skill name.
+- `use remove :review` withdraws a standalone entry; a Collection is removed by its plain ID.
+- `use list` shows direct declarations at one scope. `--effective` shows the final entries: requested versus actual disclosure, the final description, and the files each setting comes from. Configuration problems are reported on stderr.
+- Body disclosure at project or local scope expands only after `skctl use approve <address>` confirms the exact content in an interactive terminal. `skctl use revoke <address>` withdraws that approval.
+- Entries whose body is declared in the global configuration expand without `skctl use approve`, and later content changes take effect at once — so declare body globally only for sources you trust yourself.
+- A global entry whose content comes from a Config Source needs project-directory approval before its body expands; outside that project only its description is shown.
+
 ### 3. Connect an agent host
 
 Configure once per host and scope:
@@ -129,7 +149,13 @@ skctl agent browse                  # catalog roots and the description of each 
 skctl agent browse task-review      # custom instructions and member descriptions
 skctl agent load task-review:review # the selected Skill's full instructions
 skctl agent ls task-review:review   # supporting resources, without loading them
+skctl agent read task-review:review # one unified read of a Skill's exact instructions
+skctl agent read :review            # a standalone entry reads the same way
+skctl agent read :review references/checklist.md  # one resource under its Skill Root
+skctl agent search review --recursive # search beyond the direct members, following References
 ```
+
+One read address covers three forms that cannot be confused: a bare word is a Collection (`agent read opencli` returns what browse returns), `<collection>:<entry>` is a member Skill, and `:<alias>` is a standalone entry. Collection IDs never contain a colon, so the forms stay distinct. Two-argument `read` still takes a Skill address and a root-relative resource path. Default search covers the effective direct members of the root entries plus standalone Skills; `--in <collection>` picks a different starting point and `--recursive` follows References. Addresses printed by browse and search can be passed straight to `read`.
 
 ## Concepts
 
@@ -139,6 +165,8 @@ skctl agent ls task-review:review   # supporting resources, without loading them
 | **Installed Skill**  | One Skill actually installed on this machine; remote Skills are pinned to an exact revision.                  |
 | **Collection**       | A named group of installed Skills, with a description of when the agent should enter.                         |
 | **Use**              | A declaration that puts a Collection in the agent catalog, at global, project or local scope.                 |
+| **Standalone entry** | A Use registration of one installed Skill under a stable `:alias`, disclosed directly without a Collection.   |
+| **Disclosure level** | `description` or `body`: how much of an entry the catalog expands, merging field by field across scopes.      |
 | **Reference / Link** | Relationships between Collections: a Reference points at another Collection's entry, a Link includes it live. |
 
 A Skill is installed once and can belong to any number of Collections. Membership, discoverability and context loading are independent, so different projects can enable different Collections while using the same installation.
@@ -211,7 +239,7 @@ What each page contains:
 - **Collections**: each Collection has **Members**, **Description & instructions** and **Settings**.
 - **Sources**: each Source has **Installed** and **Source settings**.
 - **Updates**: check and apply updates.
-- **Agent**: the catalog and host connections are shown separately; connect, inspect or disconnect Codex and OpenCode here.
+- **Agent**: the catalog and host connections are shown separately; connect, inspect or disconnect Codex and OpenCode here. Standalone entries appear as their own `:alias` rows next to the Use Collections, opening the real installed target directly. When uninstalling a Skill or removing a Source is blocked by such an entry, the review names the entry and the files registering it, so you can delete the dependency first.
 - **Settings**: choose the Global, Project or Local configuration scope.
 
 ## Agent integration
@@ -246,6 +274,8 @@ Codex 0.164.0 uses the native adapter, 0.118.0 uses instruction guidance, and ot
 | macOS state    | `~/Library/Application Support/skctl`                                               |
 | Windows state  | `%LOCALAPPDATA%\skctl`                                                              |
 
+Entry disclosure settings and standalone Skill registrations live in a sibling Agent Config file beside each host Config: `agent.jsonc` next to the global Config, `skctl.agent.jsonc` for project scope, and `skctl.agent.local.jsonc` for local scope. The host Config keeps the plain `use` selection; the Agent Config carries only the per-entry fields. Both are written in one transaction, so re-adding an entry never revives its old settings, and settings of entries you keep survive a `use set` untouched. Older versions ignore the extra files, and a configuration written by them remains readable.
+
 - `SKCTL_STATE_DIR` can override the state directory, and its value must be an absolute path.
 - Configuration files can declare `"$schema": "https://skctl.dev/schema.json"`.
 - Agent entry files belong to Codex or OpenCode and are managed by `skctl integration`. They have only `global` and `project` scopes; `local` applies only to skctl's own content configuration.
@@ -276,21 +306,20 @@ Installed state uses format v4. Before upgrading, close all older `skctl` and `s
 
 ## Development
 
-Development needs Bun **1.4.3** and Docker. Prepare dependencies and the runner image first:
+Development needs Bun **1.5.0**. Install dependencies first:
 
 ```sh
 bun install --frozen-lockfile
-docker pull node:22.23.2-bookworm
 ```
 
-Verification and builds run through the bounded [Docker runner](scripts/resource-run.md):
+Verify and build:
 
 ```sh
 bun run typecheck
-scripts/resource-run.sh bun node_modules/typescript/bin/tsc -p packages/integrations/tsconfig.json --noEmit
-scripts/resource-run.sh bun run lint
-scripts/resource-run.sh bun run schema:check
-scripts/resource-run.sh --timeout 300 bun scripts/build.ts native
+bun node_modules/typescript/bin/tsc -p packages/integrations/tsconfig.json --noEmit
+bun run lint
+bun run schema:check
+bun run build:native
 ```
 
 Build commands:
@@ -303,8 +332,8 @@ Individual test suites:
 
 ```sh
 bun run pack:plugin
-scripts/resource-run.sh bun test packages/integrations/test packages/opencode-adapter/test
-scripts/resource-run.sh bun test packages/skctl/test
+bun test packages/integrations/test packages/opencode-adapter/test
+bun test packages/skctl/test
 bun run test:tui
 ```
 

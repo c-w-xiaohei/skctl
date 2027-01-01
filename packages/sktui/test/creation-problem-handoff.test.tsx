@@ -1,5 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { CollectionCreateOverlay } from "../src/operations";
@@ -83,17 +85,19 @@ test("Problems opens the exact Skill in Reader and Back restores the diagnostic 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: async (_environment, request) => {
-            loaded.push(request.address);
-            return {
-              address: request.address,
-              name: request.address.path,
-              description: "",
-              rawText: "# Diagnostic Skill body",
-              markdownText: "# Diagnostic Skill body",
-            };
-          },
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              loaded.push(request.address);
+              return Effect.succeed({
+                address: request.address,
+                name: request.address.path,
+                description: "",
+                rawText: "# Diagnostic Skill body",
+                markdownText: "# Diagnostic Skill body",
+              });
+            }),
         })}
         exit={() => {}}
       />

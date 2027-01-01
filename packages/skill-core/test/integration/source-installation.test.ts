@@ -8,6 +8,9 @@ import { loadInstalledSkill } from "../../src/content/operations";
 import { StateCoordinator } from "../../src/storage/state";
 import { runProcess } from "../../src/runtime/process";
 import { checkUpdate, previewUpdate, updateSkills } from "../../src/installed/update";
+import { Effect, Exit } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import { failure, run, runExit } from "../effect-kit";
 
 test("actual install uses shared acquisition, publishes complete immutable content and remains offline after remote collection", async () => {
   const root = await mkdtemp(join(tmpdir(), "skctl-installation-"));
@@ -32,7 +35,9 @@ test("actual install uses shared acquisition, publishes complete immutable conte
   );
   await writeFile(join(work, "guide", "resource.txt"), "complete content");
   const git = async (...args: string[]) => {
-    const result = await runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work });
+    const result = await Effect.runPromise(
+      Effect.provide(runProcess({ cmd: ["/usr/bin/git", ...args], cwd: work }), BunServices.layer),
+    );
     if (result.status) throw Error(result.stderr.toString());
   };
   await git("init", "-b", "main");
@@ -49,13 +54,29 @@ test("actual install uses shared acquisition, publishes complete immutable conte
   process.env.SKCTL_SOURCE_CACHE_DIR = join(root, "cache");
   const options = { cwd: project, userConfigPath: global, sourceTransport: () => `file://${bare}` };
   try {
-    const discovery = await discoverSkills(options, { source: "team" });
-    const source = resolve("packages/skill-core/src/installed/install.ts");
-    const script = `import {installSkills} from ${JSON.stringify(source)};await installSkills({...${JSON.stringify({ cwd: project, userConfigPath: global })},sourceTransport:()=>${JSON.stringify(`file://${bare}`)}},{source:'team',paths:['guide'],exactRevision:${JSON.stringify(discovery.value.exactRevision)}});`;
-    const child = await runProcess({ cmd: [process.execPath, "-e", script] });
+    const discovery = await run(discoverSkills({ source: "team" }), options);
+    const entry = resolve("packages/skill-core/src/index.ts");
+    const script = `
+import { installSkills, coreLayer } from ${JSON.stringify(entry)};
+import { Effect } from 'effect';
+const layer = coreLayer({
+  cwd: ${JSON.stringify(project)},
+  userConfigPath: ${JSON.stringify(global)},
+  sourceTransport: () => ${JSON.stringify(`file://${bare}`)},
+});
+const request = {
+  source: 'team',
+  paths: ['guide'],
+  exactRevision: ${JSON.stringify(discovery.value.exactRevision)},
+};
+const exit = await Effect.runPromiseExit(Effect.provide(installSkills(request), layer));
+if (exit._tag === 'Failure') { console.error(String(exit.cause)); process.exit(1) }`;
+    const child = await Effect.runPromise(
+      Effect.provide(runProcess({ cmd: [process.execPath, "-e", script] }), BunServices.layer),
+    );
     expect(child.status).toBe(0);
     const coordinator = new StateCoordinator();
-    const state = await coordinator.withLock(() => coordinator.read());
+    const state = await Effect.runPromise(coordinator.withLock(coordinator.read()));
     expect(state).toMatchObject({
       version: 4,
       generation: 1,
@@ -65,30 +86,42 @@ test("actual install uses shared acquisition, publishes complete immutable conte
     });
     const installed = state.installed[0]!;
     if (installed.kind !== "remote") throw new Error("Expected remote installation");
-    const snapshot = await coordinator.snapshotRoot(installed.snapshotId);
+    const snapshot = await Effect.runPromise(coordinator.snapshotRoot(installed.snapshotId));
     expect(await readFile(join(snapshot, "resource.txt"), "utf8")).toBe("complete content");
     // A fixed-version reinstall works with an unavailable origin and no ref lookup.
-    await installSkills(
+    await run(
+      installSkills({
+        source: "team",
+        paths: ["guide"],
+        exactRevision: discovery.value.exactRevision,
+      }),
       { ...options, sourceTransport: () => "file:///unavailable" },
-      { source: "team", paths: ["guide"], exactRevision: discovery.value.exactRevision },
     );
-    const checked = await checkUpdate(options, { source: "team" });
+    const checked = await run(checkUpdate({ source: "team" }), options);
     expect(checked.value.unchanged).toHaveLength(1);
     await writeFile(join(work, "guide", "resource.txt"), "updated content");
     await git("add", ".");
     await git("commit", "-m", "resource only");
     await git("push", bare, "HEAD:main");
     const revision = (
-      await runProcess({ cmd: ["/usr/bin/git", "rev-parse", "HEAD"], cwd: work })
+      await Effect.runPromise(
+        Effect.provide(
+          runProcess({ cmd: ["/usr/bin/git", "rev-parse", "HEAD"], cwd: work }),
+          BunServices.layer,
+        ),
+      )
     ).stdout
       .toString()
       .trim();
-    const preview = await previewUpdate(options, {
-      source: "team",
-      path: "guide",
-      exactRevision: revision,
-      expectedBaseline: checked.value.baseline,
-    });
+    const preview = await run(
+      previewUpdate({
+        source: "team",
+        path: "guide",
+        exactRevision: revision,
+        expectedBaseline: checked.value.baseline,
+      }),
+      options,
+    );
     expect(preview.value).toMatchObject({
       status: "ready",
       removed: false,
@@ -99,40 +132,47 @@ test("actual install uses shared acquisition, publishes complete immutable conte
         },
       ],
     });
-    await updateSkills(
-      { ...options, sourceTransport: () => "file:///unavailable" },
-      {
-        source: "team",
-        paths: ["guide"],
-        exactRevision: revision,
-        expectedBaseline: checked.value.baseline,
-      },
-    );
-    const updated = (await coordinator.read()).installed[0]!;
-    if (updated.kind !== "remote") throw new Error("Expected remote installation");
-    expect(updated.snapshotId).not.toBe(installed.snapshotId);
-    await expect(
-      updateSkills(options, {
+    await run(
+      updateSkills({
         source: "team",
         paths: ["guide"],
         exactRevision: revision,
         expectedBaseline: checked.value.baseline,
       }),
-    ).rejects.toHaveProperty("code", "TRANSACTION_CONFLICT");
+      { ...options, sourceTransport: () => "file:///unavailable" },
+    );
+    const updated = (await Effect.runPromise(coordinator.read())).installed[0]!;
+    if (updated.kind !== "remote") throw new Error("Expected remote installation");
+    expect(updated.snapshotId).not.toBe(installed.snapshotId);
+    expect(
+      failure(
+        await runExit(
+          updateSkills({
+            source: "team",
+            paths: ["guide"],
+            exactRevision: revision,
+            expectedBaseline: checked.value.baseline,
+          }),
+          options,
+        ),
+      ),
+    ).toMatchObject({ code: "TRANSACTION_CONFLICT" });
     await rm(join(root, "cache"), { recursive: true });
     expect(
-      (await loadInstalledSkill(options, { address: { source: "team", path: "guide" } }))
+      (await run(loadInstalledSkill({ address: { source: "team", path: "guide" } }), options))
         .markdownText,
     ).toBe("Offline body\n");
     expect(await readdir(join(root, "state", "uses"))).toEqual([]);
-    await coordinator.gc();
+    await Effect.runPromise(coordinator.gc());
     expect(
       await readFile(
-        join(await coordinator.snapshotRoot(updated.snapshotId), "resource.txt"),
+        join(await Effect.runPromise(coordinator.snapshotRoot(updated.snapshotId)), "resource.txt"),
         "utf8",
       ),
     ).toBe("updated content");
-    await expect(coordinator.snapshotRoot(installed.snapshotId)).rejects.toBeDefined();
+    expect(
+      Exit.isFailure(await Effect.runPromiseExit(coordinator.snapshotRoot(installed.snapshotId))),
+    ).toBe(true);
   } finally {
     if (savedState === undefined) delete process.env.SKCTL_STATE_DIR;
     else process.env.SKCTL_STATE_DIR = savedState;

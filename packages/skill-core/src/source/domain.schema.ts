@@ -1,84 +1,94 @@
-import * as v from "valibot";
+import { Schema } from "effect";
 import {
   configDeclarationOwnerSchema,
   configSourceContributionRefSchema,
   declarationProvenanceSchema,
   proxyUrlSchema,
+  configLevelSchema,
 } from "../config/schema";
-import { configLevelSchema } from "../config/schema";
 import { sourceBindingSchema, skillAddressSchema } from "./schema";
 import { impactBlockerSchema } from "../collection/domain.schema";
 
-export const sourceNetworkSchema = v.object({ proxy: v.optional(proxyUrlSchema) });
-export const sourceBindingViewSchema = v.object({
-  id: v.string(),
-  kind: v.picklist(["local", "git", "github"]),
-  origin: v.string(),
-  root: v.string(),
-  ref: v.optional(v.string()),
+export const sourceNetworkSchema = Schema.Struct({ proxy: Schema.optionalKey(proxyUrlSchema) });
+export const sourceBindingViewSchema = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(["local", "git", "github"]),
+  origin: Schema.String,
+  root: Schema.String,
+  ref: Schema.optionalKey(Schema.String),
   provenance: declarationProvenanceSchema,
-  contribution: v.optional(configSourceContributionRefSchema),
-  selectors: v.pipe(v.array(v.string()), v.readonly()),
+  contribution: Schema.optionalKey(configSourceContributionRefSchema),
+  selectors: Schema.Array(Schema.String),
 });
-export const skillProvenanceSchema = v.object({
-  source: v.string(),
-  origin: v.picklist(["local", "git"]),
-  declaration: v.optional(declarationProvenanceSchema),
-  stability: v.picklist(["mutable-local", "immutable"]),
-  revision: v.optional(v.string()),
+export const skillProvenanceSchema = Schema.Struct({
+  source: Schema.String,
+  origin: Schema.Literals(["local", "git"]),
+  declaration: Schema.optionalKey(declarationProvenanceSchema),
+  stability: Schema.Literals(["mutable-local", "immutable"]),
+  revision: Schema.optionalKey(Schema.String),
 });
-export const skillSourceRefSchema = v.object({
-  id: v.string(),
+export const skillSourceRefSchema = Schema.Struct({
+  id: Schema.String,
   owner: configDeclarationOwnerSchema,
 });
-export const discoveredSkillCandidateSchema = v.object({
-  path: v.string(),
-  name: v.string(),
-  description: v.string(),
+export const discoveredSkillCandidateSchema = Schema.Struct({
+  path: Schema.String,
+  name: Schema.String,
+  description: Schema.String,
 });
-export const discoveryObservationSchema = v.object({
-  source: v.string(),
-  kind: sourceBindingViewSchema.entries.kind,
-  exactRevision: v.optional(v.string()),
-  candidates: v.pipe(v.array(discoveredSkillCandidateSchema), v.readonly()),
+export const discoveryObservationSchema = Schema.Struct({
+  source: Schema.String,
+  kind: sourceBindingViewSchema.fields.kind,
+  exactRevision: Schema.optionalKey(Schema.String),
+  candidates: Schema.Array(discoveredSkillCandidateSchema),
 });
-export const sourceFileChangeSchema = v.object({
-  path: v.string(),
-  status: v.picklist(["added", "modified", "deleted"]),
-  before: v.optional(v.object({ bytes: v.number(), executable: v.boolean() })),
-  after: v.optional(v.object({ bytes: v.optional(v.number()), executable: v.boolean() })),
-  content: v.variant("kind", [
-    v.object({ kind: v.literal("text"), before: v.string(), after: v.string() }),
-    v.object({
-      kind: v.literal("unavailable"),
-      reason: v.picklist(["binary", "too-large", "preview-limit"]),
+export const sourceFileChangeSchema = Schema.Struct({
+  path: Schema.String,
+  status: Schema.Literals(["added", "modified", "deleted"]),
+  before: Schema.optionalKey(Schema.Struct({ bytes: Schema.Number, executable: Schema.Boolean })),
+  after: Schema.optionalKey(
+    Schema.Struct({ bytes: Schema.optionalKey(Schema.Number), executable: Schema.Boolean }),
+  ),
+  content: Schema.Union([
+    Schema.Struct({ kind: Schema.Literal("text"), before: Schema.String, after: Schema.String }),
+    Schema.Struct({
+      kind: Schema.Literal("unavailable"),
+      reason: Schema.Literals(["binary", "too-large", "preview-limit"]),
     }),
   ]),
 });
-export const registerSourceRequestSchema = v.object({
+export const registerSourceRequestSchema = Schema.Struct({
   level: configLevelSchema,
-  id: v.string(),
+  id: Schema.String,
   binding: sourceBindingSchema,
 });
-export const sourceRemovalRequestSchema = v.object({
-  source: v.string(),
-  level: v.optional(configLevelSchema),
-  expectedOwner: v.optional(configDeclarationOwnerSchema),
+export const sourceRemovalRequestSchema = Schema.Struct({
+  source: Schema.String,
+  level: Schema.optional(configLevelSchema),
+  expectedOwner: Schema.optional(configDeclarationOwnerSchema),
 });
-export const sourceRemovalImpactSchema = v.object({
-  kind: v.literal("source-removal"),
-  source: v.string(),
-  owner: v.optional(configDeclarationOwnerSchema),
-  installed: v.pipe(v.array(skillAddressSchema), v.readonly()),
-  repairs: v.pipe(
-    v.array(
-      v.object({
-        address: skillAddressSchema,
-        actions: v.pipe(v.tuple([v.literal("rebind"), v.literal("uninstall")]), v.readonly()),
-      }),
-    ),
-    v.readonly(),
+export const sourceRemovalImpactSchema = Schema.Struct({
+  kind: Schema.Literal("source-removal"),
+  source: Schema.String,
+  owner: Schema.optionalKey(configDeclarationOwnerSchema),
+  installed: Schema.Array(skillAddressSchema),
+  repairs: Schema.Array(
+    Schema.Struct({
+      address: skillAddressSchema,
+      actions: Schema.Tuple([Schema.Literal("rebind"), Schema.Literal("uninstall")]),
+    }),
   ),
-  blockers: v.pipe(v.array(impactBlockerSchema), v.readonly()),
-  allowed: v.boolean(),
+  blockers: Schema.Array(impactBlockerSchema),
+  allowed: Schema.Boolean,
 });
+
+export type SourceNetwork = typeof sourceNetworkSchema.Type;
+export type SourceBindingView = typeof sourceBindingViewSchema.Type;
+export type SkillProvenance = typeof skillProvenanceSchema.Type;
+export type SkillSourceRef = typeof skillSourceRefSchema.Type;
+export type DiscoveredSkillCandidate = typeof discoveredSkillCandidateSchema.Type;
+export type DiscoveryObservation = typeof discoveryObservationSchema.Type;
+export type SourceFileChange = typeof sourceFileChangeSchema.Type;
+export type RegisterSourceRequest = typeof registerSourceRequestSchema.Type;
+export type SourceRemovalRequest = typeof sourceRemovalRequestSchema.Type;
+export type SourceRemovalImpact = typeof sourceRemovalImpactSchema.Type;

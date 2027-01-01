@@ -7,6 +7,22 @@ import { deflateSync } from "node:zlib";
 import { GitObjects } from "../../src/source/service/remote/objects";
 import { repositoryFixture } from "./repository-fixture";
 
+import { Cause, Effect, Exit, Option } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import * as BunServices from "@effect/platform-bun/BunServices";
+
+const run = <A, E>(effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>) =>
+  Effect.runPromise(Effect.provide(effect, BunServices.layer));
+const runExit = <A, E>(effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>) =>
+  Effect.runPromiseExit(Effect.provide(effect, BunServices.layer));
+const failureTag = (exit: Exit.Exit<unknown, unknown>) => {
+  if (!Exit.isFailure(exit)) return undefined;
+  const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+  return failure instanceof Error && "_tag" in failure && typeof failure._tag === "string"
+    ? failure._tag
+    : undefined;
+};
+
 let root: string;
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "skctl-objects-"));
@@ -26,7 +42,7 @@ test.each([false, true])(
     );
     try {
       const objects = new GitObjects(join(value.work, ".git"));
-      await objects.initialize();
+      await run(objects.initialize());
       if (corrupt) {
         const oid = value.entries.find((entry) => entry.path === "group-0")!.sha;
         const file = join(value.work, ".git/objects", oid.slice(0, 2), oid.slice(2));
@@ -36,22 +52,25 @@ test.each([false, true])(
       const original = objects.tree.bind(objects);
       let active = 0,
         peak = 0;
-      const read = spyOn(objects, "tree").mockImplementation(async (oid) => {
-        active++;
-        peak = Math.max(peak, active);
-        try {
-          return await original(oid);
-        } finally {
-          active--;
-        }
-      });
+      const read = spyOn(objects, "tree").mockImplementation((oid) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            active++;
+            peak = Math.max(peak, active);
+          }),
+          () => original(oid),
+          () =>
+            Effect.sync(() => {
+              active--;
+            }),
+        ),
+      );
       if (corrupt)
-        await expect(objects.verifyTree(value.tree)).rejects.toHaveProperty(
-          "code",
+        expect(failureTag(await runExit(objects.verifyTree(value.tree)))).toBe(
           "PROVIDER_INTEGRITY_FAILED",
         );
       else {
-        await objects.verifyTree(value.tree);
+        await run(objects.verifyTree(value.tree));
         expect(new Set(read.mock.calls.map(([oid]) => oid)).size).toBe(33);
       }
       expect(peak).toBeGreaterThan(1);
@@ -67,30 +86,29 @@ test("library-written blobs and trees are native Git objects with exact bytes an
   const value = await repositoryFixture();
   try {
     const objects = new GitObjects(join(root, "objects.git"));
-    await objects.initialize();
+    await run(objects.initialize());
     const bytes = Buffer.from([0, 255, 10, 128, 65]);
     const oid = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-    await objects.writeBlob(bytes, oid);
+    await run(objects.writeBlob(bytes, oid));
     const expected = createHash("sha1")
       .update("tree 31\0")
       .update(Buffer.concat([Buffer.from("100755 run\0"), Buffer.from(oid, "hex")]))
       .digest("hex");
-    await objects.writeTree([{ path: "run", mode: "100755", type: "blob", oid }], expected);
+    await run(objects.writeTree([{ path: "run", mode: "100755", type: "blob", oid }], expected));
     expect(await value.git(`--git-dir=${objects.directory}`, "ls-tree", expected)).toBe(
       `100755 blob ${oid}\trun`,
     );
-    expect((await objects.blobs([oid])).get(oid)).toEqual(bytes);
+    expect((await run(objects.blobs([oid]))).get(oid)).toEqual(bytes);
     expect(await readdir(join(objects.directory, "objects", oid.slice(0, 2)))).toEqual([
       oid.slice(2),
     ]);
     expect(
       (await stat(join(objects.directory, "objects", oid.slice(0, 2), oid.slice(2)))).mode & 0o777,
     ).toBe(0o600);
-    expect(await objects.tree(expected)).toEqual([
+    expect(await run(objects.tree(expected))).toEqual([
       { path: "run", mode: "100755", type: "blob", oid },
     ]);
-    await expect(objects.writeBlob(bytes, "f".repeat(40))).rejects.toHaveProperty(
-      "code",
+    expect(failureTag(await runExit(objects.writeBlob(bytes, "f".repeat(40))))).toBe(
       "PROVIDER_INTEGRITY_FAILED",
     );
   } finally {
@@ -103,19 +121,19 @@ test("native packed objects are read without cat-file content or network acquisi
   try {
     await value.git("repack", "-ad");
     const objects = new GitObjects(join(value.work, ".git"));
-    await objects.initialize();
+    await run(objects.initialize());
     const previous = process.env.GIT_TRACE,
       trace = join(root, "trace");
     process.env.GIT_TRACE = trace;
     try {
-      const tree = await objects.commitTree(value.commit);
+      const tree = await run(objects.commitTree(value.commit));
       expect(tree).toBe(value.tree);
       const before = (
         await readdir(join(value.work, ".git", "objects"), { recursive: true })
       ).sort();
-      const entries = await objects.tree(tree);
+      const entries = await run(objects.tree(tree));
       const blob = entries.find((entry) => entry.path === "run")!.oid;
-      expect(Buffer.from((await objects.blobs([blob])).get(blob)!)).toEqual(
+      expect(Buffer.from((await run(objects.blobs([blob]))).get(blob)!)).toEqual(
         Buffer.from("binary\0bytes"),
       );
       expect(
@@ -126,8 +144,8 @@ test("native packed objects are read without cat-file content or network acquisi
       await value.git("commit", "-m", "next pack");
       await value.git("repack", "-ad");
       objects.invalidate();
-      const next = await objects.commitTree(await value.git("rev-parse", "HEAD"));
-      expect((await objects.tree(next)).some((entry) => entry.path === "new")).toBe(true);
+      const next = await run(objects.commitTree(await value.git("rev-parse", "HEAD")));
+      expect((await run(objects.tree(next))).some((entry) => entry.path === "new")).toBe(true);
       const commands = await Bun.file(trace).text();
       expect(commands).not.toMatch(/cat-file (?:blob|tree|commit|--batch(?:\s|$))/);
     } finally {
@@ -143,19 +161,24 @@ test("native object additions refresh storage inventory without discarding verif
   const value = await repositoryFixture();
   try {
     const objects = new GitObjects(join(value.work, ".git"));
-    await objects.initialize();
-    const before = await objects.tree(value.tree);
-    const oldInventory = await objects.inventory();
+    await run(objects.initialize());
+    const before = await run(objects.tree(value.tree));
+    const oldInventory = await run(objects.inventory());
     const id = createHash("sha1").update("blob 9\0new bytes").digest("hex");
-    await objects.fetch([id], async () => {
-      await writeFile(join(value.work, "new"), "new bytes");
-      await value.git("add", ".");
-      await value.git("commit", "-m", "add objects");
-    });
-    expect(await objects.tree(value.tree)).toBe(before);
-    expect((await objects.inventory()).size).toBeGreaterThan(oldInventory.size);
-    const next = await objects.commitTree(await value.git("rev-parse", "HEAD"));
-    expect((await objects.tree(next)).some((entry) => entry.path === "new")).toBe(true);
+    await run(
+      objects.fetch(
+        [id],
+        Effect.promise(async () => {
+          await writeFile(join(value.work, "new"), "new bytes");
+          await value.git("add", ".");
+          await value.git("commit", "-m", "add objects");
+        }),
+      ),
+    );
+    expect(await run(objects.tree(value.tree))).toBe(before);
+    expect((await run(objects.inventory())).size).toBeGreaterThan(oldInventory.size);
+    const next = await run(objects.commitTree(await value.git("rev-parse", "HEAD")));
+    expect((await run(objects.tree(next))).some((entry) => entry.path === "new")).toBe(true);
   } finally {
     await rm(value.root, { recursive: true, force: true });
   }
@@ -174,14 +197,14 @@ test("an oversized pack uses bounded native content reading instead of a whole-p
     const pack = (await readdir(packs)).find((name) => name.endsWith(".pack"))!;
     expect((await stat(join(packs, pack))).size).toBeGreaterThan(64 * 1024 * 1024);
     const objects = new GitObjects(join(value.work, ".git"));
-    await objects.initialize();
-    const tree = await objects.commitTree(commit);
+    await run(objects.initialize());
+    const tree = await run(objects.commitTree(commit));
     expect(tree).toBe(expectedTree);
-    const oid = (await objects.tree(tree)).find((entry) => entry.path === "resource")!.oid;
-    expect(Buffer.from((await objects.blobs([oid])).get(oid)!)).toEqual(
+    const oid = (await run(objects.tree(tree))).find((entry) => entry.path === "resource")!.oid;
+    expect(Buffer.from((await run(objects.blobs([oid]))).get(oid)!)).toEqual(
       Buffer.from("selected content"),
     );
-    await expect(objects.blobs([oid], 1)).rejects.toHaveProperty("code", "TEXT_TOO_LARGE");
+    expect(failureTag(await runExit(objects.blobs([oid], 1)))).toBe("TEXT_TOO_LARGE");
   } finally {
     await rm(value.root, { recursive: true, force: true });
   }
@@ -189,7 +212,7 @@ test("an oversized pack uses bounded native content reading instead of a whole-p
 
 test("corrupt loose bytes, duplicate tree entries and invalid UTF-8 never become trusted content", async () => {
   const objects = new GitObjects(join(root, "objects.git"));
-  await objects.initialize();
+  await run(objects.initialize());
   const entry = Buffer.concat([Buffer.from("100644 SKILL.md\0"), Buffer.alloc(20, 1)]);
   for (const bytes of [
     Buffer.concat([entry, entry]),
@@ -207,46 +230,53 @@ test("corrupt loose bytes, duplicate tree entries and invalid UTF-8 never become
       join(objects.directory, "objects", oid.slice(0, 2), oid.slice(2)),
       deflateSync(Buffer.concat([Buffer.from(`tree ${bytes.length}\0`), bytes])),
     );
-    await expect(objects.tree(oid)).rejects.toHaveProperty("code", "PROVIDER_INTEGRITY_FAILED");
+    expect(failureTag(await runExit(objects.tree(oid)))).toBe("PROVIDER_INTEGRITY_FAILED");
   }
   const bytes = Buffer.from("trusted"),
     oid = createHash("sha1").update("blob 7\0").update(bytes).digest("hex");
-  await objects.writeBlob(bytes, oid);
-  await expect(
-    objects.writeTree([{ path: "SKILL.md", mode: "100644", type: "blob", oid }], "f".repeat(40)),
-  ).rejects.toHaveProperty("code", "PROVIDER_INTEGRITY_FAILED");
+  await run(objects.writeBlob(bytes, oid));
+  expect(
+    failureTag(
+      await runExit(
+        objects.writeTree(
+          [{ path: "SKILL.md", mode: "100644", type: "blob", oid }],
+          "f".repeat(40),
+        ),
+      ),
+    ),
+  ).toBe("PROVIDER_INTEGRITY_FAILED");
   await writeFile(
     join(objects.directory, "objects", oid.slice(0, 2), oid.slice(2)),
     deflateSync(Buffer.from("blob 7\0corrupt")),
   );
   objects.invalidate();
-  await expect(objects.blobs([oid])).rejects.toHaveProperty("code", "PROVIDER_INTEGRITY_FAILED");
+  expect(failureTag(await runExit(objects.blobs([oid])))).toBe("PROVIDER_INTEGRITY_FAILED");
 });
 
 test("object writes stay atomic and reject symlinked object paths", async () => {
   const objects = new GitObjects(join(root, "objects.git"));
-  await objects.initialize();
+  await run(objects.initialize());
   const bytes = Buffer.from("private"),
     oid = createHash("sha1").update("blob 7\0").update(bytes).digest("hex");
   const outside = join(root, "outside");
   await mkdir(outside);
   await symlink(outside, join(objects.directory, "objects", oid.slice(0, 2)));
-  await expect(objects.writeBlob(bytes, oid)).rejects.toHaveProperty("code", "CONFIG_SYMLINK");
+  expect(failureTag(await runExit(objects.writeBlob(bytes, oid)))).toBe("CONFIG_SYMLINK");
   expect(await readdir(outside)).toEqual([]);
 });
 
 test("an existing symlinked loose object cannot turn publication into a successful no-op", async () => {
   const objects = new GitObjects(join(root, "objects.git"));
-  await objects.initialize();
+  await run(objects.initialize());
   const bytes = Buffer.from("private"),
     oid = createHash("sha1").update("blob 7\0").update(bytes).digest("hex");
   const path = join(objects.directory, "objects", oid.slice(0, 2), oid.slice(2));
-  await objects.writeBlob(bytes, oid);
+  await run(objects.writeBlob(bytes, oid));
   const outside = join(root, "outside");
   await writeFile(outside, await readFile(path));
   await rm(path);
   await symlink(outside, path);
-  await expect(objects.writeBlob(bytes, oid)).rejects.toHaveProperty("code", "CONFIG_SYMLINK");
+  expect(failureTag(await runExit(objects.writeBlob(bytes, oid)))).toBe("CONFIG_SYMLINK");
 });
 
 test("tree encoding preserves native directory order and Unicode names without local sorting", async () => {
@@ -260,11 +290,11 @@ test("tree encoding preserves native directory order and Unicode names without l
   });
   try {
     const objects = new GitObjects(join(value.work, ".git"));
-    await objects.initialize();
-    const tree = await objects.tree(value.tree);
+    await run(objects.initialize());
+    const tree = await run(objects.tree(value.tree));
     const target = new GitObjects(join(root, "objects.git"));
-    await target.initialize();
-    await target.writeTree(tree, value.tree);
+    await run(target.initialize());
+    await run(target.writeTree(tree, value.tree));
     expect(await value.git(`--git-dir=${target.directory}`, "ls-tree", value.tree)).toBe(
       await value.git("ls-tree", value.tree),
     );

@@ -17,13 +17,17 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 async function openSources(setup: Awaited<ReturnType<typeof testRender>>) {
   await openMainPage(setup, "sources");
   await setup.waitFor(() => !!setup.renderer.root.findDescendantById("source-browser"));
 }
 test("Source updates replace the browser and Back restores its exact selected Source after resize", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -78,34 +82,34 @@ test("Agent access opens the exact structural Skill while preserving an All Skil
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          getUpdateBaseline: async () => ({ value: "baseline:test", diagnostics: [] }),
-          checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-            checks.push(source);
-            return {
-              value: {
-                source,
-                kind: "github" as const,
-                baseline: "baseline:test",
-                exactRevision: "a".repeat(40),
-                changed: [],
-                added: [],
-                removed: [],
-                unchanged: [],
-              },
-              diagnostics: [],
-            };
-          },
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => ({
-            address,
-            name: address.path,
-            description: "",
-            rawText: `Body ${address.path}`,
-            markdownText: `# ${address.path}\n\nBody ${address.path}`,
-          }),
+          getUpdateBaseline: () => Effect.succeed({ value: "baseline:test", diagnostics: [] }),
+          checkUpdate: ({ source }) =>
+            Effect.suspend(() => {
+              checks.push(source);
+              return Effect.succeed({
+                value: {
+                  source,
+                  kind: "github" as const,
+                  baseline: "baseline:test",
+                  exactRevision: "a".repeat(40),
+                  changed: [],
+                  added: [],
+                  removed: [],
+                  unchanged: [],
+                },
+                diagnostics: [],
+              });
+            }),
+          loadInstalledSkill: ({ address }) =>
+            Effect.succeed({
+              address,
+              name: address.path,
+              description: "",
+              rawText: `Body ${address.path}`,
+              markdownText: `# ${address.path}\n\nBody ${address.path}`,
+            }),
         })}
         exit={() => {}}
       />
@@ -223,17 +227,16 @@ for (const originKind of ["direct", "via-link"] as const) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(projection, {
-            loadInstalledSkill: async (
-              _environment: import("@skctl/core").CoreOptions,
-              { address },
-            ) => ({
-              address,
-              name: address.path,
-              description: "",
-              rawText: `Body ${address.path}`,
-              markdownText: `# ${address.path}\n\nBody ${address.path}`,
-            }),
+            loadInstalledSkill: ({ address }) =>
+              Effect.succeed({
+                address,
+                name: address.path,
+                description: "",
+                rawText: `Body ${address.path}`,
+                markdownText: `# ${address.path}\n\nBody ${address.path}`,
+              }),
           })}
           exit={() => {}}
         />

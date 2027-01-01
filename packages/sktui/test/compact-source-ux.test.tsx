@@ -6,6 +6,7 @@ import { openMainPage } from "./main-page-controls";
 import { selectScrollOffset } from "../src/select-scroll";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { enterLive, focusLive, parsedEscape } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 async function openSources(setup: Awaited<ReturnType<typeof testRender>>) {
   await openMainPage(setup, "sources");
@@ -53,7 +54,7 @@ test("RENDER compact Sources keeps native rows, source identity, and every detai
     effective: { ...projection.effective, sources },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(compactProjection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(compactProjection)} exit={() => {}} />,
     { width: 80, height: 16 },
   );
   try {

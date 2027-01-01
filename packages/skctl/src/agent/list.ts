@@ -1,7 +1,8 @@
 import { Argument, InvalidArgumentError, type Command } from "commander";
-import type { CommandContext } from "../command-context";
+import { Effect } from "effect";
+import { TextTooLarge } from "@skctl/core";
+import { agentFailure, type CommandContext } from "../command-context";
 import { skillSelector } from "./arguments";
-import { SkctlError } from "@skctl/core";
 
 function integer(value: string, min: number, max: number) {
   if (
@@ -20,7 +21,8 @@ function render(path: string, kind: "file" | "directory" | "unsupported") {
   return kind === "unsupported" ? `! ${escaped} (unsupported)` : escaped;
 }
 
-export function listCommand(parent: Command, { api, environment, stdout, stderr }: CommandContext) {
+export function listCommand(parent: Command, context: CommandContext) {
+  const { api, execute, stdout, stderr } = context;
   return parent
     .command("list")
     .alias("ls")
@@ -38,30 +40,37 @@ export function listCommand(parent: Command, { api, environment, stdout, stderr 
       0,
     )
     .action(async (selector, directory, flags, action) => {
-      const result = await api.listResources(environment(action), {
-        selector,
-        directory,
-        all: !!flags.all,
-        recursive: !!flags.recursive,
-        limit: flags.limit,
-        offset: flags.offset,
-      });
-      let bytes = 0;
-      let count = 0;
-      const lines: string[] = [];
-      for (const entry of result.entries) {
-        const line = `${render(entry.path, entry.kind)}\n`;
-        if (bytes + Buffer.byteLength(line) > 8192) {
-          if (!count)
-            throw new SkctlError("TEXT_TOO_LARGE", "Resource path exceeds listing output limit");
-          break;
+      const program = Effect.gen(function* () {
+        const result = yield* api.listResources({
+          selector,
+          directory,
+          all: !!flags.all,
+          recursive: !!flags.recursive,
+          limit: flags.limit,
+          offset: flags.offset,
+        });
+        let bytes = 0;
+        let count = 0;
+        const lines: string[] = [];
+        for (const entry of result.entries) {
+          const line = `${render(entry.path, entry.kind)}\n`;
+          if (bytes + Buffer.byteLength(line) > 8192) {
+            if (!count)
+              return yield* new TextTooLarge({
+                message: "Resource path exceeds listing output limit",
+              });
+            break;
+          }
+          lines.push(line);
+          bytes += Buffer.byteLength(line);
+          count++;
         }
-        lines.push(line);
-        bytes += Buffer.byteLength(line);
-        count++;
-      }
-      stdout.write(lines.join(""));
-      if (result.more || count < result.entries.length)
-        stderr.write(`More entries: --offset ${flags.offset + count}\n`);
+        yield* Effect.sync(() => {
+          stdout.write(lines.join(""));
+          if (result.more || count < result.entries.length)
+            stderr.write(`More entries: --offset ${flags.offset + count}\n`);
+        });
+      });
+      await execute(action, agentFailure, program);
     });
 }

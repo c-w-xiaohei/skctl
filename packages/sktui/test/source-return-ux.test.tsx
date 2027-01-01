@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import { selectScrollOffset } from "../src/select-scroll";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
 test("RENDER empty Source details return restores the selected Source and list viewport", async () => {
   const projection = workspaceProjection();
@@ -17,24 +19,28 @@ test("RENDER empty Source details return restores the selected Source and list v
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(
           {
             ...projection,
             effective: { ...projection.effective, sources },
           },
           {
-            discoverSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-              acquisitions.push(source);
-              throw new Error("Source navigation must not discover Skills");
-            },
-            installSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-              mutations.push(`install:${source}`);
-              throw new Error("Source navigation must not install Skills");
-            },
-            updateSkills: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-              mutations.push(`update:${source}`);
-              throw new Error("Source navigation must not update Skills");
-            },
+            discoverSkills: ({ source }) =>
+              Effect.suspend(() => {
+                acquisitions.push(source);
+                return Effect.die(new Error("Source navigation must not discover Skills"));
+              }),
+            installSkills: ({ source }) =>
+              Effect.suspend(() => {
+                mutations.push(`install:${source}`);
+                return Effect.die(new Error("Source navigation must not install Skills"));
+              }),
+            updateSkills: ({ source }) =>
+              Effect.suspend(() => {
+                mutations.push(`update:${source}`);
+                return Effect.die(new Error("Source navigation must not update Skills"));
+              }),
           },
         )}
         exit={() => {}}

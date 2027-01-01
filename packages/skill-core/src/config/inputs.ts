@@ -1,44 +1,71 @@
 import { lstat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { ConfigLevel } from "./types";
-import { SkctlError, type CoreOptions, type OperationOptions } from "../shared";
+import { Effect } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import type { ConfigLevel } from "./schema";
+import { WorkspaceEnv } from "../runtime/environment";
+import { ProjectNotFound } from "./errors";
 import { runProcess } from "../runtime/process";
+import { ReadFailed } from "../storage/errors";
+import { statLenient } from "../storage/files";
 
-export type ReadWorkspaceOptions = Pick<CoreOptions, "cwd" | "project" | "userConfigPath"> &
-  OperationOptions;
+export interface ProjectRoot {
+  readonly root: string;
+  readonly resolution: "explicit" | "nearest-config" | "git-root";
+}
 
-export async function resolveProjectRoot(
-  cwd: string,
+// An inaccessible ancestor is skipped instead of failing the lookup; the
+// explicit --project path surfaces a typed read failure instead.
+const statProbe = (path: string) => Effect.promise(() => lstat(path).catch(() => undefined));
+
+const statExplicit = statLenient;
+
+/**
+ * Explicit directories must exist and be directories. An implicit lookup
+ * checks the nearest ordinary `skctl.jsonc` first, then the Git worktree root.
+ * Any failure of the git subprocess itself (spawn error, pipe failure) and
+ * any non-zero exit degrades to "no Git root"; interruption stays interruption.
+ */
+export const resolveProjectRoot: (
   explicit?: string,
-  signal?: AbortSignal,
-): Promise<{ root: string; resolution: "explicit" | "nearest-config" | "git-root" }> {
-  if (explicit) {
-    const root = resolve(cwd, explicit);
-    if ((await lstat(root).catch(() => undefined))?.isDirectory())
-      return { root, resolution: "explicit" };
-    throw new SkctlError("PROJECT_NOT_FOUND", "Project directory must exist");
+) => Effect.Effect<
+  ProjectRoot,
+  ProjectNotFound | ReadFailed,
+  WorkspaceEnv | ChildProcessSpawner.ChildProcessSpawner
+> = Effect.fnUntraced(function* (explicit?: string) {
+  const { cwd, project } = yield* WorkspaceEnv;
+  const input = explicit ?? project;
+  if (input) {
+    const root = resolve(cwd, input);
+    const stat = yield* statExplicit(root);
+    if (stat?.isDirectory()) return { root, resolution: "explicit" } satisfies ProjectRoot;
+    return yield* new ProjectNotFound({ message: "Project directory must exist" });
   }
   let current = resolve(cwd);
   while (true) {
-    const config = await lstat(join(current, "skctl.jsonc")).catch(() => undefined);
+    const config = yield* statProbe(join(current, "skctl.jsonc"));
     if (config?.isFile() && !config.isSymbolicLink())
-      return { root: current, resolution: "nearest-config" };
+      return { root: current, resolution: "nearest-config" } satisfies ProjectRoot;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
   }
-  try {
-    const result = await runProcess({ cmd: ["git", "rev-parse", "--show-toplevel"], cwd, signal });
-    const output = new TextDecoder().decode(result.stdout).trim();
-    if (result.status === 0 && output) return { root: output, resolution: "git-root" };
-  } catch (error) {
-    if (error instanceof SkctlError && error.code === "CANCELLED") throw error;
-  }
-  throw new SkctlError("PROJECT_NOT_FOUND", "Project not found");
-}
-export function userConfigFile(options: ReadWorkspaceOptions): string {
+  const git = yield* runProcess({ cmd: ["git", "rev-parse", "--show-toplevel"], cwd }).pipe(
+    Effect.catch(() => Effect.succeed(undefined)),
+  );
+  const output = git ? new TextDecoder().decode(git.stdout).trim() : "";
+  if (git?.status === 0 && output)
+    return { root: output, resolution: "git-root" } satisfies ProjectRoot;
+  return yield* new ProjectNotFound({
+    message:
+      `Project not found from ${cwd}. ` +
+      "Run skctl init to create one here, or pass --project <path> to use another directory.",
+  });
+});
+
+export function userConfigFile(input: { readonly userConfigPath?: string }): string {
   return (
-    options.userConfigPath ??
+    input.userConfigPath ??
     join(
       process.env.XDG_CONFIG_HOME ?? join(process.env.HOME ?? "", ".config"),
       "skctl",
@@ -46,22 +73,43 @@ export function userConfigFile(options: ReadWorkspaceOptions): string {
     )
   );
 }
+
 export function configFile(
-  options: ReadWorkspaceOptions,
+  input: { readonly userConfigPath?: string },
   level: ConfigLevel,
   project: string,
 ): string {
   return level === "global"
-    ? userConfigFile(options)
+    ? userConfigFile(input)
     : join(project, level === "project" ? "skctl.jsonc" : "skctl.local.jsonc");
 }
-export function configInputs(options: ReadWorkspaceOptions, project?: string) {
+
+/** Never influences project-root discovery. */
+export function agentConfigFile(
+  input: { readonly userConfigPath?: string },
+  level: ConfigLevel,
+  project: string,
+): string {
+  return level === "global"
+    ? join(dirname(userConfigFile(input)), "agent.jsonc")
+    : join(project, level === "project" ? "skctl.agent.jsonc" : "skctl.agent.local.jsonc");
+}
+
+export interface ConfigInput {
+  readonly level: ConfigLevel;
+  readonly file: string;
+}
+
+export function configInputs(
+  input: { readonly userConfigPath?: string },
+  project?: string,
+): readonly ConfigInput[] {
   return [
-    { level: "global" as const, file: userConfigFile(options) },
+    { level: "global", file: userConfigFile(input) },
     ...(project
       ? (["project", "local"] as const).map((level) => ({
           level,
-          file: configFile(options, level, project),
+          file: configFile(input, level, project),
         }))
       : []),
   ];

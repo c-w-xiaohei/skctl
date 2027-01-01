@@ -2,12 +2,16 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Cause, Effect, Exit, Fiber, Layer, Option } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { withRepository } from "../../src/source/service/remote/cache";
 import { GitTransfer } from "../../src/source/service/remote/git";
 import { GitObjects } from "../../src/source/service/remote/objects";
-import { createSourceOperation } from "../../src/source/service/remote/network";
+import { makeSourceOperation } from "../../src/source/service/remote/network";
 import { skillTree, sourceTree } from "../../src/source/service/skills";
+import { publicFailure } from "../../src/errors";
 import { runProcess } from "../../src/runtime/process";
+import { environmentLayer } from "../../src/runtime/environment";
 import { createExecutableFixture } from "../executable-fixture";
 import { repositoryFixture, serveRepository } from "./repository-fixture";
 
@@ -29,6 +33,17 @@ const request = {
   ref: "main",
 };
 
+const layer = (env: { sourceTransport?: () => string; githubApiBaseUrl?: string } = {}) =>
+  Layer.merge(environmentLayer({ cwd: "/", ...env }), BunServices.layer);
+
+const run = <A, E>(program: Effect.Effect<A, E, never>) => Effect.runPromise(program);
+
+const failureTag = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isFailure(exit)
+    ? (Option.getOrUndefined(Cause.findErrorOption(exit.cause)) as { _tag?: string } | undefined)
+        ?._tag
+    : undefined;
+
 test("exact tree inspection is literal, scoped and cached; inspecting an old revision cannot repin content", async () => {
   const value = await repositoryFixture({
     "SKILL.md": "outside boundary",
@@ -46,23 +61,31 @@ test("exact tree inspection is literal, scoped and cached; inspecting an old rev
     tree = await value.git("rev-parse", "HEAD:source/literal [*]: root");
   const marker = await value.git("rev-parse", "HEAD:source/literal [*]: root/SKILL.md");
   await value.git("push", value.bare, "HEAD:main");
-  await withRepository({ ...request, transport: () => value.bare }, async (reader) => {
-    const version = await reader.revision({ commit: current });
-    const boundary = await sourceTree(version!, "source");
-    expect(
-      await Promise.all(
-        ["literal [*]: root", "shadow/child", "missing", ""].map((path) =>
-          skillTree(version!, boundary, path),
-        ),
+  await run(
+    Effect.provide(
+      withRepository(request, (reader) =>
+        Effect.gen(function* () {
+          const version = yield* reader.revision({ commit: current });
+          const boundary = yield* sourceTree(version, "source");
+          expect(
+            yield* Effect.all(
+              ["literal [*]: root", "shadow/child", "missing", ""].map((path) =>
+                skillTree(version, boundary, path),
+              ),
+              { concurrency: "unbounded" },
+            ),
+          ).toEqual([tree, undefined, undefined, undefined]);
+          const old = yield* reader.revision({ commit: value.commit });
+          const oldBoundary = yield* sourceTree(old, "source");
+          expect(yield* skillTree(old, oldBoundary, "literal [*]: root")).toBe(oldTree);
+          expect(yield* skillTree(old, oldBoundary, "literal [*]: root")).toBe(oldTree);
+          expect(Buffer.from((yield* version.blobs([marker])).get(marker)!).toString()).toBe("new");
+          expect((yield* reader.revision({ commit: current })).version.commit).toBe(current);
+        }),
       ),
-    ).toEqual([tree, undefined, undefined, undefined]);
-    const old = await reader.revision({ commit: value.commit });
-    const oldBoundary = await sourceTree(old!, "source");
-    expect(await skillTree(old!, oldBoundary, "literal [*]: root")).toBe(oldTree);
-    expect(await skillTree(old!, oldBoundary, "literal [*]: root")).toBe(oldTree);
-    expect(Buffer.from((await version!.blobs([marker])).get(marker)!).toString()).toBe("new");
-    expect((await reader.revision({ commit: current }))?.version.commit).toBe(current);
-  });
+      layer({ sourceTransport: () => value.bare }),
+    ),
+  );
 });
 
 test("one ref advertisement acquires no content and peeled annotated tags win", async () => {
@@ -80,14 +103,21 @@ test("one ref advertisement acquires no content and peeled annotated tags win", 
     { mode: 0o755 },
   );
   process.env.PATH = `${executable}/bin:${previous}`;
-  const operation = createSourceOperation({ source: "ref" });
   try {
-    const transfer = new GitTransfer(
-      request.origin,
-      new GitObjects(join(root, "objects.git")),
-      operation,
+    await run(
+      Effect.provide(
+        Effect.gen(function* () {
+          const operation = yield* makeSourceOperation({ source: "ref" });
+          const transfer = new GitTransfer(
+            request.origin,
+            new GitObjects(join(root, "objects.git")),
+            operation,
+          );
+          expect(yield* transfer.resolve("release")).toBe(commit);
+        }),
+        BunServices.layer,
+      ),
     );
-    expect(await transfer.resolve("release")).toBe(commit);
     const commands = await readFile(log, "utf8");
     expect(commands.match(/ls-remote/g)).toHaveLength(1);
     expect(commands).not.toContain(" fetch ");
@@ -103,18 +133,25 @@ test.skipIf(!Bun.semver.satisfies(Bun.version, ">=1.4.3"))(
     roots.push(value.root);
     const api = serveRepository(value);
     try {
-      await withRepository(
-        {
-          origin: "https://github.com/acme/skills",
-          kind: "github",
-          ref: value.commit,
-          githubApiBaseUrl: "http://unresolvable.invalid",
-          proxy: api.server.url.toString(),
-          budgetMs: 1000,
-        },
-        async (reader) => {
-          expect((await reader.revision({ commit: value.commit }))?.version.tree).toBe(value.tree);
-        },
+      await run(
+        Effect.provide(
+          withRepository(
+            {
+              origin: "https://github.com/acme/skills",
+              kind: "github",
+              ref: value.commit,
+              proxy: api.server.url.toString(),
+              budgetMs: 1000,
+            },
+            (reader) =>
+              Effect.gen(function* () {
+                expect((yield* reader.revision({ commit: value.commit })).version.tree).toBe(
+                  value.tree,
+                );
+              }),
+          ),
+          layer({ githubApiBaseUrl: "http://unresolvable.invalid" }),
+        ),
       );
       expect(api.requests).toHaveLength(2);
     } finally {
@@ -130,50 +167,65 @@ test("GitHub timeout never falls back or renews the operation budget", async () 
     fetch: () => new Promise<Response>(() => {}),
   });
   try {
-    await expect(
-      withRepository(
-        {
-          origin: "https://github.com/acme/skills",
-          kind: "github",
-          ref: "main",
+    const exit = await Effect.runPromiseExit(
+      Effect.provide(
+        withRepository(
+          {
+            origin: "https://github.com/acme/skills",
+            kind: "github",
+            ref: "main",
+            budgetMs: 30,
+          },
+          (reader) => reader.revision({ current: true }),
+        ),
+        layer({
           githubApiBaseUrl: server.url.toString(),
-          budgetMs: 30,
-          transport: () => "/nonexistent-fallback",
-        },
-        async (reader) => reader.revision({ current: true }),
+          sourceTransport: () => "/nonexistent-fallback",
+        }),
       ),
-    ).rejects.toHaveProperty("code", "PROVIDER_TIMEOUT");
+    );
+    expect(failureTag(exit)).toBe("PROVIDER_TIMEOUT");
   } finally {
     await server.stop(true);
   }
 });
 
 test("owned process-group escalation continues after leader exit while its descendant holds pipes", async () => {
-  const controller = new AbortController(),
-    pidFile = join(root, "pid"),
+  const pidFile = join(root, "pid"),
     ready = join(root, "ready");
-  const pending = runProcess({
-    cmd: [
-      "/bin/sh",
-      "-c",
-      `trap 'exit 0' TERM; /bin/sh -c 'trap "" TERM; echo $$ > "${pidFile}"; : > "${ready}"; while :; do sleep 1; done' & wait`,
-    ],
-    signal: controller.signal,
-  });
+  const fiber = Effect.runFork(
+    Effect.provide(
+      runProcess({
+        cmd: [
+          "/bin/sh",
+          "-c",
+          `trap 'exit 0' TERM; /bin/sh -c 'trap "" TERM; echo $$ > "${pidFile}"; : > "${ready}"; while :; do sleep 1; done' & wait`,
+        ],
+      }),
+      BunServices.layer,
+    ),
+  );
   try {
     for (let attempt = 0; attempt < 100 && !(await Bun.file(ready).exists()); attempt++)
       await Bun.sleep(10);
     expect(await Bun.file(ready).exists()).toBe(true);
     const started = performance.now();
-    controller.abort();
-    await expect(pending).rejects.toHaveProperty("code", "CANCELLED");
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    const exit = await Effect.runPromise(Fiber.await(fiber));
     expect(performance.now() - started).toBeLessThan(1500);
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(publicFailure(exit.cause)).toEqual({
+        code: "CANCELLED",
+        message: "Operation cancelled",
+      });
+    }
     const pid = Number(await readFile(pidFile, "utf8"));
     const stat = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
     expect(!stat || /^\d+ \(.*\) Z /u.test(stat)).toBe(true);
   } finally {
-    controller.abort();
-    await pending.catch(() => {});
+    await Effect.runPromise(Fiber.interrupt(fiber));
   }
 });
 
@@ -191,28 +243,32 @@ test("GitHub tree inspection shares cached revision trees without sibling blob r
       : undefined,
   );
   try {
-    await withRepository(
-      {
-        origin: "https://github.com/acme/skills",
-        kind: "github",
-        ref: "main",
-        githubApiBaseUrl: api.server.url.toString(),
-      },
-      async (reader) => {
-        const current = await reader.revision({ commit: value.commit });
-        const boundary = await sourceTree(current!, "source");
-        expect(await skillTree(current!, boundary, "literal [*]: root")).toBe(
-          await value.git("rev-parse", "HEAD:source/literal [*]: root"),
-        );
-        expect(await skillTree(current!, boundary, "missing")).toBeUndefined();
-        const previous = await reader.revision({ commit: old });
-        expect(previous!.version.tree).toBe(current!.version.tree);
-        const before = api.requests.slice();
-        await reader.revision({ commit: old });
-        expect(api.requests).toEqual(before);
-        expect(api.requests.filter((path) => path.includes("/git/trees/"))).toHaveLength(1);
-        expect(api.requests.some((path) => path.includes("/git/blobs/"))).toBe(false);
-      },
+    const tree = await value.git("rev-parse", "HEAD:source/literal [*]: root");
+    await run(
+      Effect.provide(
+        withRepository(
+          {
+            origin: "https://github.com/acme/skills",
+            kind: "github",
+            ref: "main",
+          },
+          (reader) =>
+            Effect.gen(function* () {
+              const current = yield* reader.revision({ commit: value.commit });
+              const boundary = yield* sourceTree(current, "source");
+              expect(yield* skillTree(current, boundary, "literal [*]: root")).toBe(tree);
+              expect(yield* skillTree(current, boundary, "missing")).toBeUndefined();
+              const previous = yield* reader.revision({ commit: old });
+              expect(previous.version.tree).toBe(current.version.tree);
+              const before = api.requests.slice();
+              yield* reader.revision({ commit: old });
+              expect(api.requests).toEqual(before);
+              expect(api.requests.filter((path) => path.includes("/git/trees/"))).toHaveLength(1);
+              expect(api.requests.some((path) => path.includes("/git/blobs/"))).toBe(false);
+            }),
+        ),
+        layer({ githubApiBaseUrl: api.server.url.toString() }),
+      ),
     );
   } finally {
     await api.server.stop(true);

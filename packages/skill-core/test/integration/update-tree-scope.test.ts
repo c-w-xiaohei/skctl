@@ -11,6 +11,8 @@ import type { PrivateState } from "../../src/storage/schema";
 import { GitObjects } from "../../src/source/service/remote/objects";
 import { createExecutableFixture } from "../executable-fixture";
 import { legacySnapshots } from "../snapshot-fixture";
+import { failure, run, runExit } from "../effect-kit";
+import { Effect, Exit } from "effect";
 afterEach(() => mock.restore());
 const sourceRoot = "library/skills";
 const reviewPath = "group/review";
@@ -38,12 +40,15 @@ async function localReviewFixture() {
       );
       await writeFile(join(boundary, path, "resource.txt"), `Original ${path} resource\n`);
     }
-    await api.registerSource(core, {
-      level: "project",
-      id: "local-review",
-      binding: { kind: "local", path: "./origin", root: "library/skills" },
-    });
-    await api.installSkills(core, { source: "local-review", paths: ["one"] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local-review",
+        binding: { kind: "local", path: "./origin", root: "library/skills" },
+      }),
+      core,
+    );
+    await run(api.installSkills({ source: "local-review", paths: ["one"] }), core);
     return { root, localOrigin, boundary, stateFile, core, cleanup };
   } catch (error) {
     await cleanup();
@@ -179,13 +184,16 @@ exec ${quote(realGit)} "$@"
       userConfigPath: join(root, "user.jsonc"),
       sourceTransport: (url: string) => (url === origin ? pathToFileURL(bare).href : undefined),
     };
-    await api.registerSource(core, {
-      level: "project",
-      id: "remote",
-      binding: { kind: "git", origin, root: sourceRoot, ref },
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "remote",
+        binding: { kind: "git", origin, root: sourceRoot, ref },
+      }),
+      core,
+    );
     async function install(paths = [reviewPath]) {
-      await api.installSkills(core, { source: "remote", paths, exactRevision: first });
+      await run(api.installSkills({ source: "remote", paths, exactRevision: first }), core);
     }
     async function clearTrace() {
       await writeFile(trace, "");
@@ -229,11 +237,14 @@ for (const legacy of [false, true]) {
         );
       }
       const installedRevision = await value.commit("batch installed Roots");
-      await api.installSkills(value.core, {
-        source: "remote",
-        paths,
-        exactRevision: installedRevision,
-      });
+      await run(
+        api.installSkills({
+          source: "remote",
+          paths,
+          exactRevision: installedRevision,
+        }),
+        value.core,
+      );
       if (legacy) {
         const state = await value.state();
         await writeFile(
@@ -280,7 +291,7 @@ for (const legacy of [false, true]) {
       const excluded = (await value.git("rev-parse", ...excludedSpecs)).split("\n");
       const before = await readFile(value.stateFile);
       await value.clearTrace();
-      const observation = (await api.checkUpdate(value.core, { source: "remote" })).value;
+      const observation = (await run(api.checkUpdate({ source: "remote" }), value.core)).value;
       expect(observation.exactRevision).toBe(targetRevision);
       expect(observation.added).toEqual([]);
       expect(observation.changed.map((item) => item.path).sort()).toEqual([...changedPaths].sort());
@@ -298,11 +309,14 @@ for (const legacy of [false, true]) {
       expect(checkCommands.filter((line) => line.includes("ls-tree"))).toHaveLength(0);
       await value.clearTrace();
       const localReads = spyOn(gitObjects, "readBlob");
-      await api.updateSkills(value.core, {
-        source: "remote",
-        paths: selectedPaths,
-        exactRevision: targetRevision,
-      });
+      await run(
+        api.updateSkills({
+          source: "remote",
+          paths: selectedPaths,
+          exactRevision: targetRevision,
+        }),
+        value.core,
+      );
       const trace = await readFile(value.trace, "utf8");
       expect(
         trace.split("\n").filter((line) => line.includes(" fetch ") && line.includes("--stdin")),
@@ -350,16 +364,22 @@ test("W3 nested Remote install persists the actual full Root tree, not Source/re
 test("W3 empty boundary Root persists full Origin coordinates and checks with metadata only at same C", async () => {
   const value = await fixture();
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "boundary",
-      binding: { kind: "git", origin, root: `${sourceRoot}/${reviewPath}`, ref: "main" },
-    });
-    await api.installSkills(value.core, {
-      source: "boundary",
-      paths: [""],
-      exactRevision: value.first,
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "boundary",
+        binding: { kind: "git", origin, root: `${sourceRoot}/${reviewPath}`, ref: "main" },
+      }),
+      value.core,
+    );
+    await run(
+      api.installSkills({
+        source: "boundary",
+        paths: [""],
+        exactRevision: value.first,
+      }),
+      value.core,
+    );
     expect((await value.state()).installed[0]).toMatchObject({
       path: "",
       treeIdentity: {
@@ -370,7 +390,7 @@ test("W3 empty boundary Root persists full Origin coordinates and checks with me
     });
     await value.clearTrace();
     expect(
-      (await api.checkUpdate(value.core, { source: "boundary" })).value.unchanged,
+      (await run(api.checkUpdate({ source: "boundary" }), value.core)).value.unchanged,
     ).toHaveLength(1);
     const trace = await readFile(value.trace, "utf8");
     expect(trace.split("\n").filter((line) => line.includes("ls-remote"))).toHaveLength(1);
@@ -386,18 +406,24 @@ test("W3 empty boundary Root persists full Origin coordinates and checks with me
 test("W3 fully qualified branch ref resolves once and reuses cached exact metadata", async () => {
   const value = await fixture("refs/heads/main");
   try {
-    await api.registerSource(value.core, {
-      level: "project",
-      id: "qualified",
-      binding: { kind: "git", origin, root: sourceRoot, ref: "refs/heads/main" },
-    });
-    await api.installSkills(value.core, {
-      source: "qualified",
-      paths: [reviewPath],
-      exactRevision: value.first,
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "qualified",
+        binding: { kind: "git", origin, root: sourceRoot, ref: "refs/heads/main" },
+      }),
+      value.core,
+    );
+    await run(
+      api.installSkills({
+        source: "qualified",
+        paths: [reviewPath],
+        exactRevision: value.first,
+      }),
+      value.core,
+    );
     await value.clearTrace();
-    const result = await api.checkUpdate(value.core, { source: "qualified" });
+    const result = await run(api.checkUpdate({ source: "qualified" }), value.core);
     expect(result.value.unchanged).toEqual([expect.objectContaining({ path: reviewPath })]);
     const trace = await readFile(value.trace, "utf8");
     expect(trace.split("\n").filter((line) => line.includes("ls-remote"))).toHaveLength(1);
@@ -418,18 +444,21 @@ test("W3 unchanged child tree is removed when a malformed ordinary ancestor shad
     expect(await value.git("rev-parse", `${revision}:${sourceRoot}/${reviewPath}`)).toBe(
       await value.git("rev-parse", `${value.first}:${sourceRoot}/${reviewPath}`),
     );
-    const observation = await api.checkUpdate(value.core, { source: "remote" });
+    const observation = await run(api.checkUpdate({ source: "remote" }), value.core);
     expect(observation.value).toMatchObject({
       changed: [],
       unchanged: [],
       removed: [{ path: reviewPath }],
     });
-    await api.updateSkills(value.core, {
-      source: "remote",
-      paths: [],
-      remove: [reviewPath],
-      exactRevision: revision,
-    });
+    await run(
+      api.updateSkills({
+        source: "remote",
+        paths: [],
+        remove: [reviewPath],
+        exactRevision: revision,
+      }),
+      value.core,
+    );
     expect((await value.state()).installed).toEqual([]);
   } finally {
     await value.cleanup();
@@ -458,7 +487,9 @@ test("W3 unresolved and unavailable old revisions fail without content fallback"
       );
       const before = await readFile(value.stateFile, "utf8");
       await value.clearTrace();
-      await expect(api.checkUpdate(value.core, { source: "remote" })).rejects.toMatchObject({
+      expect(
+        failure(await runExit(api.checkUpdate({ source: "remote" }), value.core)),
+      ).toMatchObject({
         code: "PINNED_COMMIT_UNAVAILABLE",
       });
       expect(await readFile(value.stateFile, "utf8")).toBe(before);
@@ -480,30 +511,45 @@ test("W3 invalid selections and obsolete explicit baselines reject before remote
     await value.install();
     for (const paths of [["other"], [reviewPath, reviewPath], ["../escape"], ["group//review"]]) {
       await value.clearTrace();
-      await expect(
-        api.updateSkills(value.core, { source: "remote", paths, exactRevision: value.first }),
-      ).rejects.toMatchObject({
+      expect(
+        failure(
+          await runExit(
+            api.updateSkills({ source: "remote", paths, exactRevision: value.first }),
+            value.core,
+          ),
+        ),
+      ).toMatchObject({
         code: paths[0] === "other" ? "SKILL_NOT_FOUND" : "INVALID_ARGUMENT",
       });
       expect(await readFile(value.trace, "utf8")).toBe("");
     }
     await value.clearTrace();
-    await expect(
-      api.updateSkills(value.core, {
-        source: "remote",
-        paths: [reviewPath],
-        remove: [reviewPath],
-        exactRevision: value.first,
-      }),
-    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
-    await expect(
-      api.updateSkills(value.core, {
-        source: "remote",
-        paths: [reviewPath],
-        exactRevision: value.first,
-        expectedBaseline: "obsolete",
-      }),
-    ).rejects.toMatchObject({ code: "TRANSACTION_CONFLICT" });
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "remote",
+            paths: [reviewPath],
+            remove: [reviewPath],
+            exactRevision: value.first,
+          }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "remote",
+            paths: [reviewPath],
+            exactRevision: value.first,
+            expectedBaseline: "obsolete",
+          }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({ code: "TRANSACTION_CONFLICT" });
     expect(await readFile(value.trace, "utf8")).toBe("");
   } finally {
     await value.cleanup();
@@ -516,27 +562,36 @@ test("W3 supplied and omitted baselines reject Source-owned installation changes
       await value.install([reviewPath, "other"]);
       await value.put(`${reviewPath}/scripts/run.sh`, "changed selected content\n");
       const revision = await value.commit("reviewed update");
-      const baseline = (await api.getUpdateBaseline(value.core, { source: "remote" })).value;
+      const baseline = (await run(api.getUpdateBaseline({ source: "remote" }), value.core)).value;
       const prepare = service.withPreparedSkills;
-      spyOn(service, "withPreparedSkills").mockImplementation(async function <T>(
+      spyOn(service, "withPreparedSkills").mockImplementation(function <A, E, R>(
         context: service.SourceContext,
         paths: readonly string[],
         revision: string | undefined,
-        operation: (skills: readonly service.PreparedSkill[]) => Promise<T>,
-      ): Promise<T> {
-        return prepare(context, paths, revision, async (skills) => {
-          await api.uninstallSkills(value.core, { source: "remote", paths: ["other"] });
-          return operation(skills);
-        });
+        operation: (skills: readonly service.PreparedSkill[]) => Effect.Effect<A, E, R>,
+      ) {
+        return prepare(context, paths, revision, (skills) =>
+          Effect.andThen(
+            Effect.promise(() =>
+              run(api.uninstallSkills({ source: "remote", paths: ["other"] }), value.core),
+            ),
+            operation(skills),
+          ),
+        );
       });
-      await expect(
-        api.updateSkills(value.core, {
-          source: "remote",
-          paths: [reviewPath],
-          exactRevision: revision,
-          ...(reviewed ? { expectedBaseline: baseline } : {}),
-        }),
-      ).rejects.toMatchObject({ code: "TRANSACTION_CONFLICT" });
+      expect(
+        failure(
+          await runExit(
+            api.updateSkills({
+              source: "remote",
+              paths: [reviewPath],
+              exactRevision: revision,
+              ...(reviewed ? { expectedBaseline: baseline } : {}),
+            }),
+            value.core,
+          ),
+        ),
+      ).toMatchObject({ code: "TRANSACTION_CONFLICT" });
       expect((await value.state()).installed[0]).toMatchObject({
         path: reviewPath,
         adoptedRevision: value.first,
@@ -555,7 +610,7 @@ test("W3 normal check is installed-only and compares resource and executable-mod
     await writeFile(join(value.work, "README.md"), "unrelated repository edit\n");
     const unrelated = await value.commit("unrelated commit");
     await value.clearTrace();
-    const observation = await api.checkUpdate(value.core, { source: "remote" });
+    const observation = await run(api.checkUpdate({ source: "remote" }), value.core);
     expect(observation.value).toMatchObject({
       exactRevision: unrelated,
       added: [],
@@ -583,17 +638,20 @@ test("W3 normal check is installed-only and compares resource and executable-mod
         .filter((line) => line.includes(" init --bare ")),
     ).toHaveLength(0);
     await value.commit("resource-only change");
-    expect((await api.checkUpdate(value.core, { source: "remote" })).value.changed).toEqual([
+    expect((await run(api.checkUpdate({ source: "remote" }), value.core)).value.changed).toEqual([
       expect.objectContaining({ path: reviewPath }),
     ]);
-    await api.updateSkills(value.core, {
-      source: "remote",
-      paths: [reviewPath],
-      exactRevision: await value.git("rev-parse", "HEAD"),
-    });
+    await run(
+      api.updateSkills({
+        source: "remote",
+        paths: [reviewPath],
+        exactRevision: await value.git("rev-parse", "HEAD"),
+      }),
+      value.core,
+    );
     await chmod(join(value.work, sourceRoot, reviewPath, "scripts/run.sh"), 0o755);
     await value.commit("executable-mode-only change");
-    expect((await api.checkUpdate(value.core, { source: "remote" })).value.changed).toEqual([
+    expect((await run(api.checkUpdate({ source: "remote" }), value.core)).value.changed).toEqual([
       expect.objectContaining({ path: reviewPath }),
     ]);
   } finally {
@@ -610,11 +668,14 @@ test("W3 selected update ignores unselected invalid resources and retains indepe
     const selected = await value.commit("selected metadata and unselected unsafe resource");
     const unsafeBlob = await value.git("rev-parse", `${selected}:${sourceRoot}/other/unsafe`);
     await value.clearTrace();
-    await api.updateSkills(value.core, {
-      source: "remote",
-      paths: [reviewPath],
-      exactRevision: selected,
-    });
+    await run(
+      api.updateSkills({
+        source: "remote",
+        paths: [reviewPath],
+        exactRevision: selected,
+      }),
+      value.core,
+    );
     const state = await value.state();
     expect(state.installed.find((item) => item.path === "other")).toEqual(oldOther);
     expect(state.installed.find((item) => item.path === reviewPath)).toMatchObject({
@@ -636,24 +697,37 @@ test("W3 same-commit shortcut rejoins final binding guard and present-valid remo
   try {
     await value.install();
     const before = await readFile(value.stateFile, "utf8");
-    await expect(
-      api.updateSkills(value.core, {
-        source: "remote",
-        paths: [],
-        remove: [reviewPath],
-        exactRevision: value.first,
-      }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "remote",
+            paths: [],
+            remove: [reviewPath],
+            exactRevision: value.first,
+          }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(value.stateFile, "utf8")).toBe(before);
     const compare = service.compareSource;
-    spyOn(service, "compareSource").mockImplementation(async (...args) => {
-      const result = await compare(...args);
-      await writeFile(join(value.root, "skctl.jsonc"), "{}\n");
-      return result;
-    });
-    await expect(api.checkUpdate(value.core, { source: "remote" })).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-    });
+    spyOn(service, "compareSource").mockImplementation(
+      (...args: Parameters<typeof service.compareSource>) =>
+        Effect.gen(function* () {
+          const result = yield* compare(...args);
+          yield* Effect.promise(() => writeFile(join(value.root, "skctl.jsonc"), "{}\n"));
+          // An online comparison never yields undefined; that branch is retained-only.
+          if (result === undefined)
+            return yield* Effect.die(new Error("Unexpected undefined comparison"));
+          return result;
+        }),
+    );
+    expect(failure(await runExit(api.checkUpdate({ source: "remote" }), value.core))).toMatchObject(
+      {
+        code: "CONFIG_CONFLICT",
+      },
+    );
     expect(await readFile(value.stateFile, "utf8")).toBe(before);
   } finally {
     await value.cleanup();
@@ -681,7 +755,7 @@ test("W3 legacy missing-tree recovery uses retrievable old metadata without rewr
     await writeFile(join(value.work, "README.md"), "new unrelated commit\n");
     const revision = await value.commit("legacy comparison target");
     await value.clearTrace();
-    expect((await api.checkUpdate(value.core, { source: "remote" })).value).toMatchObject({
+    expect((await run(api.checkUpdate({ source: "remote" }), value.core)).value).toMatchObject({
       changed: [],
       removed: [],
       added: [],
@@ -697,7 +771,7 @@ test("W3 legacy missing-tree recovery uses retrievable old metadata without rewr
     const trees = spyOn(gitObjects, "readTree");
     const closure = spyOn(GitObjects.prototype, "verifyTree");
     const restored = (
-      await api.checkUpdate(value.core, { source: "remote", observation: "retained" })
+      await run(api.checkUpdate({ source: "remote", observation: "retained" }), value.core)
     ).value;
     expect(restored?.unchanged.map((item) => item.path)).toEqual([reviewPath]);
     expect(restored?.exactRevision).toBe(revision);
@@ -721,37 +795,46 @@ test("W3 Local checks target installed Roots, tolerate malformed status, and gua
     await writeFile(join(skill, "SKILL.md"), "---\nname: review\ndescription: First\n---\n");
     await writeFile(join(root, "skctl.jsonc"), "{}\n");
     const core = { cwd: root, userConfigPath: join(root, "user.jsonc") };
-    await api.registerSource(core, {
-      level: "project",
-      id: "local",
-      binding: { kind: "local", path: "./skills", root: "" },
-    });
-    await api.installSkills(core, { source: "local", paths: [reviewPath] });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "local",
+        binding: { kind: "local", path: "./skills", root: "" },
+      }),
+      core,
+    );
+    await run(api.installSkills({ source: "local", paths: [reviewPath] }), core);
     await writeFile(join(unrelated, "SKILL.md"), "---\nname: other\ndescription: Unrelated\n---\n");
     await chmod(unrelated, 0);
-    expect((await api.checkUpdate(core, { source: "local" })).value).toMatchObject({
+    expect((await run(api.checkUpdate({ source: "local" }), core)).value).toMatchObject({
       added: [],
       unchanged: [{ path: reviewPath }],
     });
     await writeFile(join(skill, "SKILL.md"), "malformed own marker\n");
     await chmod(skill, 0);
-    await expect(api.checkUpdate(core, { source: "local" })).rejects.toThrow();
+    expect(Exit.isFailure(await runExit(api.checkUpdate({ source: "local" }), core))).toBe(true);
     await chmod(skill, 0o700);
-    expect((await api.checkUpdate(core, { source: "local" })).value.removed).toEqual([
+    expect((await run(api.checkUpdate({ source: "local" }), core)).value.removed).toEqual([
       expect.objectContaining({ path: reviewPath }),
     ]);
     const remove = service.assertRemovedSkills;
-    const inspection = spyOn(service, "assertRemovedSkills").mockImplementation(async (...args) => {
-      await remove(...args);
-      await writeFile(join(skill, "SKILL.md"), "---\nname: review\ndescription: Revived\n---\n");
-    });
-    await expect(
-      api.updateSkills(core, { source: "local", paths: [], remove: [reviewPath] }),
-    ).rejects.toMatchObject({ code: "TRANSACTION_CONFLICT" });
-    expect((await api.getWorkspace(core)).value.installedSkills).toHaveLength(1);
+    const inspection = spyOn(service, "assertRemovedSkills").mockImplementation(
+      (...args: Parameters<typeof service.assertRemovedSkills>) =>
+        Effect.tap(remove(...args), () =>
+          Effect.promise(() =>
+            writeFile(join(skill, "SKILL.md"), "---\nname: review\ndescription: Revived\n---\n"),
+          ),
+        ),
+    );
+    expect(
+      failure(
+        await runExit(api.updateSkills({ source: "local", paths: [], remove: [reviewPath] }), core),
+      ),
+    ).toMatchObject({ code: "TRANSACTION_CONFLICT" });
+    expect((await run(api.getWorkspace(), core)).value.installedSkills).toHaveLength(1);
     inspection.mockRestore();
     await writeFile(join(root, "skills", "group", "SKILL.md"), "malformed ancestor\n");
-    expect((await api.checkUpdate(core, { source: "local" })).value.removed).toHaveLength(1);
+    expect((await run(api.checkUpdate({ source: "local" }), core)).value.removed).toHaveLength(1);
   } finally {
     if (saved === undefined) delete process.env.SKCTL_STATE_DIR;
     else process.env.SKCTL_STATE_DIR = saved;
@@ -763,7 +846,7 @@ test("W3 empty Installed Source checks have no remote work but still rejoin the 
   const value = await fixture();
   try {
     await value.clearTrace();
-    expect((await api.checkUpdate(value.core, { source: "remote" })).value).toMatchObject({
+    expect((await run(api.checkUpdate({ source: "remote" }), value.core)).value).toMatchObject({
       changed: [],
       removed: [],
       unchanged: [],
@@ -771,14 +854,22 @@ test("W3 empty Installed Source checks have no remote work but still rejoin the 
     });
     expect(await readFile(value.trace, "utf8")).toBe("");
     const compare = service.compareSource;
-    spyOn(service, "compareSource").mockImplementation(async (...args) => {
-      const result = await compare(...args);
-      await writeFile(join(value.root, "skctl.jsonc"), "{}\n");
-      return result;
-    });
-    await expect(api.checkUpdate(value.core, { source: "remote" })).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-    });
+    spyOn(service, "compareSource").mockImplementation(
+      (...args: Parameters<typeof service.compareSource>) =>
+        Effect.gen(function* () {
+          const result = yield* compare(...args);
+          yield* Effect.promise(() => writeFile(join(value.root, "skctl.jsonc"), "{}\n"));
+          // An online comparison never yields undefined; that branch is retained-only.
+          if (result === undefined)
+            return yield* Effect.die(new Error("Unexpected undefined comparison"));
+          return result;
+        }),
+    );
+    expect(failure(await runExit(api.checkUpdate({ source: "remote" }), value.core))).toMatchObject(
+      {
+        code: "CONFIG_CONFLICT",
+      },
+    );
   } finally {
     await value.cleanup();
   }
@@ -787,35 +878,48 @@ test("W3 malformed own metadata is changed, cannot be removed, and fails update 
   const value = await fixture();
   try {
     await value.install();
-    await api.createCollection(value.core, { level: "project", collection: "team" });
-    await api.addMember(value.core, {
-      level: "project",
-      collection: "team",
-      name: "review",
-      address: { source: "remote", path: reviewPath },
-    });
+    await run(api.createCollection({ level: "project", collection: "team" }), value.core);
+    await run(
+      api.addMember({
+        level: "project",
+        collection: "team",
+        name: "review",
+        address: { source: "remote", path: reviewPath },
+      }),
+      value.core,
+    );
     await value.put(`${reviewPath}/SKILL.md`, "malformed own marker\n");
     const revision = await value.commit("malformed root");
     const before = await readFile(value.stateFile, "utf8");
-    expect((await api.checkUpdate(value.core, { source: "remote" })).value).toMatchObject({
+    expect((await run(api.checkUpdate({ source: "remote" }), value.core)).value).toMatchObject({
       changed: [{ path: reviewPath }],
       removed: [],
     });
-    await expect(
-      api.updateSkills(value.core, {
-        source: "remote",
-        paths: [reviewPath],
-        exactRevision: revision,
-      }),
-    ).rejects.toThrow();
-    await expect(
-      api.updateSkills(value.core, {
-        source: "remote",
-        paths: [],
-        remove: [reviewPath],
-        exactRevision: revision,
-      }),
-    ).rejects.toMatchObject({ code: "CONFIG_CONFLICT" });
+    expect(
+      Exit.isFailure(
+        await runExit(
+          api.updateSkills({
+            source: "remote",
+            paths: [reviewPath],
+            exactRevision: revision,
+          }),
+          value.core,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "remote",
+            paths: [],
+            remove: [reviewPath],
+            exactRevision: revision,
+          }),
+          value.core,
+        ),
+      ),
+    ).toMatchObject({ code: "CONFIG_CONFLICT" });
     expect(await readFile(value.stateFile, "utf8")).toBe(before);
   } finally {
     await value.cleanup();
@@ -827,11 +931,14 @@ test("W3 Remote reinstall preserves first-install name and target metadata valid
     await value.install();
     await value.put(`${reviewPath}/SKILL.md`, "---\nname: other\ndescription: Reinstalled\n---\n");
     const revision = await value.commit("renamed root");
-    await api.installSkills(value.core, {
-      source: "remote",
-      paths: [reviewPath],
-      exactRevision: revision,
-    });
+    await run(
+      api.installSkills({
+        source: "remote",
+        paths: [reviewPath],
+        exactRevision: revision,
+      }),
+      value.core,
+    );
     expect((await value.state()).installed[0]).toMatchObject({
       name: "review",
       description: "Reinstalled",
@@ -872,9 +979,11 @@ test("W3 legacy old-revision transport failure fails instead of authorizing dige
       ),
     );
     await value.clearTrace();
-    await expect(api.checkUpdate(value.core, { source: "remote" })).rejects.toMatchObject({
-      code: "PROVIDER_UNAVAILABLE",
-    });
+    expect(failure(await runExit(api.checkUpdate({ source: "remote" }), value.core))).toMatchObject(
+      {
+        code: "PROVIDER_UNAVAILABLE",
+      },
+    );
     expect(await readFile(value.stateFile, "utf8")).toBe(before);
     expect(await readFile(value.wants, "utf8")).not.toContain(
       await value.git("rev-parse", `${value.first}:${sourceRoot}/${reviewPath}/scripts/run.sh`),
@@ -898,9 +1007,11 @@ test("W3 persisted comparison evidence with contradictory full Origin identity f
     }));
     await writeFile(value.stateFile, JSON.stringify({ ...state, installed }));
     await value.clearTrace();
-    await expect(api.checkUpdate(value.core, { source: "remote" })).rejects.toMatchObject({
-      code: "CONFIG_CONFLICT",
-    });
+    expect(failure(await runExit(api.checkUpdate({ source: "remote" }), value.core))).toMatchObject(
+      {
+        code: "CONFIG_CONFLICT",
+      },
+    );
     expect(await readFile(value.trace, "utf8")).toBe("");
   } finally {
     await value.cleanup();
@@ -951,12 +1062,17 @@ test("W3 genuine tree change with normalized equal Snapshot digest still advance
     }
     const revision = await inputGit("empty tree change\n", "commit-tree", tree, "-p", value.first);
     await value.git("push", "origin", `${revision}:main`);
-    expect((await api.checkUpdate(value.core, { source: "remote" })).value.changed).toHaveLength(1);
-    await api.updateSkills(value.core, {
-      source: "remote",
-      paths: [reviewPath],
-      exactRevision: revision,
-    });
+    expect(
+      (await run(api.checkUpdate({ source: "remote" }), value.core)).value.changed,
+    ).toHaveLength(1);
+    await run(
+      api.updateSkills({
+        source: "remote",
+        paths: [reviewPath],
+        exactRevision: revision,
+      }),
+      value.core,
+    );
     const after = (await value.state()).installed[0]!;
     expect(after).not.toHaveProperty("digest");
     if (after.kind !== "remote" || before.kind !== "remote")
@@ -980,31 +1096,40 @@ test("W3 effective repository name collisions use retained installed metadata wi
       userConfigPath: join(value.root, "user.jsonc"),
       sourceTransport: () => pathToFileURL(value.bare).href,
     };
-    await api.registerSource(core, {
-      level: "project",
-      id: "repository",
-      binding: {
-        kind: "git",
-        origin: "https://github.com/acme/w3.git",
-        root: sourceRoot,
-        ref: "main",
-      },
-    });
-    await api.installSkills(core, {
-      source: "repository",
-      paths: [reviewPath, "other"],
-      exactRevision: value.first,
-    });
+    await run(
+      api.registerSource({
+        level: "project",
+        id: "repository",
+        binding: {
+          kind: "git",
+          origin: "https://github.com/acme/w3.git",
+          root: sourceRoot,
+          ref: "main",
+        },
+      }),
+      core,
+    );
+    await run(
+      api.installSkills({
+        source: "repository",
+        paths: [reviewPath, "other"],
+        exactRevision: value.first,
+      }),
+      core,
+    );
     await value.put(
       `${reviewPath}/SKILL.md`,
       "---\nname: other\ndescription: Renamed but stable\n---\n",
     );
     const renamed = await value.commit("target name differs from stable entry");
-    await api.installSkills(core, {
-      source: "repository",
-      paths: [reviewPath],
-      exactRevision: renamed,
-    });
+    await run(
+      api.installSkills({
+        source: "repository",
+        paths: [reviewPath],
+        exactRevision: renamed,
+      }),
+      core,
+    );
     expect((await value.state()).installed.find((item) => item.path === reviewPath)?.name).toBe(
       "review",
     );
@@ -1012,9 +1137,14 @@ test("W3 effective repository name collisions use retained installed metadata wi
     const conflicting = await value.commit("new collision");
     const before = await readFile(value.stateFile, "utf8");
     await value.clearTrace();
-    await expect(
-      api.installSkills(core, { source: "repository", paths: ["new"], exactRevision: conflicting }),
-    ).rejects.toMatchObject({ code: "EXPOSURE_CONFLICT" });
+    expect(
+      failure(
+        await runExit(
+          api.installSkills({ source: "repository", paths: ["new"], exactRevision: conflicting }),
+          core,
+        ),
+      ),
+    ).toMatchObject({ code: "EXPOSURE_CONFLICT" });
     expect(await readFile(value.stateFile, "utf8")).toBe(before);
     expect(await readFile(value.wants, "utf8")).not.toContain(
       await value.git("rev-parse", `${conflicting}:${sourceRoot}/other/resource.txt`),
@@ -1037,16 +1167,22 @@ for (const operation of ["check", "install", "update"] as const) {
       const before = await readFile(value.stateFile, "utf8");
       expect(readSpy.mock.calls.some(([path]) => path === value.stateFile)).toBe(true);
       readSpy.mockClear();
-      const pending =
+      const outcome =
         operation === "check"
-          ? api.checkUpdate(value.core, { source: "local-review" })
+          ? failure(await runExit(api.checkUpdate({ source: "local-review" }), value.core))
           : operation === "install"
-            ? api.installSkills(value.core, { source: "local-review", paths: ["one"] })
-            : api.updateSkills(value.core, { source: "local-review", paths: ["one"] });
-      const outcome = await pending.then(
-        () => ({ code: "UNEXPECTED_SUCCESS" }),
-        (error) => error,
-      );
+            ? failure(
+                await runExit(
+                  api.installSkills({ source: "local-review", paths: ["one"] }),
+                  value.core,
+                ),
+              )
+            : failure(
+                await runExit(
+                  api.updateSkills({ source: "local-review", paths: ["one"] }),
+                  value.core,
+                ),
+              );
       // Unsafe Source prefixes are acquisition integrity failures, not authorized
       // missing Installed Roots. Otherwise removal could cross this same link.
       expect(outcome).toMatchObject({ code: "PROVIDER_INTEGRITY_FAILED" });
@@ -1073,18 +1209,20 @@ test("W3 M1 Local prefix validation keeps marker shadowing inside the Source bou
       join(value.localOrigin, "library", "SKILL.md"),
       "another outside-boundary marker\n",
     );
-    expect((await api.checkUpdate(value.core, { source: "local-review" })).value).toMatchObject({
+    expect(
+      (await run(api.checkUpdate({ source: "local-review" }), value.core)).value,
+    ).toMatchObject({
       changed: [],
       removed: [],
       unchanged: [{ path: "one" }],
     });
-    await api.installSkills(value.core, { source: "local-review", paths: ["two"] });
-    expect((await api.getWorkspace(value.core)).value.effective.sources[0]?.origin).toBe(
+    await run(api.installSkills({ source: "local-review", paths: ["two"] }), value.core);
+    expect((await run(api.getWorkspace(), value.core)).value.effective.sources[0]?.origin).toBe(
       value.localOrigin,
     );
     await writeFile(join(value.boundary, "SKILL.md"), "malformed ordinary boundary marker\n");
     expect(
-      (await api.checkUpdate(value.core, { source: "local-review" })).value.removed,
+      (await run(api.checkUpdate({ source: "local-review" }), value.core)).value.removed,
     ).toHaveLength(2);
     const installed = JSON.parse(await readFile(value.stateFile, "utf8")).installed;
     expect(installed[0]).toEqual(JSON.parse(before).installed[0]);
@@ -1095,34 +1233,43 @@ test("W3 M1 Local prefix validation keeps marker shadowing inside the Source bou
 test("Local resources are live and do not participate in metadata update baselines", async () => {
   const value = await localReviewFixture();
   try {
-    const baseline = (await api.getUpdateBaseline(value.core, { source: "local-review" })).value;
+    const baseline = (await run(api.getUpdateBaseline({ source: "local-review" }), value.core))
+      .value;
     await writeFile(join(value.boundary, "one/resource.txt"), "Live resource change");
-    expect((await api.getUpdateBaseline(value.core, { source: "local-review" })).value).toBe(
+    expect((await run(api.getUpdateBaseline({ source: "local-review" }), value.core)).value).toBe(
       baseline,
     );
     expect(
-      (await api.checkUpdate(value.core, { source: "local-review" })).value.unchanged,
+      (await run(api.checkUpdate({ source: "local-review" }), value.core)).value.unchanged,
     ).toHaveLength(1);
     expect(
-      await api.readInstalledResource(value.core, {
-        address: { source: "local-review", path: "one" },
-        path: "resource.txt",
-      }),
+      await run(
+        api.readInstalledResource({
+          address: { source: "local-review", path: "one" },
+          path: "resource.txt",
+        }),
+        value.core,
+      ),
     ).toMatchObject({ kind: "text", text: "Live resource change" });
     await writeFile(
       join(value.boundary, "one/SKILL.md"),
       "---\nname: one\ndescription: New metadata\n---\n",
     );
     expect(
-      (await api.checkUpdate(value.core, { source: "local-review" })).value.changed,
+      (await run(api.checkUpdate({ source: "local-review" }), value.core)).value.changed,
     ).toHaveLength(1);
-    await expect(
-      api.updateSkills(value.core, {
-        source: "local-review",
-        paths: ["one"],
-        expectedBaseline: baseline,
-      }),
-    ).rejects.toHaveProperty("code", "TRANSACTION_CONFLICT");
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "local-review",
+            paths: ["one"],
+            expectedBaseline: baseline,
+          }),
+          value.core,
+        ),
+      ).code,
+    ).toBe("TRANSACTION_CONFLICT");
   } finally {
     await value.cleanup();
   }

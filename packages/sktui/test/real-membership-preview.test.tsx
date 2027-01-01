@@ -4,11 +4,13 @@ import { testRender } from "@opentui/solid";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import * as api from "@skctl/core";
+import * as core from "@skctl/core";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { testEffects } from "./direct-source.fixture";
 import { enterLive, focusLive } from "./reader-test-controls";
 import { openMainPage } from "./main-page-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 for (const entry of ["single", "checked", "stale-address"] as const) {
   test(`real Core ${entry} Membership preview resolves member origin to declaration owner without writes`, async () => {
     const root = await mkdtemp(join(tmpdir(), "real-membership-preview-"));
@@ -26,21 +28,32 @@ for (const entry of ["single", "checked", "stale-address"] as const) {
         "---\nname: guide\ndescription: Isolated membership preview\n---\n# Guide\n",
       );
       const environment = { cwd: root, userConfigPath: join(root, "user.jsonc") };
-      const core = api;
-      await core.registerSource(environment, {
-        level: "project",
-        id: "local-team",
-        binding: { kind: "local", path: local, root: "" },
-      });
-      await core.installSkills(environment, { source: "local-team", paths: ["guide"] });
-      await core.createCollection(environment, { level: "project", collection: "team" });
-      await core.addMember(environment, {
-        level: "project",
-        collection: "team",
-        name: "guide",
-        address: { source: "local-team", path: "guide" },
-      });
-      const workspace = (await core.getWorkspace(environment)).value;
+      // Seed the fixture through the same environment-bound runtime the App
+      // will use: the legacy `core.op(environment, request)` calls are exactly
+      // one mutation evaluation of each new Effect operation.
+      const host = testCoreRuntime(environment);
+      await host.boundary.runMutation(
+        core.registerSource({
+          level: "project",
+          id: "local-team",
+          binding: { kind: "local", path: local, root: "" },
+        }),
+      );
+      await host.boundary.runMutation(
+        core.installSkills({ source: "local-team", paths: ["guide"] }),
+      );
+      await host.boundary.runMutation(
+        core.createCollection({ level: "project", collection: "team" }),
+      );
+      await host.boundary.runMutation(
+        core.addMember({
+          level: "project",
+          collection: "team",
+          name: "guide",
+          address: { source: "local-team", path: "guide" },
+        }),
+      );
+      const workspace = (await host.boundary.runCore(core.getWorkspace())).value;
       if (workspace.effective.status !== "complete")
         throw new Error("Expected complete real fixture");
       const collection = workspace.effective.collectionsView.find((item) => item.id === "team")!;
@@ -64,83 +77,124 @@ for (const entry of ["single", "checked", "stale-address"] as const) {
       });
       const traced: import("../src/session").TuiCore = {
         ...core,
-        getWorkspace: async (...args: Parameters<typeof core.getWorkspace>) => {
-          try {
-            return await core.getWorkspace(...args);
-          } finally {
-            workspaceFinished();
-          }
-        },
-        setUse: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        removeSource: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        uninstallSkills: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        removeConfig: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        createCollection: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        removeCollection: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        editMembers: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        addMember: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        removeMember: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        importMembers: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        addReference: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        removeReference: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        setLink: async () => {
-          writes++;
-          throw new Error("Preview/cancel must not mutate the real fixture");
-        },
-        previewMembershipBatch: async (...args: Parameters<typeof core.previewMembershipBatch>) => {
-          requests.push(args[1]);
-          try {
-            const receipt = await core.previewMembershipBatch(...args);
-            allowed.push(receipt.value.allowed);
-            return receipt;
-          } finally {
-            previewFinished();
-          }
+        getWorkspace: (...args: Parameters<typeof core.getWorkspace>) =>
+          core.getWorkspace(...args).pipe(Effect.ensuring(Effect.sync(() => workspaceFinished()))),
+        setUse: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        removeSource: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        uninstallSkills: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        removeConfig: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        createCollection: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        removeCollection: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        editMembers: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        addMember: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        removeMember: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        importMembers: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        addReference: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        removeReference: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        setLink: () =>
+          // The count is part of the effect, not its construction: an operation
+          // the host never runs must stay uncounted, exactly the cancellation
+          // refusal the guard exists to prove.
+          Effect.suspend(() => {
+            writes++;
+            return Effect.die(new Error("Preview/cancel must not mutate the real fixture"));
+          }),
+        previewMembershipBatch: (...args: Parameters<typeof core.previewMembershipBatch>) => {
+          requests.push(args[0]);
+          return core.previewMembershipBatch(...args).pipe(
+            Effect.tap((receipt) => Effect.sync(() => allowed.push(receipt.value.allowed))),
+            Effect.ensuring(Effect.sync(() => previewFinished())),
+          );
         },
       };
-      setup = await testRender(
-        () => <App core={traced} environment={environment} exit={() => {}} />,
-        {
-          width: 144,
-          height: 40,
-        },
-      );
+      setup = await testRender(() => <App core={traced} {...host} exit={() => {}} />, {
+        width: 144,
+        height: 40,
+      });
       await workspaceDone;
       await setup.flush();
       await openMainPage(setup, "collections");
@@ -153,18 +207,22 @@ for (const entry of ["single", "checked", "stale-address"] as const) {
       if (entry !== "checked") {
         if (entry === "stale-address") {
           // An isolated competing edit after display, not a TUI write.
-          await core.removeMember(environment, {
-            level: "project",
-            collection: "team",
-            name: "guide",
-            expectedAddress: { source: "local-team", path: "guide" },
-          });
-          await core.addMember(environment, {
-            level: "project",
-            collection: "team",
-            name: "guide",
-            address: { source: "local-team", path: "replacement" },
-          });
+          await host.boundary.runMutation(
+            core.removeMember({
+              level: "project",
+              collection: "team",
+              name: "guide",
+              expectedAddress: { source: "local-team", path: "guide" },
+            }),
+          );
+          await host.boundary.runMutation(
+            core.addMember({
+              level: "project",
+              collection: "team",
+              name: "guide",
+              address: { source: "local-team", path: "replacement" },
+            }),
+          );
           config = await readFile(join(root, "skctl.jsonc"));
         }
         await enterLive(setup, "collection-more");
@@ -240,14 +298,18 @@ test("real Core batch preview and confirm accept NFC-equivalent names and write 
       "---\nname: guide\ndescription: NFC test\n---\n# Guide\n",
     );
     const environment = { cwd: root, userConfigPath: join(root, "user.jsonc") };
-    const core = api;
-    await core.registerSource(environment, {
-      level: "project",
-      id: "local-team",
-      binding: { kind: "local", path: local, root: "" },
-    });
-    await core.installSkills(environment, { source: "local-team", paths: ["guide"] });
-    await core.createCollection(environment, { level: "project", collection: "team" });
+    const host = testCoreRuntime(environment);
+    await host.boundary.runMutation(
+      core.registerSource({
+        level: "project",
+        id: "local-team",
+        binding: { kind: "local", path: local, root: "" },
+      }),
+    );
+    await host.boundary.runMutation(core.installSkills({ source: "local-team", paths: ["guide"] }));
+    await host.boundary.runMutation(
+      core.createCollection({ level: "project", collection: "team" }),
+    );
     const decomposed = "cafe\u0301";
     const canonical = decomposed.normalize("NFC");
     const effects = testEffects(core, environment);
@@ -263,7 +325,7 @@ test("real Core batch preview and confirm accept NFC-equivalent names and write 
       if (review?.kind !== "membership-batch") throw new Error("Expected batch membership review");
       expect(review.impact.allowed).toBe(true);
       expect(await effects.confirmCollection(review)).toBe(true);
-      const workspace = (await core.getWorkspace(environment)).value;
+      const workspace = (await host.boundary.runCore(core.getWorkspace())).value;
       const collection =
         workspace.effective.status === "complete"
           ? workspace.effective.collectionsView.find((item) => item.id === "team")

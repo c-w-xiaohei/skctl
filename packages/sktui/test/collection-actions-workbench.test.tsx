@@ -8,15 +8,24 @@ import {
   type BaseRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
-import { SkctlError, type WorkspaceView, type SkillAddress } from "@skctl/core";
+import { Effect } from "effect";
+import {
+  ConfigConflict,
+  TransactionConflict,
+  type WorkspaceView,
+  type SkillAddress,
+} from "@skctl/core";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { App } from "../src/app";
+import type { TuiCore } from "../src/session";
 import { openMainPage } from "./main-page-controls";
 import { collectionRelationRows } from "../src/collections-page";
 import { collectionRelationKey } from "../src/collections/relationship-inspector";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
+
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import {
   enterLive,
@@ -91,57 +100,57 @@ async function mount(
     previews: unknown[] = [],
     usePreviews: unknown[] = [];
   const core = directSourceCore(input, {
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => {
-      reads.push(address);
-      const text = `# ${address.path}\n\nExact installed ${address.path} instructions.`;
-      return {
-        address,
-        name: address.path,
-        description: address.path,
-        rawText: text,
-        markdownText: text,
-      };
-    },
+    loadInstalledSkill: ({ address }) =>
+      Effect.suspend(() => {
+        reads.push(address);
+        const text = `# ${address.path}\n\nExact installed ${address.path} instructions.`;
+        return Effect.succeed({
+          address,
+          name: address.path,
+          description: address.path,
+          rawText: text,
+          markdownText: text,
+        });
+      }),
     ...configuration,
   });
   const preview = core.previewMembershipBatch;
-  core.previewMembershipBatch = async (
-    _environment: import("@skctl/core").CoreOptions,
-    request,
-    options,
-  ) => {
-    previews.push(request);
-    return preview(_environment, request, options);
-  };
+  core.previewMembershipBatch = (request) =>
+    Effect.suspend(() => {
+      previews.push(request);
+      return preview(request);
+    });
   const previewUse = core.previewCollectionUse;
-  core.previewCollectionUse = async (
-    _environment: import("@skctl/core").CoreOptions,
-    request,
-    options,
-  ) => {
-    usePreviews.push(request);
-    return previewUse(_environment, request, options);
-  };
-  const guardWrite = async () => {
-    throw new Error("Unconfirmed row actions must not mutate Config");
-  };
-  core.addMember = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    changes.push({ method: "addMember", request });
-    return guardWrite();
-  };
-  core.removeMember = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    changes.push({ method: "removeMember", request });
-    return guardWrite();
-  };
-  core.editMembers = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    changes.push({ method: "editMembers", request });
-    return guardWrite();
-  };
-  core.setUse = async (_environment: import("@skctl/core").CoreOptions, request) => {
-    changes.push({ method: "use.set", request });
-    return guardWrite();
-  };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, { width, height });
+  core.previewCollectionUse = (request) =>
+    Effect.suspend(() => {
+      usePreviews.push(request);
+      return previewUse(request);
+    });
+  const guardWrite = () => Effect.die(new Error("Unconfirmed row actions must not mutate Config"));
+  core.addMember = (request) =>
+    Effect.suspend(() => {
+      changes.push({ method: "addMember", request });
+      return guardWrite();
+    });
+  core.removeMember = (request) =>
+    Effect.suspend(() => {
+      changes.push({ method: "removeMember", request });
+      return guardWrite();
+    });
+  core.editMembers = (request) =>
+    Effect.suspend(() => {
+      changes.push({ method: "editMembers", request });
+      return guardWrite();
+    });
+  core.setUse = (request) =>
+    Effect.suspend(() => {
+      changes.push({ method: "use.set", request });
+      return guardWrite();
+    });
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
+    width,
+    height,
+  });
   return {
     setup,
     reads,
@@ -196,13 +205,14 @@ async function openContents(setup: Setup) {
 test("Collection description opens the existing editor and saves to the selected declaration", async () => {
   const writes: unknown[] = [];
   const mounted = await mount(100, 24, projection(), {
-    setCollectionContent: async (_environment, request) => {
-      writes.push(request);
-      return {
-        value: { level: request.level, file: request.expectedOwner!.file, changed: true },
-        diagnostics: [],
-      };
-    },
+    setCollectionContent: (request) =>
+      Effect.suspend(() => {
+        writes.push(request);
+        return Effect.succeed({
+          value: { level: request.level, file: request.expectedOwner!.file, changed: true },
+          diagnostics: [],
+        });
+      }),
   });
   const { setup } = mounted;
   try {
@@ -261,56 +271,59 @@ test.each(["link", "reference", "import"] as const)(
     const owner = base.effective.collectionsView[0]!.declared[0]!;
     const previews: unknown[] = [];
     const mounted = await mount(100, 24, base, {
-      previewAddReference: async (_environment, request) => {
-        previews.push(request);
-        return {
-          value: {
-            kind: "reference",
-            collection: request.collection,
-            name: request.name,
-            referencedCollection: request.target,
-            description: request.description,
-            owner,
-            decision: { kind: "direct", owner },
-            allowed: true,
-          },
-          diagnostics: [],
-        };
-      },
-      previewImport: async (_environment, request) => {
-        previews.push(request);
-        return {
-          value: {
-            kind: "collection-import",
-            source: request.from,
-            destination: request.into,
-            owner,
-            additions: [],
-            skipped: [],
-            conflicts: [],
-            allowed: true,
-          },
-          diagnostics: [],
-        };
-      },
-      previewLinkChange: async (_environment, request) => {
-        previews.push(request);
-        return {
-          value: {
-            kind: "link-change",
-            collection: request.collection,
-            target: request.target,
-            owner,
-            linked: request.linked,
-            members: [],
-            disappearingSelectors: [],
-            retainedSelectors: [],
-            blockers: [],
-            allowed: true,
-          },
-          diagnostics: [],
-        };
-      },
+      previewAddReference: (request) =>
+        Effect.suspend(() => {
+          previews.push(request);
+          return Effect.succeed({
+            value: {
+              kind: "reference",
+              collection: request.collection,
+              name: request.name,
+              referencedCollection: request.target,
+              description: request.description,
+              owner,
+              decision: { kind: "direct", owner },
+              allowed: true,
+            },
+            diagnostics: [],
+          });
+        }),
+      previewImport: (request) =>
+        Effect.suspend(() => {
+          previews.push(request);
+          return Effect.succeed({
+            value: {
+              kind: "collection-import",
+              source: request.from,
+              destination: request.into,
+              owner,
+              additions: [],
+              skipped: [],
+              conflicts: [],
+              allowed: true,
+            },
+            diagnostics: [],
+          });
+        }),
+      previewLinkChange: (request) =>
+        Effect.suspend(() => {
+          previews.push(request);
+          return Effect.succeed({
+            value: {
+              kind: "link-change",
+              collection: request.collection,
+              target: request.target,
+              owner,
+              linked: request.linked,
+              members: [],
+              disappearingSelectors: [],
+              retainedSelectors: [],
+              blockers: [],
+              allowed: true,
+            },
+            diagnostics: [],
+          });
+        }),
     });
     const { setup } = mounted;
     try {
@@ -560,28 +573,33 @@ test("unlinking a direct relation previews and executes with its enclosing Colle
   const previews: unknown[] = [];
   const writes: unknown[] = [];
   const mounted = await mount(144, 40, input, {
-    previewLinkChange: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      previews.push(request);
-      return {
-        value: {
-          kind: "link-change",
-          collection: request.collection,
-          target: request.target,
-          owner,
-          linked: request.linked,
-          members: [],
-          disappearingSelectors: [],
-          retainedSelectors: [],
-          blockers: [],
-          allowed: true,
-        },
-        diagnostics: [],
-      };
-    },
-    setLink: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      writes.push(request);
-      return { value: { level: owner.level, file: owner.file, changed: true }, diagnostics: [] };
-    },
+    previewLinkChange: (request) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed({
+          value: {
+            kind: "link-change",
+            collection: request.collection,
+            target: request.target,
+            owner,
+            linked: request.linked,
+            members: [],
+            disappearingSelectors: [],
+            retainedSelectors: [],
+            blockers: [],
+            allowed: true,
+          },
+          diagnostics: [],
+        });
+      }),
+    setLink: (request) =>
+      Effect.suspend(() => {
+        writes.push(request);
+        return Effect.succeed({
+          value: { level: owner.level, file: owner.file, changed: true },
+          diagnostics: [],
+        });
+      }),
   });
   const { setup } = mounted;
   try {
@@ -642,26 +660,31 @@ test("removing a direct Reference preserves its expected value and enclosing Col
   const previews: unknown[] = [];
   const writes: unknown[] = [];
   const mounted = await mount(144, 40, input, {
-    previewRemoveReference: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      previews.push(request);
-      return {
-        value: {
-          kind: "reference",
-          collection: request.collection,
-          name: request.name,
-          referencedCollection: "docs",
-          description: "Team docs",
-          owner,
-          decision: { kind: "direct", owner },
-          allowed: true,
-        },
-        diagnostics: [],
-      };
-    },
-    removeReference: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      writes.push(request);
-      return { value: { level: owner.level, file: owner.file, changed: true }, diagnostics: [] };
-    },
+    previewRemoveReference: (request) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed({
+          value: {
+            kind: "reference",
+            collection: request.collection,
+            name: request.name,
+            referencedCollection: "docs",
+            description: "Team docs",
+            owner,
+            decision: { kind: "direct", owner },
+            allowed: true,
+          },
+          diagnostics: [],
+        });
+      }),
+    removeReference: (request) =>
+      Effect.suspend(() => {
+        writes.push(request);
+        return Effect.succeed({
+          value: { level: owner.level, file: owner.file, changed: true },
+          diagnostics: [],
+        });
+      }),
   });
   const { setup } = mounted;
   try {
@@ -810,27 +833,36 @@ test("Collection unified preview preserves mounted Reference draft on failure an
   let previews = 0;
   let writes = 0;
   const mounted = await mount(144, 40, input, {
-    previewAddReference: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      if (++previews === 1) throw new SkctlError("PROVIDER_UNAVAILABLE", "retry preview");
-      return {
-        value: {
-          kind: "reference",
-          collection: request.collection,
-          name: request.name,
-          referencedCollection: request.target,
-          description: request.description,
-          decision: { kind: "direct", owner },
-          owner,
-          allowed: true,
-        },
-        diagnostics: [],
-      };
-    },
-    addReference: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      mounted.changes.push({ method: "addReference", request });
-      if (++writes === 1) throw new SkctlError("CONFIG_CONFLICT", "changed after preview");
-      return { value: { level: "project", file: owner.file, changed: true }, diagnostics: [] };
-    },
+    previewAddReference: (request) =>
+      Effect.suspend(() => {
+        previews++;
+        if (previews === 1)
+          return Effect.fail(new TransactionConflict({ message: "retry preview" }));
+        return Effect.succeed({
+          value: {
+            kind: "reference",
+            collection: request.collection,
+            name: request.name,
+            referencedCollection: request.target,
+            description: request.description,
+            decision: { kind: "direct", owner },
+            owner,
+            allowed: true,
+          },
+          diagnostics: [],
+        });
+      }),
+    addReference: (request) =>
+      Effect.suspend(() => {
+        mounted.changes.push({ method: "addReference", request });
+        writes++;
+        if (writes === 1)
+          return Effect.fail(new ConfigConflict({ message: "changed after preview" }));
+        return Effect.succeed({
+          value: { level: "project", file: owner.file, changed: true },
+          diagnostics: [],
+        });
+      }),
   });
   const { setup } = mounted;
   try {
@@ -895,30 +927,30 @@ test("Collection removal close and reopen ignores the previous session's late pr
     readonly finish: () => void;
   }[] = [];
   const mounted = await mount(144, 40, input, {
-    previewCollectionRemoval: (
-      _environment: import("@skctl/core").CoreOptions,
-      _request,
-      options,
-    ) =>
-      new Promise((resolve) => {
-        pending.push({
-          signal: options?.signal,
-          finish: () =>
-            resolve({
-              value: {
-                kind: "collection-removal",
-                owner,
-                decision: { kind: "direct", owner },
-                repository: { derived: false, producers: [] },
-                disappearingSelectors: [],
-                retainedSelectors: [],
-                blockers: [],
-                allowed: true,
-              },
-              diagnostics: [],
-            }),
-        });
-      }),
+    previewCollectionRemoval: () =>
+      Effect.callback<Effect.Success<ReturnType<TuiCore["previewCollectionRemoval"]>>>(
+        (resume, signal) => {
+          pending.push({
+            signal,
+            finish: () =>
+              resume(
+                Effect.succeed({
+                  value: {
+                    kind: "collection-removal",
+                    owner,
+                    decision: { kind: "direct", owner },
+                    repository: { derived: false, producers: [] },
+                    disappearingSelectors: [],
+                    retainedSelectors: [],
+                    blockers: [],
+                    allowed: true,
+                  },
+                  diagnostics: [],
+                }),
+              ),
+          });
+        },
+      ),
   });
   const { setup } = mounted;
   try {
@@ -950,25 +982,29 @@ test("Collection removal-plan dismissal retains checked origins when a cancelled
   let finish!: () => void;
   let signal: AbortSignal | undefined;
   const mounted = await mount(144, 40, input, {
-    previewMembershipBatch: (_environment: import("@skctl/core").CoreOptions, request, options) =>
-      new Promise((resolve) => {
-        signal = options?.signal;
-        finish = () =>
-          resolve({
-            value: {
-              kind: "membership-batch",
-              collection: request.collection,
-              decision: { kind: "direct", owner },
-              additions: request.additions,
-              removals: request.removals,
-              affected: [],
-              blockers: [],
-              effectful: true,
-              allowed: true,
-            },
-            diagnostics: [],
-          });
-      }),
+    previewMembershipBatch: (request) =>
+      Effect.callback<Effect.Success<ReturnType<TuiCore["previewMembershipBatch"]>>>(
+        (resume, callbackSignal) => {
+          signal = callbackSignal;
+          finish = () =>
+            resume(
+              Effect.succeed({
+                value: {
+                  kind: "membership-batch",
+                  collection: request.collection,
+                  decision: { kind: "direct", owner },
+                  additions: request.additions,
+                  removals: request.removals,
+                  affected: [],
+                  blockers: [],
+                  effectful: true,
+                  allowed: true,
+                },
+                diagnostics: [],
+              }),
+            );
+        },
+      ),
   });
   const { setup } = mounted;
   try {

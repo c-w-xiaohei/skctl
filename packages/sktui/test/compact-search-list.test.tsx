@@ -5,10 +5,13 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { openAllInstalledSkills, parsedEnter, waitForReaderBody } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("search results retain the matching text on the Skill row without a redundant heading", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 110, height: 36 },
   );
   try {
@@ -41,7 +44,9 @@ test.each([100, 140])(
   "search rows are adjacent and pointer opens the exact row at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height: 30 },
     );
     try {

@@ -8,11 +8,13 @@ import {
   type BaseRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { App } from "../src/app";
-import { SkctlError, type WorkspaceView } from "@skctl/core";
+import { ResourceNotFound, type WorkspaceView } from "@skctl/core";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerProjection } from "./installed-reader.fixture";
 import {
   enterLive,
@@ -23,6 +25,7 @@ import {
   parsedEnter,
   parsedEscape,
   selectedReaderTab,
+  waitForReaderBody,
 } from "./reader-test-controls";
 let setup: Awaited<ReturnType<typeof testRender>> | undefined;
 afterEach(() => {
@@ -32,16 +35,6 @@ afterEach(() => {
 async function settleHighlighting(node: BaseRenderable): Promise<void> {
   if (node instanceof CodeRenderable) await node.highlightingDone;
   for (const child of node.getChildren()) await settleHighlighting(child);
-}
-async function waitForBody(text: string) {
-  const contains = (node: BaseRenderable): boolean =>
-    (node instanceof CodeRenderable && node.plainText.includes(text)) ||
-    node.getChildren().some(contains);
-  await setup!.waitFor(() => contains(setup!.renderer.root));
-  await setup!.renderOnce();
-  await settleHighlighting(setup!.renderer.root);
-  await setup!.renderOnce();
-  expect(setup!.captureCharFrame()).toContain(text);
 }
 async function mount(
   width = 144,
@@ -53,25 +46,22 @@ async function mount(
   setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
           ...hooks,
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-            options,
-          ) => {
-            const { address } = request;
-            reads.push(address.path);
-            if (hooks.loadInstalledSkill)
-              return hooks.loadInstalledSkill(_environment, request, options);
-            return {
-              address,
-              name: address.path,
-              description: "",
-              markdownText: `# ${address.path}\n\nBody of ${address.path}\n\n${Array.from({ length: 80 }, (_, index) => `Line ${index}`).join("\n\n")}`,
-              rawText: `Body of ${address.path}`,
-            };
-          },
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              const { address } = request;
+              reads.push(address.path);
+              if (hooks.loadInstalledSkill) return hooks.loadInstalledSkill(request);
+              return Effect.succeed({
+                address,
+                name: address.path,
+                description: "",
+                markdownText: `# ${address.path}\n\nBody of ${address.path}\n\n${Array.from({ length: 80 }, (_, index) => `Line ${index}`).join("\n\n")}`,
+                rawText: `Body of ${address.path}`,
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -114,25 +104,28 @@ async function executeReaderAction(id: string, search: string) {
 test("wide list selection displays installed body without an Inspector or activation", async () => {
   const mutations: string[] = [];
   const reads = await mount(144, 40, readerProjection(), {
-    discoverSkills: async () => {
-      mutations.push("discover");
-      throw new Error("Reader must not acquire provider content");
-    },
-    installSkills: async () => {
-      mutations.push("install");
-      return { value: [], diagnostics: [] };
-    },
-    updateSkills: async () => {
-      mutations.push("update");
-      return { value: undefined, diagnostics: [] };
-    },
+    discoverSkills: () =>
+      Effect.suspend(() => {
+        mutations.push("discover");
+        return Effect.die(new Error("Reader must not acquire provider content"));
+      }),
+    installSkills: () =>
+      Effect.suspend(() => {
+        mutations.push("install");
+        return Effect.succeed({ value: [] as never[], diagnostics: [] });
+      }),
+    updateSkills: () =>
+      Effect.suspend(() => {
+        mutations.push("update");
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
   });
   await setup!.waitForFrame((frame) => frame.includes("Body of guide"));
   expect(setup!.renderer.currentFocusedRenderable?.id).toBe("installed-skill-browser");
   expect(setup!.renderer.root.findDescendantById("skill-inspector")).toBeUndefined();
   expect(setup!.renderer.root.findDescendantById("skill-preview-open")).toBeUndefined();
   setup!.mockInput.pressArrow("down");
-  await waitForBody("Body of reference");
+  await waitForReaderBody(setup!, "Body of reference");
   expect(reads).toEqual(["guide", "reference"]);
   expect(mutations).toEqual([]);
   expect(setup!.renderer.currentFocusedRenderable?.id).toBe("installed-skill-browser");
@@ -141,19 +134,20 @@ test("wide list selection displays installed body without an Inspector or activa
 test("failed B reads and retries stay B while the list remains usable", async () => {
   let attempts = 0;
   const reads = await mount(144, 40, readerProjection(), {
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => {
-      if (address.path === "reference" && ++attempts === 1)
-        throw new SkctlError("RESOURCE_NOT_FOUND", "B instructions missing");
-      return {
-        address,
-        name: address.path,
-        description: "",
-        markdownText: `Body of ${address.path}`,
-        rawText: `Body of ${address.path}`,
-      };
-    },
+    loadInstalledSkill: ({ address }) =>
+      Effect.suspend(() => {
+        if (address.path === "reference" && ++attempts === 1)
+          return Effect.fail(new ResourceNotFound({ message: "B instructions missing" }));
+        return Effect.succeed({
+          address,
+          name: address.path,
+          description: "",
+          markdownText: `Body of ${address.path}`,
+          rawText: `Body of ${address.path}`,
+        });
+      }),
   });
-  await waitForBody("Body of guide");
+  await waitForReaderBody(setup!, "Body of guide");
   expect(reads).toEqual(["guide"]);
   setup!.mockInput.pressArrow("down");
   await setup!.waitFor(() => reads.includes("reference"));
@@ -219,7 +213,7 @@ test("same-list A-B-A restores body position and default body, resize preserves 
   await parsedEscape(setup!);
   await setup!.mockInput.typeText(" ");
   setup!.mockInput.pressArrow("down");
-  await waitForBody("Body of reference");
+  await waitForReaderBody(setup!, "Body of reference");
   setup!.mockInput.pressArrow("up");
   await setup!.waitFor(() => selectedReaderTab(setup!) === 0);
   await setup!.renderOnce();
@@ -251,7 +245,7 @@ test.each(["resources", "installation"] as const)(
     else await openInstallation(setup!);
     await focusLive(setup!, "skills-query");
     await setup!.mockInput.typeText("reference");
-    await waitForBody("Body of reference");
+    await waitForReaderBody(setup!, "Body of reference");
     expect(selectedReaderTab(setup!)).toBe(0);
     expect((setup!.renderer.root.findDescendantById("skills-query") as InputRenderable).value).toBe(
       "reference",
@@ -272,28 +266,29 @@ test("explicit installed Reload refreshes Local instructions and an already-acti
     })),
   };
   const reads = await mount(144, 40, projection, {
-    getWorkspace: async () => {
-      workspaceReads++;
-      return { value: projection, diagnostics: [] };
-    },
-    checkUpdate: async () => {
-      checks++;
-      throw new Error("Unexpected remote check from Reader");
-    },
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => ({
-      address,
-      name: address.path,
-      description: "",
-      markdownText: `Installed version ${version}`,
-      rawText: `Installed version ${version}`,
-    }),
-    listInstalledResources: async (
-      _environment: import("@skctl/core").CoreOptions,
-      { address },
-    ) => {
-      resourceReads.push(`${address.path}:v${version}`);
-      return [{ kind: "file", path: `v${version}.md` }];
-    },
+    getWorkspace: () =>
+      Effect.suspend(() => {
+        workspaceReads++;
+        return Effect.succeed({ value: projection, diagnostics: [] });
+      }),
+    checkUpdate: () =>
+      Effect.suspend(() => {
+        checks++;
+        return Effect.die(new Error("Unexpected remote check from Reader"));
+      }),
+    loadInstalledSkill: ({ address }) =>
+      Effect.succeed({
+        address,
+        name: address.path,
+        description: "",
+        markdownText: `Installed version ${version}`,
+        rawText: `Installed version ${version}`,
+      }),
+    listInstalledResources: ({ address }) =>
+      Effect.suspend(() => {
+        resourceReads.push(`${address.path}:v${version}`);
+        return Effect.succeed([{ kind: "file" as const, path: `v${version}.md` }]);
+      }),
   });
   await parsedEnter(setup!);
   await openReaderTab(setup!, 1);
@@ -315,7 +310,7 @@ test("explicit installed Reload refreshes Local instructions and an already-acti
   await setup!.waitForFrame((frame) => frame.includes("v1.md"));
   expect(resourceReads).toEqual(["guide:v0", "guide:v1"]);
   await openReaderTab(setup!, 0);
-  await waitForBody("Installed version 1");
+  await waitForReaderBody(setup!, "Installed version 1");
 });
 test("Back after a remote update restores Resources with current payloads and a live list focus", async () => {
   let snapshot = readerProjection();
@@ -324,89 +319,115 @@ test("Back after a remote update restores Resources with current payloads and a 
   const address = snapshot.installedSkills[0]!.address;
   const mutations: unknown[] = [];
   const resources: number[] = [];
+  let releaseResourceRead: (() => void) | undefined;
   const reads = await mount(144, 40, snapshot, {
-    getWorkspace: async () => ({ value: snapshot, diagnostics: [] }),
-    getUpdateBaseline: async () => ({ value: "reader-baseline", diagnostics: [] }),
-    checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => ({
-      value: {
-        source,
-        kind: "github",
-        exactRevision: revision,
-        baseline: "reader-baseline",
-        changed: [{ path: address.path, name: "guide", description: "" }],
-        unchanged: [],
-        removed: [],
-        added: [],
-      },
-      diagnostics: [],
-    }),
-    updateSkills: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      mutations.push(request);
-      version = 1;
-      snapshot = {
-        ...snapshot,
-        installedSkills: snapshot.installedSkills.map((skill) => ({
-          ...skill,
-          owner: { ...skill.owner, relevantRemoteRevision: revision },
-        })),
-      };
-      return { value: undefined, diagnostics: [] };
-    },
-    loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, { address }) => ({
-      address,
-      name: address.path,
-      description: "",
-      markdownText: `Installed version ${version}`,
-      rawText: `Installed version ${version}`,
-    }),
-    listInstalledResources: async () => {
-      resources.push(version);
-      return [{ kind: "file", path: `v${version}.txt` }];
-    },
-    readInstalledResource: async (_environment: import("@skctl/core").CoreOptions, { path }) => ({
-      kind: "text",
-      path,
-      format: "text",
-      text: "Old resource content",
-    }),
+    getWorkspace: () => Effect.succeed({ value: snapshot, diagnostics: [] }),
+    getUpdateBaseline: () => Effect.succeed({ value: "reader-baseline", diagnostics: [] }),
+    checkUpdate: ({ source }) =>
+      Effect.succeed({
+        value: {
+          source,
+          kind: "github" as const,
+          exactRevision: revision,
+          baseline: "reader-baseline",
+          changed: [{ path: address.path, name: "guide", description: "" }],
+          unchanged: [],
+          removed: [],
+          added: [],
+        },
+        diagnostics: [],
+      }),
+    updateSkills: (request) =>
+      Effect.suspend(() => {
+        mutations.push(request);
+        version = 1;
+        snapshot = {
+          ...snapshot,
+          installedSkills: snapshot.installedSkills.map((skill) => ({
+            ...skill,
+            owner: { ...skill.owner, relevantRemoteRevision: revision },
+          })),
+        };
+        return Effect.succeed({ value: undefined, diagnostics: [] });
+      }),
+    loadInstalledSkill: ({ address }) =>
+      Effect.succeed({
+        address,
+        name: address.path,
+        description: "",
+        markdownText: `Installed version ${version}`,
+        rawText: `Installed version ${version}`,
+      }),
+    listInstalledResources: () =>
+      Effect.suspend(() => {
+        resources.push(version);
+        const result = [{ kind: "file" as const, path: `v${version}.txt` }];
+        if (version === 0) return Effect.succeed(result);
+        // The post-update reload is held at the Effect boundary: cancellation
+        // semantics belong to the callback's resume, never to construction,
+        // and the test releases the read explicitly after asserting the
+        // restored focus before the remount can take it (the HEAD contract).
+        return Effect.callback<{ kind: "file"; path: string }[]>((resume) => {
+          releaseResourceRead = () => resume(Effect.succeed(result));
+        });
+      }),
+    readInstalledResource: ({ path }) =>
+      Effect.succeed({
+        kind: "text" as const,
+        path,
+        format: "text" as const,
+        text: "Old resource content",
+      }),
   });
-  await parsedEnter(setup!);
-  await openReaderTab(setup!, 1);
-  await enterLive(setup!, "resource-browser");
-  await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "resource-content");
-  setup!.mockInput.pressKey("p", { ctrl: true });
-  await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "palette-choices");
-  const choices = setup!.renderer.root.findDescendantById("palette-choices") as SelectRenderable;
-  const index = choices.options.findIndex((option) => option.value.id === "skill-check-updates");
-  expect(index).toBeGreaterThanOrEqual(0);
-  choices.setSelectedIndex(index);
-  await parsedEnter(setup!);
-  await setup!.waitFor(() => !!setup!.renderer.root.findDescendantById("updates-browser"));
-  expect(mutations).toEqual([]);
-  await enterLive(setup!, "updates-browser");
-  await setup!.waitFor(() => !!setup!.renderer.root.findDescendantById("source-updates-browser"));
-  await enterLive(setup!, "source-updates-update-all");
-  await setup!.waitForFrame((frame) => frame.includes("Updated 1 Skill"), { maxPasses: 200 });
-  expect(mutations).toHaveLength(1);
-  expect(mutations[0]).toMatchObject({
-    source: address.source,
-    paths: [address.path],
-    exactRevision: revision,
-  });
-  await enterLive(setup!, "route-back");
-  await setup!.waitFor(() => !!setup!.renderer.root.findDescendantById("updates-browser"));
-  await enterLive(setup!, "route-back");
-  await setup!.waitForFrame((frame) => frame.includes("v1.txt"));
-  expect(selectedReaderTab(setup!)).toBe(1);
-  expect(setup!.renderer.currentFocusedRenderable?.id).toBe("reader-resources-status");
-  setup!.mockInput.pressArrow("down");
-  await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "resource-browser");
-  expect(setup!.renderer.root.findDescendantById("resource-content")?.id).toBeUndefined();
-  expect(setup!.captureCharFrame()).not.toContain("Old resource content");
-  expect(resources).toEqual([0, 1]);
-  expect(reads).toEqual(["guide", "guide"]);
-  await openReaderTab(setup!, 0);
-  await waitForBody("Installed version 1");
+  try {
+    await parsedEnter(setup!);
+    await openReaderTab(setup!, 1);
+    await enterLive(setup!, "resource-browser");
+    await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "resource-content");
+    setup!.mockInput.pressKey("p", { ctrl: true });
+    await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "palette-choices");
+    const choices = setup!.renderer.root.findDescendantById("palette-choices") as SelectRenderable;
+    const index = choices.options.findIndex((option) => option.value.id === "skill-check-updates");
+    expect(index).toBeGreaterThanOrEqual(0);
+    choices.setSelectedIndex(index);
+    await parsedEnter(setup!);
+    await setup!.waitFor(() => !!setup!.renderer.root.findDescendantById("updates-browser"));
+    expect(mutations).toEqual([]);
+    await enterLive(setup!, "updates-browser");
+    await setup!.waitFor(() => !!setup!.renderer.root.findDescendantById("source-updates-browser"));
+    await enterLive(setup!, "source-updates-update-all");
+    await setup!.waitForFrame((frame) => frame.includes("Updated 1 Skill"), { maxPasses: 200 });
+    expect(mutations).toHaveLength(1);
+    expect(mutations[0]).toMatchObject({
+      source: address.source,
+      paths: [address.path],
+      exactRevision: revision,
+    });
+    await enterLive(setup!, "route-back");
+    await setup!.waitFor(() => !!setup!.renderer.root.findDescendantById("updates-browser"));
+    await enterLive(setup!, "route-back");
+    // Phase one, deterministic: the post-update resource reload is still held
+    // inside the callback, so the list cannot have remounted. The restored
+    // route focus must be the compact status row, and the assertion never
+    // depended on the reload finishing before the user travelled back.
+    expect(selectedReaderTab(setup!)).toBe(1);
+    expect(setup!.renderer.currentFocusedRenderable?.id).toBe("reader-resources-status");
+    expect(setup!.captureCharFrame()).not.toContain("Old resource content");
+    // Phase two: releasing the read lets the list remount, and the remount
+    // takes the compact focus back from the status row (the HEAD contract).
+    releaseResourceRead?.();
+    await setup!.waitForFrame((frame) => frame.includes("v1.txt"), { maxPasses: 200 });
+    await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "resource-browser");
+    setup!.mockInput.pressArrow("down");
+    await setup!.waitFor(() => setup!.renderer.currentFocusedRenderable?.id === "resource-browser");
+    expect(setup!.renderer.root.findDescendantById("resource-content")?.id).toBeUndefined();
+    expect(resources).toEqual([0, 1]);
+    expect(reads).toEqual(["guide", "guide"]);
+    await openReaderTab(setup!, 0);
+    await waitForReaderBody(setup!, "Installed version 1");
+  } finally {
+    releaseResourceRead?.();
+  }
 });
 test("Collection dispatch uses only current B or explicitly checked A/C, including hidden targets", async () => {
   const base = readerProjection();
@@ -445,35 +466,32 @@ test("Collection dispatch uses only current B or explicitly checked A/C, includi
   const previews: unknown[] = [];
   const changes: unknown[] = [];
   await mount(144, 40, projection, {
-    previewMembershipBatch: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request,
-      options,
-    ) => {
-      previews.push(request.additions.map((item) => item.address));
-      void options;
-      return {
-        value: {
-          kind: "membership-batch",
-          collection: request.collection,
-          decision: { kind: "direct", owner },
-          additions: request.additions,
-          removals: request.removals,
-          affected: [],
-          blockers: [],
-          effectful: true,
-          allowed: true,
-        },
-        diagnostics: [],
-      };
-    },
-    editMembers: async (_environment: import("@skctl/core").CoreOptions, request) => {
-      changes.push(request);
-      return {
-        value: { level: "project", file: "skctl.jsonc", changed: true },
-        diagnostics: [],
-      };
-    },
+    previewMembershipBatch: (request) =>
+      Effect.suspend(() => {
+        previews.push(request.additions.map((item) => item.address));
+        return Effect.succeed({
+          value: {
+            kind: "membership-batch" as const,
+            collection: request.collection,
+            decision: { kind: "direct" as const, owner },
+            additions: request.additions,
+            removals: request.removals,
+            affected: [],
+            blockers: [],
+            effectful: true,
+            allowed: true,
+          },
+          diagnostics: [],
+        });
+      }),
+    editMembers: (request) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.succeed({
+          value: { level: "project" as const, file: "skctl.jsonc", changed: true },
+          diagnostics: [],
+        });
+      }),
   });
   await setup!.mockInput.typeText(" ");
   setup!.mockInput.pressArrow("down");
@@ -481,7 +499,7 @@ test("Collection dispatch uses only current B or explicitly checked A/C, includi
   await setup!.renderOnce();
   await setup!.mockInput.typeText(" ");
   setup!.mockInput.pressArrow("up");
-  await waitForBody("Body of b");
+  await waitForReaderBody(setup!, "Body of b");
   const preview = async (id: string) => {
     await enterLive(setup!, id);
     await setup!.waitFor(
@@ -607,16 +625,14 @@ test.each([
         })),
       },
       {
-        loadInstalledSkill: async (
-          _environment: import("@skctl/core").CoreOptions,
-          { address },
-        ) => ({
-          address,
-          name: address.path,
-          description: "",
-          markdownText: "",
-          rawText: "",
-        }),
+        loadInstalledSkill: ({ address }) =>
+          Effect.succeed({
+            address,
+            name: address.path,
+            description: "",
+            markdownText: "",
+            rawText: "",
+          }),
       },
     );
     await parsedEnter(setup!);

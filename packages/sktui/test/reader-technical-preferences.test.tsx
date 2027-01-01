@@ -16,6 +16,7 @@ import {
   parsedEnter,
   selectedReaderTab,
 } from "./reader-test-controls";
+import { testCoreBoundary, testCoreRuntime } from "./test-core-runtime";
 
 const firstAddress = { source: "team-main", path: "guide" };
 async function openInstallation(setup: Awaited<ReturnType<typeof testRender>>) {
@@ -25,7 +26,7 @@ async function openInstallation(setup: Awaited<ReturnType<typeof testRender>>) {
 }
 
 test("Reader cache keeps technical disclosure per address through selection and semantic restore", () => {
-  const owner = createReaderOwner(directSourceCore(readerProjection()));
+  const owner = createReaderOwner(directSourceCore(readerProjection()), testCoreBoundary());
   owner.select(firstAddress);
   owner.patch({ installationOpen: true, detailsMetadataOpen: true, detailsDescriptionOpen: true });
   const saved = owner.current()!;
@@ -53,6 +54,7 @@ test("production App restores expanded technical details on exact relationship B
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore({
           ...projection,
           installedSkills: [projection.installedSkills[0]!, second],
@@ -121,7 +123,7 @@ test("production App restores expanded technical details on exact relationship B
 test("compact Reader keeps technical disclosure across resize and details reentry", async () => {
   const projection = readerProjection();
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {

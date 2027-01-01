@@ -1,66 +1,88 @@
-import * as v from "valibot";
+import { Schema, SchemaTransformation } from "effect";
 import { isAbsolute, normalize, resolve } from "node:path";
-export const sourceRootSchema = v.pipe(
-  v.string(),
-  v.check(
+
+export const sourceRootSchema = Schema.String.check(
+  Schema.makeFilter(
     (root) =>
       !isAbsolute(root) &&
       !root.includes("\\") &&
       !root.split("/").some((part) => part === "." || part === ".." || (!part && root !== "")),
-    "Source Root must be a relative normalized path",
+    { message: "Source Root must be a relative normalized path" },
   ),
 );
-export const canonicalRemoteOriginSchema = v.pipe(
-  v.string(),
-  v.url(),
-  v.transform((value) => new URL(value)),
-  v.check(
-    (url) =>
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash &&
-      ["https:", "http:"].includes(url.protocol),
-    "Remote origin must not contain credentials",
+
+const remoteOriginCheck = Schema.makeFilter(
+  (value: string) => {
+    try {
+      const url = new URL(value);
+      return (
+        ["https:", "http:"].includes(url.protocol) &&
+        !url.username &&
+        !url.password &&
+        !url.search &&
+        !url.hash
+      );
+    } catch {
+      return false;
+    }
+  },
+  { message: "Remote origin must not contain credentials" },
+);
+export const canonicalRemoteOriginSchema = Schema.String.check(remoteOriginCheck).pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transform({
+      decode: (value) => {
+        const url = new URL(value);
+        const path =
+          url.pathname.length > 1 && url.pathname.endsWith("/")
+            ? url.pathname.slice(0, -1)
+            : url.pathname;
+        return `${url.protocol.toLowerCase()}//${url.host.toLowerCase()}${path}`;
+      },
+      encode: (canonical) => canonical,
+    }),
   ),
-  v.transform((url) => {
-    const path =
-      url.pathname.length > 1 && url.pathname.endsWith("/")
-        ? url.pathname.slice(0, -1)
-        : url.pathname;
-    return `${url.protocol.toLowerCase()}//${url.host.toLowerCase()}${path}`;
-  }),
 );
-export const canonicalLocalOriginSchema = v.pipe(
-  v.object({
-    value: v.pipe(
-      v.string(),
-      v.minLength(1),
-      v.check((value) => !value.includes("\0")),
-    ),
-    base: v.string(),
-  }),
-  v.transform(({ value, base }) => normalize(isAbsolute(value) ? value : resolve(base, value))),
+
+export const canonicalLocalOriginInputSchema = Schema.Struct({
+  value: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.makeFilter((value: string) => !value.includes("\0"), {
+      message: "NUL bytes are not allowed",
+    }),
+  ),
+  base: Schema.String,
+});
+export const canonicalLocalOriginSchema = canonicalLocalOriginInputSchema.pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transform({
+      decode: ({ value, base }) => normalize(isAbsolute(value) ? value : resolve(base, value)),
+      encode: (canonical) => ({ value: canonical, base: "" }),
+    }),
+  ),
 );
-const remoteBinding = { origin: v.string(), root: v.string(), ref: v.string() };
-export const sourceBindingSchema = v.variant("kind", [
-  v.strictObject({ kind: v.literal("local"), path: v.string(), root: v.string() }),
-  v.strictObject({ kind: v.literal("git"), ...remoteBinding }),
-  v.strictObject({
-    kind: v.literal("github"),
-    owner: v.optional(v.string()),
-    repository: v.optional(v.string()),
+
+const remoteBinding = { origin: Schema.String, root: Schema.String, ref: Schema.String };
+export const sourceBindingSchema = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("local"), path: Schema.String, root: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal("git"), ...remoteBinding }),
+  Schema.Struct({
+    kind: Schema.Literal("github"),
+    owner: Schema.optionalKey(Schema.String),
+    repository: Schema.optionalKey(Schema.String),
     ...remoteBinding,
   }),
 ]);
-export const skillAddressSchema = v.strictObject({ source: v.string(), path: v.string() });
+export const skillAddressSchema = Schema.Struct({ source: Schema.String, path: Schema.String });
 
-export type SourceBinding = Readonly<v.InferOutput<typeof sourceBindingSchema>>;
-export type SkillAddress = Readonly<v.InferOutput<typeof skillAddressSchema>>;
+export type SourceBinding = typeof sourceBindingSchema.Type;
+export type SkillAddress = typeof skillAddressSchema.Type;
 
-export const gitObjectIdSchema = v.pipe(v.string(), v.regex(/^[a-f0-9]{40}$/));
-export const gitTreeIdentitySchema = v.strictObject({
-  objectFormat: v.literal("sha1"),
+export const gitObjectIdSchema = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
+export const gitTreeIdentitySchema = Schema.Struct({
+  objectFormat: Schema.Literal("sha1"),
   objectId: gitObjectIdSchema,
 });
-export type GitTreeIdentity = Readonly<v.InferOutput<typeof gitTreeIdentitySchema>>;
+export type GitTreeIdentity = typeof gitTreeIdentitySchema.Type;

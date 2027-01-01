@@ -5,6 +5,7 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 let setup: Awaited<ReturnType<typeof testRender>> | undefined;
 afterEach(() => {
@@ -14,7 +15,9 @@ afterEach(() => {
 
 async function mount(width = 144, height = 40) {
   setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width, height },
   );
   await setup.waitFor(() => !!setup!.renderer.root.findDescendantById("shell-section"));

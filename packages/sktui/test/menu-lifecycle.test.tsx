@@ -6,6 +6,7 @@ import { App } from "../src/app";
 import { ObjectMenu } from "../src/object-menu";
 import { Button } from "../src/ui/button";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerProjection } from "./installed-reader.fixture";
 import { openMainPage } from "./main-page-controls";
 import { enterLive, focusLive, live, parsedEscape } from "./reader-test-controls";
@@ -141,7 +142,9 @@ test("Source More releases its portal once on repeated close and page exit", asy
     warnings.push(String(message));
   });
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 30 },
   );
   try {
@@ -163,7 +166,9 @@ test.each([43, 100])(
   "Updates Source toolbar keeps its primary action and More inside the object at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height: 24 },
     );
     try {
@@ -200,6 +205,7 @@ test("Agent connections reserve one action row and expose Refresh through More a
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection())}
         integrations={{
           inspect: async (target) => {
@@ -251,7 +257,9 @@ test.each([43, 100, 120])(
   "Source object actions use one row at %i columns and hidden checks stay discoverable",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+      () => (
+        <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+      ),
       { width, height: 24 },
     );
     try {

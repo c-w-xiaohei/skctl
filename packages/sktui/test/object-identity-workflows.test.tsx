@@ -11,7 +11,7 @@ import {
   filterUncollectedSkills,
   openAllInstalledSkills,
 } from "./reader-test-controls";
-import { SkctlError, type CollectionRenameImpact, type RebindImpact } from "@skctl/core";
+import { ConfigConflict, type CollectionRenameImpact, type OperationResult } from "@skctl/core";
 import {
   InputRenderable,
   ScrollBoxRenderable,
@@ -30,7 +30,17 @@ import {
   reduceOverlaySession,
   sessionMatches,
 } from "../src/overlays/session";
-import { openMainPage } from "./main-page-controls";
+import { clickOperable, openMainPage } from "./main-page-controls";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
+
+/** Generic previews keep mutable arrays only when the value type is named
+ *  explicitly; succeed({ value }) would infer deeply readonly literals. */
+const result = <T,>(value: T): OperationResult<T> => ({ value, diagnostics: [] });
+
+// The hook's static contract is the production function's inferred success shape,
+// whose arrays are mutable; the exported schema type carries ReadonlyArray instead.
+type PreviewedRebindImpact = Effect.Success<ReturnType<typeof core.previewRebind>>["value"];
 
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
@@ -64,7 +74,13 @@ test.each(["source-selection", "source-removal"])(
 
 test("Actions navigation lists the six semantic pages and opens the selected page", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 120, height: 30 },
   );
   try {
@@ -94,7 +110,9 @@ test("Actions navigation lists the six semantic pages and opens the selected pag
 
 test("main-page navigation retains the membership filter and checked selection", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 30 },
   );
   try {
@@ -104,8 +122,8 @@ test("main-page navigation retains the membership filter and checked selection",
     await setup.mockInput.typeText(" ");
     await setup.flush();
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("skills-selected"));
-    await clickVisible(setup, "shell-section-tab-collections");
-    await clickVisible(setup, "shell-section-tab-skills");
+    await openMainPage(setup, "collections");
+    await openMainPage(setup, "skills");
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("skills-selected"));
     expect(setup.captureCharFrame()).toContain("Filter (1)");
   } finally {
@@ -115,7 +133,9 @@ test("main-page navigation retains the membership filter and checked selection",
 
 test("120-column Settings keeps every main destination reachable within the allocated chrome", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 30 },
   );
   try {
@@ -165,7 +185,7 @@ test("Settings subsection arrows keep their own focus and Enter opens the select
     ),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 30 },
   );
   let step = "open";
@@ -202,8 +222,9 @@ test("main-page navigation leaves Reader and Source workspaces without a remount
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(collectionsSourcesProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -214,12 +235,12 @@ test("main-page navigation leaves Reader and Source workspaces without a remount
     await clickVisible(setup, "installed-skill-browser");
     await parsedEnter(setup);
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("reader-scrollbox"));
-    await clickVisible(setup, "shell-section-tab-sources");
+    await openMainPage(setup, "sources");
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("source-browser"));
     await clickVisible(setup, "source-browser");
     await parsedEnter(setup);
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("source-details-pane"));
-    await clickVisible(setup, "shell-section-tab-collections");
+    await openMainPage(setup, "collections");
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("collection-browser"));
   } finally {
     setup.renderer.destroy();
@@ -230,7 +251,13 @@ test.each([43, 80])(
   "Escape from Source browser reaches Pages and dismiss restores it at %i columns",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(collectionsSourcesProjection())}
+          exit={() => {}}
+        />
+      ),
       { width, height: 24 },
     );
     try {
@@ -264,8 +291,9 @@ test("compact Reader shows current keyboard guidance at 43x30 and retains seven 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -308,7 +336,13 @@ test("compact Reader shows current keyboard guidance at 43x30 and retains seven 
 
 test("43x13 Collection members show the current Enter and Space grammar", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 43, height: 13 },
   );
   try {
@@ -334,7 +368,9 @@ test("43x13 Collection members show the current Enter and Space grammar", async 
 
 test("43x13 Source Settings keeps every management button inside the pane and metadata scrollable", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 13 },
   );
   try {
@@ -375,13 +411,10 @@ test("43x13 Source Settings keeps every management button inside the pane and me
   }
 });
 
+// Pointer presses share the main-page readiness pump: a control that exists but
+// is not yet painted and hit-testable is exactly what real users cannot press.
 async function clickVisible(setup: Setup, id: string) {
-  await setup.waitFor(() => !!setup.renderer.root.findDescendantById(id));
-  const target = setup.renderer.root.findDescendantById(id)!;
-  expect(target.width).toBeGreaterThan(0);
-  expect(target.height).toBeGreaterThan(0);
-  await setup.mockMouse.click(target.screenX + 1, target.screenY);
-  await setup.flush();
+  await clickOperable(setup, id);
 }
 
 // Task entries do not exist yet. Locate their visible label instead of prescribing
@@ -397,7 +430,7 @@ async function clickLabel(setup: Setup, label: string) {
 }
 
 async function openTeamSettings(setup: Setup) {
-  await clickVisible(setup, "shell-section-tab-collections");
+  await openMainPage(setup, "collections");
   const key = collectionFilterPathKey({ segments: [{ collection: "team" }] });
   await clickVisible(setup, `collection-browser-row-${encodeURIComponent(key)}`);
   await parsedEnter(setup);
@@ -405,7 +438,7 @@ async function openTeamSettings(setup: Setup) {
 }
 
 async function openSourceSettings(setup: Setup) {
-  await clickVisible(setup, "shell-section-tab-sources");
+  await openMainPage(setup, "sources");
   await clickVisible(setup, "source-browser");
   await parsedEnter(setup);
   await setup.waitFor(() => !!setup.renderer.root.findDescendantById("source-details-pane"));
@@ -416,12 +449,13 @@ test("Collection Settings offers Rename for the selected Collection and Cancel m
   let mutations = 0;
   const core = {
     ...directSourceCore(collectionsSourcesProjection()),
-    renameCollection: async () => {
-      mutations++;
-      throw new Error("unexpected rename");
-    },
+    renameCollection: () =>
+      Effect.suspend(() => {
+        mutations++;
+        return Effect.die(new Error("unexpected rename"));
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 24,
   });
@@ -450,19 +484,23 @@ test("Source Settings offers replacement for the selected Source and Cancel reta
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          registerSource: async () => {
-            registrations++;
-            throw new Error("unexpected registration");
-          },
-          rebindSkill: async () => {
-            rebindings++;
-            throw new Error("unexpected rebind");
-          },
-          removeSource: async () => {
-            removals++;
-            throw new Error("unexpected removal");
-          },
+          registerSource: () =>
+            Effect.suspend(() => {
+              registrations++;
+              return Effect.die(new Error("unexpected registration"));
+            }),
+          rebindSkill: () =>
+            Effect.suspend(() => {
+              rebindings++;
+              return Effect.die(new Error("unexpected rebind"));
+            }),
+          removeSource: () =>
+            Effect.suspend(() => {
+              removals++;
+              return Effect.die(new Error("unexpected removal"));
+            }),
         })}
         exit={() => {}}
       />
@@ -508,21 +546,24 @@ test.each([false, true])(
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(workspace, {
-            registerSource: async () => {
-              registrations++;
-              return {
-                value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-                diagnostics: [],
-              };
-            },
-            discoverSkills: async (_env, request) => {
-              discoveries.push(request.source);
-              return {
-                value: { source: request.source, kind: "local", candidates: [] },
-                diagnostics: [],
-              };
-            },
+            registerSource: () =>
+              Effect.suspend(() => {
+                registrations++;
+                return Effect.succeed({
+                  value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+                  diagnostics: [],
+                });
+              }),
+            discoverSkills: (request) =>
+              Effect.suspend(() => {
+                discoveries.push(request.source);
+                return Effect.succeed({
+                  value: { source: request.source, kind: "local", candidates: [] },
+                  diagnostics: [],
+                });
+              }),
           })}
           exit={() => {}}
         />
@@ -566,36 +607,44 @@ test("install returns to its Source and preserves both exact installed identitie
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-          discoverSkills: async (_env, request) => ({
-            value: {
-              source: request.source,
-              kind: "local",
-              candidates: [{ name: "alpha", path: "alpha", description: "New" }],
-            },
-            diagnostics: [],
-          }),
-          installSkills: async () => {
-            workspace = {
-              ...workspace,
-              installedSkills: [
-                ...workspace.installedSkills,
-                { ...beta, address: { source: beta.address.source, path: "alpha" }, name: "alpha" },
-              ],
-            };
-            return { value: [], diagnostics: [] };
-          },
-          loadInstalledSkill: async (_env, request) => {
-            reads.push(request.address.path);
-            return {
-              address: request.address,
-              name: request.address.path,
-              description: "",
-              rawText: "alpha content",
-              markdownText: "alpha content",
-            };
-          },
+          getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+          discoverSkills: (request) =>
+            Effect.succeed({
+              value: {
+                source: request.source,
+                kind: "local",
+                candidates: [{ name: "alpha", path: "alpha", description: "New" }],
+              },
+              diagnostics: [],
+            }),
+          installSkills: () =>
+            Effect.suspend(() => {
+              workspace = {
+                ...workspace,
+                installedSkills: [
+                  ...workspace.installedSkills,
+                  {
+                    ...beta,
+                    address: { source: beta.address.source, path: "alpha" },
+                    name: "alpha",
+                  },
+                ],
+              };
+              return Effect.succeed({ value: [], diagnostics: [] });
+            }),
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              reads.push(request.address.path);
+              return Effect.succeed({
+                address: request.address,
+                name: request.address.path,
+                description: "",
+                rawText: "alpha content",
+                markdownText: "alpha content",
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -603,7 +652,7 @@ test("install returns to its Source and preserves both exact installed identitie
     { width: 120, height: 30 },
   );
   try {
-    await clickVisible(setup, "shell-section-tab-sources");
+    await openMainPage(setup, "sources");
     await clickVisible(setup, "source-browser");
     await parsedEnter(setup);
     await clickVisible(setup, "workspace-action-add-skills");
@@ -626,25 +675,29 @@ test("separate acquisition returns exact installed addresses and retains the reg
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-            diagnostics: [],
-          }),
-          discoverSkills: async (_env, request) => ({
-            value: {
-              source: request.source,
-              kind: "local",
-              candidates: [
-                { name: "new-guide", path: "nested/new-guide", description: "Separate Skill" },
-              ],
-            },
-            diagnostics: [],
-          }),
-          installSkills: async (_env, request) => {
-            requests.push(request);
-            return { value: [], diagnostics: [] };
-          },
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+              diagnostics: [],
+            }),
+          discoverSkills: (request) =>
+            Effect.succeed({
+              value: {
+                source: request.source,
+                kind: "local",
+                candidates: [
+                  { name: "new-guide", path: "nested/new-guide", description: "Separate Skill" },
+                ],
+              },
+              diagnostics: [],
+            }),
+          installSkills: (request) =>
+            Effect.suspend(() => {
+              requests.push(request);
+              return Effect.succeed({ value: [], diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -682,30 +735,34 @@ test("old Source removal previews the captured owner and cancel returns to repla
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: owner.file, changed: true },
-            diagnostics: [],
-          }),
-          previewSourceRemoval: async (_env, request) => {
-            previews.push(request);
-            return {
-              value: {
-                kind: "source-removal",
-                source: request.source,
-                owner,
-                installed: [],
-                repairs: [],
-                blockers: [],
-                allowed: true,
-              },
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: owner.file, changed: true },
               diagnostics: [],
-            };
-          },
-          removeSource: async (_env, request) => {
-            removals.push(request);
-            return { value: undefined, diagnostics: [] };
-          },
+            }),
+          previewSourceRemoval: (request) =>
+            Effect.suspend(() => {
+              previews.push(request);
+              return Effect.succeed({
+                value: {
+                  kind: "source-removal",
+                  source: request.source,
+                  owner,
+                  installed: [],
+                  repairs: [],
+                  blockers: [],
+                  allowed: true,
+                },
+                diagnostics: [],
+              });
+            }),
+          removeSource: (request) =>
+            Effect.suspend(() => {
+              removals.push(request);
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -736,23 +793,29 @@ test("failed separate installation preserves registration and blocks blind retry
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-            diagnostics: [],
-          }),
-          discoverSkills: async (_env, request) => ({
-            value: {
-              source: request.source,
-              kind: "local",
-              candidates: [{ name: "new-guide", path: "new-guide", description: "Separate Skill" }],
-            },
-            diagnostics: [],
-          }),
-          installSkills: async () => {
-            calls++;
-            throw new Error("transport lost");
-          },
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+              diagnostics: [],
+            }),
+          discoverSkills: (request) =>
+            Effect.succeed({
+              value: {
+                source: request.source,
+                kind: "local",
+                candidates: [
+                  { name: "new-guide", path: "new-guide", description: "Separate Skill" },
+                ],
+              },
+              diagnostics: [],
+            }),
+          installSkills: () =>
+            Effect.suspend(() => {
+              calls++;
+              return Effect.die(new Error("transport lost"));
+            }),
         })}
         exit={() => {}}
       />
@@ -802,46 +865,50 @@ for (const scenario of ["match", "root-drift", "owner-drift"] as const) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(original, {
-            getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-            registerSource: async () => {
-              workspace = {
-                ...original,
-                configs: original.configs.map((config) =>
-                  config.level !== "project"
-                    ? config
-                    : {
-                        ...config,
-                        direct: {
-                          ...config.direct,
-                          sources: [...config.direct.sources, registered],
+            getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+            registerSource: () =>
+              Effect.suspend(() => {
+                workspace = {
+                  ...original,
+                  configs: original.configs.map((config) =>
+                    config.level !== "project"
+                      ? config
+                      : {
+                          ...config,
+                          direct: {
+                            ...config.direct,
+                            sources: [...config.direct.sources, registered],
+                          },
                         },
-                      },
-                ),
-                effective: {
-                  ...original.effective,
-                  sources: [...original.effective.sources, source],
+                  ),
+                  effective: {
+                    ...original.effective,
+                    sources: [...original.effective.sources, source],
+                  },
+                };
+                return Effect.succeed({
+                  value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+                  diagnostics: [],
+                });
+              }),
+            discoverSkills: (request) =>
+              Effect.succeed({
+                value: {
+                  source: request.source,
+                  kind: "local",
+                  candidates: [
+                    { name: "new-guide", path: "new-guide", description: "Separate Skill" },
+                  ],
                 },
-              };
-              return {
-                value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
                 diagnostics: [],
-              };
-            },
-            discoverSkills: async (_env, request) => ({
-              value: {
-                source: request.source,
-                kind: "local",
-                candidates: [
-                  { name: "new-guide", path: "new-guide", description: "Separate Skill" },
-                ],
-              },
-              diagnostics: [],
-            }),
-            installSkills: async () => {
-              installs++;
-              throw new Error("transport lost");
-            },
+              }),
+            installSkills: () =>
+              Effect.suspend(() => {
+                installs++;
+                return Effect.die(new Error("transport lost"));
+              }),
           })}
           exit={() => {}}
         />
@@ -939,43 +1006,43 @@ for (const input of ["../skills", "/x/../skills"]) {
       () => (
         <App
           core={directSourceCore(initial, {
-            getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-            registerSource: async () => {
-              workspace = {
-                ...initial,
-                configs: initial.configs.map((item) =>
-                  item.level !== "project"
-                    ? item
-                    : {
-                        ...item,
-                        direct: { ...item.direct, sources: [...item.direct.sources, config] },
-                      },
-                ),
-                effective: {
-                  ...initial.effective,
-                  sources: [...initial.effective.sources, source],
+            getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+            registerSource: () =>
+              Effect.suspend(() => {
+                workspace = {
+                  ...initial,
+                  configs: initial.configs.map((item) =>
+                    item.level !== "project"
+                      ? item
+                      : {
+                          ...item,
+                          direct: { ...item.direct, sources: [...item.direct.sources, config] },
+                        },
+                  ),
+                  effective: {
+                    ...initial.effective,
+                    sources: [...initial.effective.sources, source],
+                  },
+                };
+                return Effect.succeed({
+                  value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+                  diagnostics: [],
+                });
+              }),
+            discoverSkills: (request) =>
+              Effect.succeed({
+                value: {
+                  source: request.source,
+                  kind: "local",
+                  candidates: [
+                    { name: "new-guide", path: "new-guide", description: "Separate Skill" },
+                  ],
                 },
-              };
-              return {
-                value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
                 diagnostics: [],
-              };
-            },
-            discoverSkills: async (_env, request) => ({
-              value: {
-                source: request.source,
-                kind: "local",
-                candidates: [
-                  { name: "new-guide", path: "new-guide", description: "Separate Skill" },
-                ],
-              },
-              diagnostics: [],
-            }),
-            installSkills: async () => {
-              throw new Error("publication unknown");
-            },
+              }),
+            installSkills: () => Effect.die(new Error("publication unknown")),
           })}
-          environment={{ cwd: "/workspace/skctl" }}
+          {...testCoreRuntime({ cwd: "/workspace/skctl" })}
           exit={() => {}}
         />
       ),
@@ -1034,27 +1101,31 @@ test("confirmed old Source removal records the captured Source without discardin
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: owner.file, changed: true },
-            diagnostics: [],
-          }),
-          previewSourceRemoval: async (_env, request) => ({
-            value: {
-              kind: "source-removal",
-              source: request.source,
-              owner,
-              installed: [],
-              repairs: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          removeSource: async (_env, request) => {
-            removals.push(request);
-            return { value: undefined, diagnostics: [] };
-          },
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: owner.file, changed: true },
+              diagnostics: [],
+            }),
+          previewSourceRemoval: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "source-removal",
+                source: request.source,
+                owner,
+                installed: [],
+                repairs: [],
+                blockers: [],
+                allowed: true,
+              },
+              diagnostics: [],
+            }),
+          removeSource: (request) =>
+            Effect.suspend(() => {
+              removals.push(request);
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -1080,11 +1151,10 @@ test("uncertain registration does not accept a different binding with the same S
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(original, {
-          getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-          registerSource: async () => {
-            throw new Error("publication outcome unknown");
-          },
+          getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+          registerSource: () => Effect.die(new Error("publication outcome unknown")),
         })}
         exit={() => {}}
       />
@@ -1143,11 +1213,10 @@ test("uncertain registration accepts only the captured direct owner and matching
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(original, {
-          getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-          registerSource: async () => {
-            throw new Error("publication outcome unknown");
-          },
+          getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+          registerSource: () => Effect.die(new Error("publication outcome unknown")),
         })}
         exit={() => {}}
       />
@@ -1237,13 +1306,15 @@ test("uncertain rename can close and resume after the original Collection disapp
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(initial, {
-          getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-          previewCollectionRename: async () => ({ value: renameImpact(), diagnostics: [] }),
-          renameCollection: async () => {
-            applies++;
-            throw new Error("publication unknown");
-          },
+          getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+          previewCollectionRename: () => Effect.succeed({ value: renameImpact(), diagnostics: [] }),
+          renameCollection: () =>
+            Effect.suspend(() => {
+              applies++;
+              return Effect.die(new Error("publication unknown"));
+            }),
         })}
         exit={() => {}}
       />
@@ -1280,14 +1351,17 @@ test("long rename outcome preserves the full target and fixed close across task 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(collectionsSourcesProjection(), {
-          previewCollectionRename: async (_environment, request) => {
-            requests.push(request.target);
-            return { value: { ...renameImpact(), target: request.target }, diagnostics: [] };
-          },
-          renameCollection: async () => {
-            throw new Error("publication unknown");
-          },
+          previewCollectionRename: (request) =>
+            Effect.suspend(() => {
+              requests.push(request.target);
+              return Effect.succeed({
+                value: { ...renameImpact(), target: request.target },
+                diagnostics: [],
+              });
+            }),
+          renameCollection: () => Effect.die(new Error("publication unknown")),
         })}
         exit={() => {}}
       />
@@ -1341,12 +1415,14 @@ test("retained rename is reachable by keyboard after closing the result", async 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(initial, {
-          previewCollectionRename: async () => ({ value: renameImpact(), diagnostics: [] }),
-          renameCollection: async () => {
-            calls++;
-            throw new Error("publication unknown");
-          },
+          previewCollectionRename: () => Effect.succeed({ value: renameImpact(), diagnostics: [] }),
+          renameCollection: () =>
+            Effect.suspend(() => {
+              calls++;
+              return Effect.die(new Error("publication unknown"));
+            }),
         })}
         exit={() => {}}
       />
@@ -1383,15 +1459,20 @@ test("stale rename requires explicit fresh preview before another apply", async 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(collectionsSourcesProjection(), {
-          previewCollectionRename: async () => {
-            previews++;
-            return { value: impact, diagnostics: [] };
-          },
-          renameCollection: async () => {
-            applies++;
-            throw new SkctlError("CONFIG_CONFLICT", "stale");
-          },
+          previewCollectionRename: () =>
+            Effect.suspend(() => {
+              previews++;
+              return Effect.succeed({ value: impact, diagnostics: [] });
+            }),
+          renameCollection: () =>
+            Effect.suspend(() => {
+              applies++;
+              // Legacy SkctlError("CONFIG_CONFLICT", ...) typed rejection is exactly
+              // the typed conflict the boundary now surfaces: same code and message.
+              return Effect.fail(new ConfigConflict({ message: "stale" }));
+            }),
         })}
         exit={() => {}}
       />
@@ -1421,13 +1502,15 @@ test("applied rename with refresh failure retains receipt and does not navigate 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          getWorkspace: async () => {
-            if (++reads > 1) throw new Error("refresh failed");
-            return { value: workspace, diagnostics: [] };
-          },
-          previewCollectionRename: async () => ({ value: renameImpact(), diagnostics: [] }),
-          renameCollection: async () => ({ value: renameImpact(), diagnostics: [] }),
+          getWorkspace: () =>
+            Effect.suspend(() => {
+              if (++reads > 1) return Effect.die(new Error("refresh failed"));
+              return Effect.succeed({ value: workspace, diagnostics: [] });
+            }),
+          previewCollectionRename: () => Effect.succeed({ value: renameImpact(), diagnostics: [] }),
+          renameCollection: () => Effect.succeed({ value: renameImpact(), diagnostics: [] }),
         })}
         exit={() => {}}
       />
@@ -1453,15 +1536,26 @@ test("registration fulfilled after Cancel retains its durable receipt", async ()
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () =>
-            new Promise((resolve) => {
+          // The mutation already passed its commit point: a registration write is
+          // atomic. The host runs mutations on an uninterruptible fiber, so the
+          // callback signal never aborts and a fulfilled settle after Cancel
+          // publishes the real durable receipt.
+          registerSource: () =>
+            Effect.callback((resume) => {
               started = true;
               finish = () =>
-                resolve({
-                  value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-                  diagnostics: [],
-                });
+                resume(
+                  Effect.succeed({
+                    value: {
+                      level: "project" as const,
+                      file: "/workspace/skctl/skctl.jsonc",
+                      changed: true,
+                    },
+                    diagnostics: [],
+                  }),
+                );
             }),
         })}
         exit={() => {}}
@@ -1492,18 +1586,21 @@ test("fulfilled registration with failed refresh retains receipt and blocks furt
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          getWorkspace: async () => {
-            if (registered) throw new Error("refresh failed");
-            return { value: workspace, diagnostics: [] };
-          },
-          registerSource: async () => {
-            registered = true;
-            return {
-              value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-              diagnostics: [],
-            };
-          },
+          getWorkspace: () =>
+            Effect.suspend(() => {
+              if (registered) return Effect.die(new Error("refresh failed"));
+              return Effect.succeed({ value: workspace, diagnostics: [] });
+            }),
+          registerSource: () =>
+            Effect.suspend(() => {
+              registered = true;
+              return Effect.succeed({
+                value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+                diagnostics: [],
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -1524,7 +1621,7 @@ test("fulfilled registration with failed refresh retains receipt and blocks furt
 test("rebind fulfilled after Cancel remains recorded in replacement progress", async () => {
   const workspace = collectionsSourcesProjection();
   const address = workspace.installedSkills[0]!.address;
-  const impact: RebindImpact = {
+  const impact: PreviewedRebindImpact = {
     kind: "rebind",
     address,
     owner: "replacement",
@@ -1542,16 +1639,20 @@ test("rebind fulfilled after Cancel remains recorded in replacement progress", a
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-            diagnostics: [],
-          }),
-          previewRebind: async () => ({ value: impact, diagnostics: [] }),
-          rebindSkill: async () =>
-            new Promise((resolve) => {
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+              diagnostics: [],
+            }),
+          previewRebind: () => Effect.succeed(result(impact)),
+          // Same committed receipt semantics as the registration journey: the rebind
+          // write is atomic, so a fulfilled settle after Cancel stays recorded.
+          rebindSkill: () =>
+            Effect.callback((resume) => {
               started = true;
-              finish = () => resolve({ value: undefined, diagnostics: [] });
+              finish = () => resume(Effect.succeed({ value: undefined, diagnostics: [] }));
             }),
         })}
         exit={() => {}}
@@ -1587,27 +1688,31 @@ test("unknown old Source removal remains blocked after inspection without retry"
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: owner.file, changed: true },
-            diagnostics: [],
-          }),
-          previewSourceRemoval: async (_env, request) => ({
-            value: {
-              kind: "source-removal",
-              source: request.source,
-              owner,
-              installed: [],
-              repairs: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          removeSource: async () => {
-            removals++;
-            throw new Error("unknown publication");
-          },
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: owner.file, changed: true },
+              diagnostics: [],
+            }),
+          previewSourceRemoval: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "source-removal",
+                source: request.source,
+                owner,
+                installed: [],
+                repairs: [],
+                blockers: [],
+                allowed: true,
+              },
+              diagnostics: [],
+            }),
+          removeSource: () =>
+            Effect.suspend(() => {
+              removals++;
+              return Effect.die(new Error("unknown publication"));
+            }),
         })}
         exit={() => {}}
       />
@@ -1638,27 +1743,28 @@ test("uncertain old Source removal is resolved only after the declaration and de
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(original, {
-          getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-          registerSource: async () => ({
-            value: { level: "project", file: owner.file, changed: true },
-            diagnostics: [],
-          }),
-          previewSourceRemoval: async (_env, request) => ({
-            value: {
-              kind: "source-removal",
-              source: request.source,
-              owner,
-              installed: [],
-              repairs: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          removeSource: async () => {
-            throw new Error("unknown publication");
-          },
+          getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: owner.file, changed: true },
+              diagnostics: [],
+            }),
+          previewSourceRemoval: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "source-removal",
+                source: request.source,
+                owner,
+                installed: [],
+                repairs: [],
+                blockers: [],
+                allowed: true,
+              },
+              diagnostics: [],
+            }),
+          removeSource: () => Effect.die(new Error("unknown publication")),
         })}
         exit={() => {}}
       />
@@ -1711,37 +1817,41 @@ test("replacement progress remains resumable from Sources after its old Source d
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(original, {
-          getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-          registerSource: async () => ({
-            value: { level: "project", file: owner.file, changed: true },
-            diagnostics: [],
-          }),
-          previewSourceRemoval: async (_env, request) => ({
-            value: {
-              kind: "source-removal",
-              source: request.source,
-              owner,
-              installed: [],
-              repairs: [],
-              blockers: [],
-              allowed: true,
-            },
-            diagnostics: [],
-          }),
-          removeSource: async () => {
-            workspace = {
-              ...workspace,
-              effective: {
-                ...workspace.effective,
-                sources: workspace.effective.sources.filter((source) => source.id !== old),
+          getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: owner.file, changed: true },
+              diagnostics: [],
+            }),
+          previewSourceRemoval: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "source-removal",
+                source: request.source,
+                owner,
+                installed: [],
+                repairs: [],
+                blockers: [],
+                allowed: true,
               },
-              installedSkills: workspace.installedSkills.filter(
-                (skill) => skill.address.source !== old,
-              ),
-            };
-            return { value: undefined, diagnostics: [] };
-          },
+              diagnostics: [],
+            }),
+          removeSource: () =>
+            Effect.suspend(() => {
+              workspace = {
+                ...workspace,
+                effective: {
+                  ...workspace.effective,
+                  sources: workspace.effective.sources.filter((source) => source.id !== old),
+                },
+                installedSkills: workspace.installedSkills.filter(
+                  (skill) => skill.address.source !== old,
+                ),
+              };
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -1779,12 +1889,11 @@ for (const consistent of [true, false]) {
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(initial, {
-            getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-            previewCollectionRename: async () => ({ value: impact, diagnostics: [] }),
-            renameCollection: async () => {
-              throw new Error("publication unknown");
-            },
+            getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+            previewCollectionRename: () => Effect.succeed({ value: impact, diagnostics: [] }),
+            renameCollection: () => Effect.die(new Error("publication unknown")),
           })}
           exit={() => {}}
         />
@@ -1840,11 +1949,13 @@ test("replacement receipt and uncertain guard survive Close and reopening the sa
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => {
-            registrations++;
-            throw new Error("unknown publication");
-          },
+          registerSource: () =>
+            Effect.suspend(() => {
+              registrations++;
+              return Effect.die(new Error("unknown publication"));
+            }),
         })}
         exit={() => {}}
       />
@@ -1873,7 +1984,7 @@ test("replacement receipt and uncertain guard survive Close and reopening the sa
 test("replacement Back from rebind review preserves selected address and target path", async () => {
   const workspace = collectionsSourcesProjection();
   const address = workspace.installedSkills[0]!.address;
-  const impact: RebindImpact = {
+  const impact: PreviewedRebindImpact = {
     kind: "rebind",
     address,
     owner: "replacement",
@@ -1889,12 +2000,14 @@ test("replacement Back from rebind review preserves selected address and target 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-            diagnostics: [],
-          }),
-          previewRebind: async () => ({ value: impact, diagnostics: [] }),
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+              diagnostics: [],
+            }),
+          previewRebind: () => Effect.succeed(result(impact)),
         })}
         exit={() => {}}
       />
@@ -1934,31 +2047,35 @@ test("replacement retains the first rebind receipt when the next rebind outcome 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(workspace, {
-          registerSource: async () => ({
-            value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-            diagnostics: [],
-          }),
-          previewRebind: async (_env, request) => ({
-            value: {
-              kind: "rebind",
-              address: { source: request.source, path: request.path },
-              owner: request.owner,
-              ownerPath: request.ownerPath ?? request.path,
-              proof: "proven",
-              scope: "captured-workspace",
-              limitation: "Captured workspace",
-              baseline: "opaque",
-              allowed: true,
-              blockers: [],
-              directMemberships: [],
-            },
-            diagnostics: [],
-          }),
-          rebindSkill: async () => {
-            if (++calls === 2) throw new Error("unknown publication");
-            return { value: undefined, diagnostics: [] };
-          },
+          registerSource: () =>
+            Effect.succeed({
+              value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+              diagnostics: [],
+            }),
+          previewRebind: (request) =>
+            Effect.succeed({
+              value: {
+                kind: "rebind",
+                address: { source: request.source, path: request.path },
+                owner: request.owner,
+                ownerPath: request.ownerPath ?? request.path,
+                proof: "proven",
+                scope: "captured-workspace",
+                limitation: "Captured workspace",
+                baseline: "opaque",
+                allowed: true,
+                blockers: [],
+                directMemberships: [],
+              },
+              diagnostics: [],
+            }),
+          rebindSkill: () =>
+            Effect.suspend(() => {
+              if (++calls === 2) return Effect.die(new Error("unknown publication"));
+              return Effect.succeed({ value: undefined, diagnostics: [] });
+            }),
         })}
         exit={() => {}}
       />
@@ -2001,7 +2118,7 @@ for (const scenario of [
     if (direct.kind !== "direct" || !direct.owner) throw new Error("direct membership required");
     const after = { source: "replacement", path: skill.address.path };
     const source = initial.effective.sources.find((item) => item.id === skill.address.source)!;
-    const impact: RebindImpact = {
+    const impact: PreviewedRebindImpact = {
       kind: "rebind",
       address: skill.address,
       owner: after.source,
@@ -2043,19 +2160,20 @@ for (const scenario of [
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(initial, {
-            getWorkspace: async () => ({ value: workspace, diagnostics: [] }),
-            registerSource: async () => ({
-              value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
-              diagnostics: [],
-            }),
-            previewRebind: async () => {
-              previews++;
-              return { value: impact, diagnostics: [] };
-            },
-            rebindSkill: async () => {
-              throw new Error("unknown publication");
-            },
+            getWorkspace: () => Effect.succeed({ value: workspace, diagnostics: [] }),
+            registerSource: () =>
+              Effect.succeed({
+                value: { level: "project", file: "/workspace/skctl/skctl.jsonc", changed: true },
+                diagnostics: [],
+              }),
+            previewRebind: () =>
+              Effect.suspend(() => {
+                previews++;
+                return Effect.succeed(result(impact));
+              }),
+            rebindSkill: () => Effect.die(new Error("unknown publication")),
           })}
           exit={() => {}}
         />
@@ -2166,25 +2284,44 @@ test("App Collection rename persists writable Use and Reference through real Cor
       f.project,
       '{ "collections": { "parent": { "references": { "alias": { "collection": "team", "description": "Team" } } } } }\n',
     );
-    let workspaceDone!: ReturnType<typeof core.getWorkspace>;
-    let previewDone!: ReturnType<typeof core.previewCollectionRename>;
-    let renameDone!: ReturnType<typeof core.renameCollection>;
+    const loaded = Promise.withResolvers<void>();
+    const refreshed = Promise.withResolvers<void>();
+    const previewDone = Promise.withResolvers<void>();
+    const renameDone = Promise.withResolvers<void>();
+    let workspaceReads = 0;
     const appCore = {
       ...core,
-      getWorkspace: (...args: Parameters<typeof core.getWorkspace>) =>
-        (workspaceDone = core.getWorkspace(...args)),
+      getWorkspace: () =>
+        core.getWorkspace().pipe(
+          Effect.tapError((error) => Effect.sync(() => loaded.reject(error))),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (++workspaceReads === 1) loaded.resolve();
+              else refreshed.resolve();
+            }),
+          ),
+        ),
       previewCollectionRename: (...args: Parameters<typeof core.previewCollectionRename>) =>
-        (previewDone = core.previewCollectionRename(...args)),
+        core.previewCollectionRename(...args).pipe(
+          Effect.tapError((error) => Effect.sync(() => previewDone.reject(error))),
+          Effect.tap(() => Effect.sync(() => previewDone.resolve())),
+        ),
       renameCollection: (...args: Parameters<typeof core.renameCollection>) =>
-        (renameDone = core.renameCollection(...args)),
+        core.renameCollection(...args).pipe(
+          Effect.tapError((error) => Effect.sync(() => renameDone.reject(error))),
+          Effect.tap(() => Effect.sync(() => renameDone.resolve())),
+        ),
     };
-    setup = await testRender(() => <App core={appCore} environment={f.options} exit={() => {}} />, {
-      width: 120,
-      height: 24,
-    });
-    await workspaceDone;
+    setup = await testRender(
+      () => <App core={appCore} {...testCoreRuntime(f.options)} exit={() => {}} />,
+      {
+        width: 120,
+        height: 24,
+      },
+    );
+    await loaded.promise;
     await setup.flush();
-    await clickVisible(setup, "shell-section-tab-collections");
+    await openMainPage(setup, "collections");
     await setup.waitForFrame((frame) => frame.includes("team"));
     await collectionBrowserCommand(setup, "collections.expand-all");
     const key = collectionFilterPathKey({
@@ -2200,11 +2337,11 @@ test("App Collection rename persists writable Use and Reference through real Cor
     await clickVisible(setup, "collection-rename-target");
     await setup.mockInput.typeText("new-team");
     await clickVisible(setup, "collection-rename-preview");
-    await previewDone;
+    await previewDone.promise;
     await setup.flush();
     await clickVisible(setup, "collection-review-confirm");
-    await renameDone;
-    await workspaceDone;
+    await renameDone.promise;
+    await refreshed.promise;
     await setup.waitForFrame((frame) => frame.includes("new-team") && frame.includes("Settings"));
     expect(parse(await readFile(f.global, "utf8")).use).toEqual(["new-team"]);
     expect(
@@ -2227,35 +2364,76 @@ test("App replacement rebind persists actual Core membership and installed owner
       join(skills, "guide", "SKILL.md"),
       "---\nname: guide\ndescription: Guide\n---\nBody\n",
     );
-    await core.registerSource(f.options, {
-      level: "project",
-      id: "first",
-      binding: { kind: "local", path: skills, root: "" },
-    });
-    await core.installSkills(f.options, { source: "first", paths: ["guide"] });
-    await core.createCollection(f.options, { level: "project", collection: "daily" });
-    await core.addMember(f.options, {
-      level: "project",
-      collection: "daily",
-      name: "alias",
-      address: { source: "first", path: "guide" },
-    });
-    let registrationDone!: ReturnType<typeof core.registerSource>;
-    let rebindDone!: ReturnType<typeof core.rebindSkill>;
-    let previewDone!: ReturnType<typeof core.previewRebind>;
-    let refreshDone: ReturnType<typeof core.getWorkspace> | undefined;
+    // Seed the fixture through the same environment-bound runtime the App will use:
+    // the legacy host calls `core.op(f.options, request)` are exactly one mutation
+    // evaluation of each new Effect operation.
+    const host = testCoreRuntime(f.options);
+    await host.boundary.runMutation(
+      core.registerSource({
+        level: "project",
+        id: "first",
+        binding: { kind: "local", path: skills, root: "" },
+      }),
+    );
+    await host.boundary.runMutation(core.installSkills({ source: "first", paths: ["guide"] }));
+    await host.boundary.runMutation(
+      core.createCollection({ level: "project", collection: "daily" }),
+    );
+    await host.boundary.runMutation(
+      core.addMember({
+        level: "project",
+        collection: "daily",
+        name: "alias",
+        address: { source: "first", path: "guide" },
+      }),
+    );
+    const registrationDone = Promise.withResolvers<void>();
+    const rebindDone = Promise.withResolvers<void>();
+    const previewDone = Promise.withResolvers<void>();
+    const registeredRefresh = Promise.withResolvers<void>();
+    const rebindRefresh = Promise.withResolvers<void>();
+    let workspaceReads = 0;
+    let registered = false;
+    let rebound = false;
     const appCore = {
       ...core,
       registerSource: (...args: Parameters<typeof core.registerSource>) =>
-        (registrationDone = core.registerSource(...args)),
+        core.registerSource(...args).pipe(
+          Effect.tapError((error) => Effect.sync(() => registrationDone.reject(error))),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              registered = true;
+              registrationDone.resolve();
+            }),
+          ),
+        ),
       previewRebind: (...args: Parameters<typeof core.previewRebind>) =>
-        (previewDone = core.previewRebind(...args)),
+        core.previewRebind(...args).pipe(
+          Effect.tapError((error) => Effect.sync(() => previewDone.reject(error))),
+          Effect.tap(() => Effect.sync(() => previewDone.resolve())),
+        ),
       rebindSkill: (...args: Parameters<typeof core.rebindSkill>) =>
-        (rebindDone = core.rebindSkill(...args)),
-      getWorkspace: (...args: Parameters<typeof core.getWorkspace>) =>
-        (refreshDone = core.getWorkspace(...args)),
+        core.rebindSkill(...args).pipe(
+          Effect.tapError((error) => Effect.sync(() => rebindDone.reject(error))),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              rebound = true;
+              rebindDone.resolve();
+            }),
+          ),
+        ),
+      getWorkspace: () =>
+        core.getWorkspace().pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              workspaceReads++;
+              if (registered) registeredRefresh.resolve();
+              if (rebound) rebindRefresh.resolve();
+            }),
+          ),
+        ),
     };
-    setup = await testRender(() => <App core={appCore} environment={f.options} exit={() => {}} />, {
+    setup = await testRender(() => <App core={appCore} {...host} exit={() => {}} />, {
       width: 120,
       height: 30,
     });
@@ -2266,26 +2444,28 @@ test("App replacement rebind persists actual Core membership and installed owner
     );
     await setup.mockInput.typeText(skills);
     await clickVisible(setup, "source-register-only");
-    await registrationDone;
-    await refreshDone;
+    await registrationDone.promise;
+    await registeredRefresh.promise;
     await setup.waitForFrame((frame) => frame.includes("Registered skills"), { maxPasses: 1000 });
     await clickVisible(setup, "replacement-skills");
     await parsedEnter(setup);
     await clickVisible(setup, "replacement-preview");
-    await previewDone;
+    await previewDone.promise;
     await setup.waitFor(
       () => !!setup!.renderer.root.findDescendantById("installed-skill-review-confirm"),
     );
     await setup.flush();
     await clickVisible(setup, "installed-skill-review-confirm");
-    await rebindDone;
-    await refreshDone;
+    await rebindDone.promise;
+    await rebindRefresh.promise;
     await setup.waitForFrame((frame) => frame.includes("Rebound first/guide"));
     expect(parse(await readFile(f.project, "utf8")).collections.daily.members.alias).toEqual({
       source: "skills",
       path: "guide",
     });
-    expect((await core.getWorkspace(f.options)).value.installedSkills[0]!.address).toEqual({
+    expect(
+      (await host.boundary.runCore(core.getWorkspace())).value.installedSkills[0]!.address,
+    ).toEqual({
       source: "skills",
       path: "guide",
     });

@@ -1,19 +1,33 @@
 import { expect, test } from "bun:test";
-import { SkctlError } from "@skctl/core";
+import { Effect, Schema } from "effect";
 import {
   directSourceCore,
   testEffects as createTuiEffects,
   workspaceProjection,
 } from "./direct-source.fixture";
+
+/** Mirror of Core's state-lock tag, which @skctl/core does not export as a class.
+ *  A rebind preview is a locked local read: its genuine transient failure is
+ *  the lock race, never a provider network error. */
+class LockTimeout extends Schema.TaggedError<LockTimeout>()("LOCK_TIMEOUT", {
+  message: Schema.String,
+}) {}
+
 const address = { source: "team-main", path: "guide" };
+// The hook's static contract is the production function's inferred success shape,
+// whose arrays are mutable; the exported schema type carries ReadonlyArray instead.
+type PreviewedRebindImpact = Effect.Success<
+  ReturnType<typeof import("@skctl/core").previewRebind>
+>["value"];
 test("Rebind rejects absolute and traversal replacement paths before previewing Core", async () => {
   let previews = 0;
   const effects = createTuiEffects(
     directSourceCore(workspaceProjection(), {
-      previewRebind: async () => {
-        previews++;
-        throw new Error("must not call Core");
-      },
+      previewRebind: () =>
+        Effect.suspend(() => {
+          previews++;
+          return Effect.die(new Error("must not call Core"));
+        }),
     }),
   );
   expect(
@@ -37,22 +51,23 @@ test("Rebind rejects absolute and traversal replacement paths before previewing 
 test("Rebind rejects a stale preview whose structural request no longer matches", async () => {
   const effects = createTuiEffects(
     directSourceCore(workspaceProjection(), {
-      previewRebind: async () => ({
-        value: {
-          kind: "rebind",
-          address,
-          owner: "replacement",
-          ownerPath: "different/root",
-          proof: "proven",
-          scope: "captured-workspace",
-          limitation: "External projects are not inspected",
-          baseline: "baseline",
-          directMemberships: [],
-          blockers: [],
-          allowed: true,
-        },
-        diagnostics: [],
-      }),
+      previewRebind: () =>
+        Effect.succeed({
+          value: {
+            kind: "rebind" as const,
+            address,
+            owner: "replacement",
+            ownerPath: "different/root",
+            proof: "proven" as const,
+            scope: "captured-workspace" as const,
+            limitation: "External projects are not inspected",
+            baseline: "baseline",
+            directMemberships: [],
+            blockers: [],
+            allowed: true,
+          },
+          diagnostics: [],
+        }),
     }),
   );
   expect(
@@ -72,18 +87,19 @@ test("Rebind rejects a stale preview whose structural request no longer matches"
 test("Uninstall rejects a stale preview whose installed structural address differs", async () => {
   const effects = createTuiEffects(
     directSourceCore(workspaceProjection(), {
-      previewUninstall: async () => ({
-        value: {
-          kind: "uninstall",
-          installed: [{ source: "team-main", path: "other" }],
-          directMemberships: [],
-          disappearingSelectors: [],
-          retainedSelectors: [],
-          blockers: [],
-          allowed: true,
-        },
-        diagnostics: [],
-      }),
+      previewUninstall: () =>
+        Effect.succeed({
+          value: {
+            kind: "uninstall" as const,
+            installed: [{ source: "team-main", path: "other" }],
+            directMemberships: [],
+            disappearingSelectors: [],
+            retainedSelectors: [],
+            blockers: [],
+            allowed: true,
+          },
+          diagnostics: [],
+        }),
     }),
   );
   expect(await effects.reviewInstalled({ kind: "uninstall", address })).toBeUndefined();
@@ -98,13 +114,18 @@ test("Installed Skill execution is duplicate-safe and cancellation settles the c
   let executions = 0;
   const effects = createTuiEffects(
     directSourceCore(workspaceProjection(), {
-      uninstallSkills: async (_environment: import("@skctl/core").CoreOptions, _request, options) =>
-        new Promise((_, reject) => {
+      uninstallSkills: () =>
+        Effect.suspend(() => {
           executions++;
-          options?.signal?.addEventListener("abort", () => {
-            aborts++;
-            reject(new SkctlError("CANCELLED", "uninstall cancelled"));
-          });
+          // Mutations run on an uninterruptible fiber: the wait itself is the
+          // provider's interruptible region where cancellation lands. The
+          // interruption propagates as-is, exactly like a provider whose work
+          // stops at the abort — the boundary projects it as the cancellation.
+          return Effect.interruptible(
+            Effect.callback<never>((_resume, signal) => {
+              signal.addEventListener("abort", () => aborts++);
+            }),
+          );
         }),
     }),
   );
@@ -119,16 +140,16 @@ test("Installed Skill execution is duplicate-safe and cancellation settles the c
   expect(effects.operation.problem()).toEqual({
     code: "CANCELLED",
     severity: "warning",
-    message: "uninstall cancelled",
+    message: "Operation cancelled",
   });
 });
 test("Rebind settles only after the one coherent refresh succeeds", async () => {
   const rebound = workspaceProjection({ includeDirect: false, includeContribution: false });
   const effects = createTuiEffects(
     directSourceCore(workspaceProjection(), {
-      getWorkspace: async () => ({ value: rebound, diagnostics: [] }),
-      previewRebind: async () => ({
-        value: {
+      getWorkspace: () => Effect.succeed({ value: rebound, diagnostics: [] }),
+      previewRebind: () => {
+        const impact: PreviewedRebindImpact = {
           kind: "rebind",
           address,
           owner: "replacement",
@@ -140,9 +161,9 @@ test("Rebind settles only after the one coherent refresh succeeds", async () => 
           directMemberships: [],
           blockers: [],
           allowed: true,
-        },
-        diagnostics: [],
-      }),
+        };
+        return Effect.succeed({ value: impact, diagnostics: [] });
+      },
     }),
   );
   const review = await effects.reviewInstalled({
@@ -165,11 +186,11 @@ test("Rebind preview retry repeats one exact structural request after a failure"
   };
   const effects = createTuiEffects(
     directSourceCore(workspaceProjection(), {
-      previewRebind: async (_environment: import("@skctl/core").CoreOptions, value) => {
-        calls.push(value);
-        if (attempt++ === 0) throw new SkctlError("PROVIDER_UNAVAILABLE", "offline");
-        return {
-          value: {
+      previewRebind: (value) =>
+        Effect.suspend(() => {
+          calls.push(value);
+          if (attempt++ === 0) return Effect.fail(new LockTimeout({ message: "offline" }));
+          const impact: PreviewedRebindImpact = {
             kind: "rebind",
             address,
             owner: "replacement",
@@ -181,10 +202,9 @@ test("Rebind preview retry repeats one exact structural request after a failure"
             directMemberships: [],
             blockers: [],
             allowed: true,
-          },
-          diagnostics: [],
-        };
-      },
+          };
+          return Effect.succeed({ value: impact, diagnostics: [] });
+        }),
     }),
   );
   expect(await effects.reviewInstalled(request)).toBeUndefined();
@@ -197,23 +217,13 @@ test("Rebind preview retry repeats one exact structural request after a failure"
   ]);
 });
 test("Cancelled Installed Skill preview suppresses a late successful review", async () => {
-  let resolve!: (value: {
-    readonly value: {
-      readonly kind: "uninstall";
-      readonly installed: readonly (typeof address)[];
-      readonly directMemberships: readonly [];
-      readonly disappearingSelectors: readonly [];
-      readonly retainedSelectors: readonly [];
-      readonly blockers: readonly [];
-      readonly allowed: true;
-    };
-    readonly diagnostics: readonly [];
-  }) => void;
+  type Reply = Effect.Success<ReturnType<typeof import("@skctl/core").previewUninstall>>;
+  let resolve!: (value: Reply) => void;
   const effects = createTuiEffects(
     directSourceCore(workspaceProjection(), {
-      previewUninstall: async () =>
-        new Promise((resolvePreview) => {
-          resolve = resolvePreview;
+      previewUninstall: () =>
+        Effect.callback<Reply>((resume) => {
+          resolve = (value) => resume(Effect.succeed(value));
         }),
     }),
   );

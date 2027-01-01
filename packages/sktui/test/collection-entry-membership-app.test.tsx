@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import type { WorkspaceView, MembershipBatchImpact, OperationResult } from "@skctl/core";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
 const result = <T,>(value: T): OperationResult<T> => ({
   value,
@@ -107,7 +109,7 @@ async function manageCurrent(setup: Awaited<ReturnType<typeof testRender>>) {
 }
 test("RENDER immediate Collections navigation keeps shell focus when no detail follows", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(projection([]))} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection([]))} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -128,6 +130,7 @@ test("RENDER rapid Collections detail navigation does not let shell focus steal 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(
           projection([{ kind: "direct", entryName: "guide-entry", owner: owner() }]),
         )}
@@ -216,21 +219,19 @@ test("RENDER Collection Entry Space selection is isolated from Relations and con
   );
   const core = {
     ...base,
-    loadInstalledSkill: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.loadInstalledSkill>[1],
-    ) => {
-      loads++;
-      return {
-        address: request.address,
-        name: request.address.path,
-        description: "",
-        rawText: "",
-        markdownText: "",
-      };
-    },
+    loadInstalledSkill: (request: Parameters<typeof base.loadInstalledSkill>[0]) =>
+      Effect.suspend(() => {
+        loads++;
+        return Effect.succeed({
+          address: request.address,
+          name: request.address.path,
+          description: "",
+          rawText: "",
+          markdownText: "",
+        });
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -292,7 +293,7 @@ test("RENDER one Membership with multiple origins has one row and exact cardinal
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(multiOrigin)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(multiOrigin)} exit={() => {}} />,
     {
       width: 120,
       height: 40,
@@ -327,14 +328,13 @@ test("RENDER Membership Manage opens a non-destructive origin inspector", async 
   const sourceCore = directSourceCore(base);
   const core = {
     ...sourceCore,
-    previewMembershipBatch: async (
-      ...args: Parameters<typeof sourceCore.previewMembershipBatch>
-    ) => {
-      previews++;
-      return sourceCore.previewMembershipBatch(...args);
-    },
+    previewMembershipBatch: (...args: Parameters<typeof sourceCore.previewMembershipBatch>) =>
+      Effect.suspend(() => {
+        previews++;
+        return sourceCore.previewMembershipBatch(...args);
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -358,6 +358,7 @@ test.each([
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(
             projection([
               {
@@ -407,28 +408,28 @@ test("RENDER cancelling direct Membership removal retains the inspector origin a
   const base = directSourceCore(initial);
   const core = {
     ...base,
-    previewMembershipBatch: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.previewMembershipBatch>[1],
-    ) => {
-      previews.push(request);
-      return result({
-        ...batchImpact(request),
-        decision: {
-          kind: "direct" as const,
-          owner: owner(),
-        },
-      });
-    },
-    editMembers: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.editMembers>[1],
-    ) => {
-      changes.push(request);
-      return result({ level: "project" as const, file: "skctl.jsonc", changed: true });
-    },
+    previewMembershipBatch: (request: Parameters<typeof base.previewMembershipBatch>[0]) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed(
+          result({
+            ...batchImpact(request),
+            decision: {
+              kind: "direct" as const,
+              owner: owner(),
+            },
+          }),
+        );
+      }),
+    editMembers: (request: Parameters<typeof base.editMembers>[0]) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.succeed(
+          result({ level: "project" as const, file: "skctl.jsonc", changed: true }),
+        );
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -476,23 +477,23 @@ test("RENDER same-owner Collection Entry removals preview and change once, then 
   const base = directSourceCore(initial);
   const core = {
     ...base,
-    getWorkspace: async () => result(++refreshes === 1 ? initial : refreshed),
-    previewMembershipBatch: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.previewMembershipBatch>[1],
-    ) => {
-      previews.push(request);
-      return result(batchImpact(request));
-    },
-    editMembers: (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.editMembers>[1],
-    ) => {
-      changes.push(request);
-      return writing.promise;
-    },
+    getWorkspace: () =>
+      Effect.suspend(() => {
+        refreshes++;
+        return Effect.succeed(result(refreshes === 1 ? initial : refreshed));
+      }),
+    previewMembershipBatch: (request: Parameters<typeof base.previewMembershipBatch>[0]) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed(result(batchImpact(request)));
+      }),
+    editMembers: (request: Parameters<typeof base.editMembers>[0]) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.promise(() => writing.promise);
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -575,23 +576,25 @@ test("RENDER mixed direct and linked Entry origins removes only the direct origi
   const base = directSourceCore(initial);
   const core = {
     ...base,
-    getWorkspace: async () => result(++refreshes === 1 ? initial : refreshed),
-    previewMembershipBatch: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.previewMembershipBatch>[1],
-    ) => {
-      previews.push(request);
-      return result(batchImpact(request));
-    },
-    editMembers: async (
-      _environment: import("@skctl/core").CoreOptions,
-      request: Parameters<typeof base.editMembers>[1],
-    ) => {
-      changes.push(request);
-      return result({ level: "project" as const, file: "skctl.jsonc", changed: true });
-    },
+    getWorkspace: () =>
+      Effect.suspend(() => {
+        refreshes++;
+        return Effect.succeed(result(refreshes === 1 ? initial : refreshed));
+      }),
+    previewMembershipBatch: (request: Parameters<typeof base.previewMembershipBatch>[0]) =>
+      Effect.suspend(() => {
+        previews.push(request);
+        return Effect.succeed(result(batchImpact(request)));
+      }),
+    editMembers: (request: Parameters<typeof base.editMembers>[0]) =>
+      Effect.suspend(() => {
+        changes.push(request);
+        return Effect.succeed(
+          result({ level: "project" as const, file: "skctl.jsonc", changed: true }),
+        );
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });
@@ -652,13 +655,20 @@ test("RENDER multi-owner removal opens a no-write task and Escape preserves Entr
   let changes = 0;
   const core = {
     ...base,
-    previewMembershipBatch: async () => (previews++, result({} as MembershipBatchImpact)),
-    editMembers: async () => (
-      changes++,
-      result({ level: "project" as const, file: "skctl.jsonc", changed: false })
-    ),
+    previewMembershipBatch: () =>
+      Effect.suspend(() => {
+        previews++;
+        return Effect.succeed(result({} as MembershipBatchImpact));
+      }),
+    editMembers: () =>
+      Effect.suspend(() => {
+        changes++;
+        return Effect.succeed(
+          result({ level: "project" as const, file: "skctl.jsonc", changed: false }),
+        );
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 79,
     height: 24,
   });
@@ -691,13 +701,20 @@ test("RENDER linked-only Entry removal is Cancel-only and retains selection", as
   let changes = 0;
   const core = {
     ...base,
-    previewMembershipBatch: async () => (previews++, result({} as MembershipBatchImpact)),
-    editMembers: async () => (
-      changes++,
-      result({ level: "project" as const, file: "skctl.jsonc", changed: false })
-    ),
+    previewMembershipBatch: () =>
+      Effect.suspend(() => {
+        previews++;
+        return Effect.succeed(result({} as MembershipBatchImpact));
+      }),
+    editMembers: () =>
+      Effect.suspend(() => {
+        changes++;
+        return Effect.succeed(
+          result({ level: "project" as const, file: "skctl.jsonc", changed: false }),
+        );
+      }),
   };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width: 120,
     height: 40,
   });

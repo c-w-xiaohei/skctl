@@ -4,10 +4,13 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { Effect } from "effect";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { runProcess } from "../../src/runtime/process";
 import { repositoryFixture } from "../provider/repository-fixture";
 import { legacySnapshots } from "../snapshot-fixture";
 import { parseState } from "../../src/storage/transaction";
+import { failure, run, runExit } from "../effect-kit";
 
 type Outcome =
   | "available"
@@ -100,7 +103,12 @@ async function fixture(changed = true) {
     }
     if (path.includes("/blobs/")) {
       const id = path.split("/").at(-1)!,
-        blob = await runProcess({ cmd: ["/usr/bin/git", "cat-file", "blob", id], cwd: value.work });
+        blob = await Effect.runPromise(
+          Effect.provide(
+            runProcess({ cmd: ["/usr/bin/git", "cat-file", "blob", id], cwd: value.work }),
+            BunServices.layer,
+          ),
+        );
       return json({
         sha: id,
         encoding: "base64",
@@ -130,8 +138,11 @@ async function fixture(changed = true) {
       },
     }),
   );
-  await api.installSkills(core, { source: "github", paths: ["chosen"], exactRevision: old });
-  await api.installSkills(core, { source: "github", paths: ["other"], exactRevision: current });
+  await run(api.installSkills({ source: "github", paths: ["chosen"], exactRevision: old }), core);
+  await run(
+    api.installSkills({ source: "github", paths: ["other"], exactRevision: current }),
+    core,
+  );
   const state = JSON.parse(await readFile(stateFile, "utf8"));
   state.version = 2;
   state.installed = await legacySnapshots(join(value.root, "state"), state.installed);
@@ -175,22 +186,26 @@ test("missing legacy comparison metadata fails check without content fallback; e
     try {
       value.setOld("missing");
       const before = await readFile(value.stateFile, "utf8");
-      await expect(api.checkUpdate(value.core, { source: "github" })).rejects.toHaveProperty(
-        "code",
+      expect(failure(await runExit(api.checkUpdate({ source: "github" }), value.core)).code).toBe(
         "SOURCE_NOT_FOUND",
       );
       expect(await readFile(value.stateFile, "utf8")).toBe(before);
       expect(value.requests.some((path) => path.includes("/blobs/"))).toBe(false);
       value.requests.length = 0;
       if (changed) {
-        await api.updateSkills(value.core, {
-          source: "github",
-          paths: ["chosen"],
-          exactRevision: value.current,
-        });
+        await run(
+          api.updateSkills({
+            source: "github",
+            paths: ["chosen"],
+            exactRevision: value.current,
+          }),
+          value.core,
+        );
         const updated = JSON.parse(await readFile(value.stateFile, "utf8"));
         expect(updated.installed.find((item: { path: string }) => item.path === "other")).toEqual(
-          parseState(Buffer.from(before)).installed.find((item) => item.path === "other"),
+          Effect.runSync(parseState(Buffer.from(before))).installed.find(
+            (item) => item.path === "other",
+          ),
         );
         const chosen = updated.installed.find((item: { path: string }) => item.path === "chosen");
         expect(chosen).toMatchObject({
@@ -206,11 +221,14 @@ test("missing legacy comparison metadata fails check without content fallback; e
         expect(value.requests).not.toContain(`/repos/acme/skills/commits/${value.old}`);
         expect(value.requests.filter((path) => path.includes("/blobs/"))).toHaveLength(2);
       } else {
-        await api.updateSkills(value.core, {
-          source: "github",
-          paths: ["chosen"],
-          exactRevision: value.current,
-        });
+        await run(
+          api.updateSkills({
+            source: "github",
+            paths: ["chosen"],
+            exactRevision: value.current,
+          }),
+          value.core,
+        );
         const updated = JSON.parse(await readFile(value.stateFile, "utf8"));
         expect(
           updated.installed.find((item: { path: string }) => item.path === "chosen"),
@@ -229,8 +247,7 @@ test("old metadata 404 followed by lost repository access never becomes digest r
     value.setOld("missing");
     value.disappearOnOldMissing();
     const before = await readFile(value.stateFile, "utf8");
-    await expect(api.checkUpdate(value.core, { source: "github" })).rejects.toHaveProperty(
-      "code",
+    expect(failure(await runExit(api.checkUpdate({ source: "github" }), value.core)).code).toBe(
       "SOURCE_NOT_FOUND",
     );
     expect(value.requests.some((path) => path.includes("/blobs/"))).toBe(false);
@@ -255,19 +272,21 @@ test.each([
     try {
       value.setOld(outcome);
       const before = await readFile(value.stateFile, "utf8");
-      await expect(api.checkUpdate(value.core, { source: "github" })).rejects.toHaveProperty(
-        "code",
+      expect(failure(await runExit(api.checkUpdate({ source: "github" }), value.core)).code).toBe(
         code,
       );
       expect(value.requests).toContain(`/repos/acme/skills/commits/${value.old}`);
       expect(value.requests.some((path) => path.includes("/blobs/"))).toBe(false);
       expect(await readFile(value.stateFile, "utf8")).toBe(before);
       value.requests.length = 0;
-      await api.updateSkills(value.core, {
-        source: "github",
-        paths: ["chosen"],
-        exactRevision: value.current,
-      });
+      await run(
+        api.updateSkills({
+          source: "github",
+          paths: ["chosen"],
+          exactRevision: value.current,
+        }),
+        value.core,
+      );
       expect(value.requests).not.toContain(`/repos/acme/skills/commits/${value.old}`);
       expect(value.requests.filter((path) => path.includes("/blobs/"))).toHaveLength(2);
     } finally {
@@ -281,17 +300,21 @@ test("an unavailable exact target cannot authorize check, removal or publication
   try {
     value.setCurrentUnavailable();
     const before = await readFile(value.stateFile, "utf8");
-    await expect(api.checkUpdate(value.core, { source: "github" })).rejects.toHaveProperty(
-      "code",
+    expect(failure(await runExit(api.checkUpdate({ source: "github" }), value.core)).code).toBe(
       "SOURCE_NOT_FOUND",
     );
-    await expect(
-      api.updateSkills(value.core, {
-        source: "github",
-        paths: ["chosen"],
-        exactRevision: value.current,
-      }),
-    ).rejects.toHaveProperty("code", "SOURCE_NOT_FOUND");
+    expect(
+      failure(
+        await runExit(
+          api.updateSkills({
+            source: "github",
+            paths: ["chosen"],
+            exactRevision: value.current,
+          }),
+          value.core,
+        ),
+      ).code,
+    ).toBe("SOURCE_NOT_FOUND");
     expect(value.requests).not.toContain(`/repos/acme/skills/commits/${value.old}`);
     expect(value.requests.some((path) => path.includes("/blobs/"))).toBe(false);
     expect(await readFile(value.stateFile, "utf8")).toBe(before);

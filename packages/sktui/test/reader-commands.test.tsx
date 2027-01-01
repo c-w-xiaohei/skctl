@@ -2,11 +2,13 @@ import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
 import { TextRenderable } from "@opentui/core";
 import { createSignal } from "solid-js";
+import { Effect } from "effect";
 import { Reader } from "../src/reader";
 import { App } from "../src/app";
 import { createReaderOwner } from "../src/reader/state";
 import { createCommandRegistry } from "../src/commands";
 import type { CommandRecord } from "../src/types";
+import { testCoreBoundary, testCoreRuntime } from "./test-core-runtime";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerAddress, readerContent, readerProjection } from "./installed-reader.fixture";
 import {
@@ -17,7 +19,7 @@ import {
   waitForReaderBody,
 } from "./reader-test-controls";
 function readerState() {
-  const owner = createReaderOwner(directSourceCore(readerProjection()));
+  const owner = createReaderOwner(directSourceCore(readerProjection()), testCoreBoundary());
   owner.select({ source: "team-main", path: "guide" });
   return owner.current()!;
 }
@@ -116,11 +118,13 @@ test("RENDER Reader executes one command once through Enter and pointer without 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            reads.push(request);
-            return readerContent;
-          },
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              reads.push(request);
+              return Effect.succeed(readerContent);
+            }),
         })}
         exit={() => {}}
       />

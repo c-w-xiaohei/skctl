@@ -215,6 +215,10 @@ test("integration panels expose hosts, actions and selectable concrete entries t
   );
   try {
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("integration-entries"));
+    // Panel enumeration walks focusable controls by their painted pane frames;
+    // mount insertion precedes the first frame, so the traversal belongs after
+    // one pumped frame.
+    await setup.renderOnce();
     const panels = createPanelNavigation(setup.renderer.root, registry, () => true);
     expect(panels.order()).toEqual([
       "browser",

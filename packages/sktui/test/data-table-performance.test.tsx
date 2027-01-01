@@ -10,6 +10,7 @@ import { SourceUpdatesPage } from "../src/updates/page";
 import { deriveUpdateScope as buildUpdateScope } from "../src/updates/scope";
 import { createUpdatesState } from "../src/updates/state";
 import { workspaceProjection } from "./direct-source.fixture";
+import { testCoreBoundary } from "./test-core-runtime";
 
 test("PERF 120 selected Skills cache scope derivations instead of reading them per row or movement", async () => {
   const skills = Array.from({ length: 120 }, (_, index) => ({
@@ -54,6 +55,7 @@ test("PERF 120 selected Skills cache scope derivations instead of reading them p
   const setup = await testRender(
     () => (
       <SourceUpdatesPage
+        boundary={testCoreBoundary()}
         state={state}
         source="team-main"
         skills={skills}

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { skillAddressKey } from "@skctl/core";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
@@ -20,23 +21,26 @@ import {
   parsedEscape,
   waitForReaderBody,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("current Skill reads directly and exposes Collection and update commands", async () => {
   const loads: string[] = [];
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment, { address }) => {
-            loads.push(skillAddressKey(address));
-            return {
-              address,
-              name: address.path,
-              description: "",
-              rawText: `Body ${address.path}`,
-              markdownText: `Body ${address.path}`,
-            };
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              loads.push(skillAddressKey(address));
+              return Effect.succeed({
+                address,
+                name: address.path,
+                description: "",
+                rawText: `Body ${address.path}`,
+                markdownText: `Body ${address.path}`,
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -65,7 +69,13 @@ test("current Skill reads directly and exposes Collection and update commands", 
 for (const returnBy of ["escape", "button"] as const) {
   test(`Source inventory retains its selected Skill through Reader and ${returnBy} returns to the Sources list`, async () => {
     const setup = await testRender(
-      () => <App core={directSourceCore(sourceFilteredReaderProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(sourceFilteredReaderProjection())}
+          exit={() => {}}
+        />
+      ),
       { width: 120, height: 40 },
     );
     try {

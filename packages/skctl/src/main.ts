@@ -1,38 +1,34 @@
 import { Command, CommanderError } from "commander";
-import * as api from "@skctl/core";
-import { SkctlError } from "@skctl/core";
+import { Cause } from "effect";
+import { InvalidArgument } from "@skctl/core";
 import { registerHumanCommands } from "./human";
 import { agentCommand } from "./agent";
-import type { CommandContext } from "./command-context";
+import {
+  agentFailure,
+  createCommandContext,
+  humanFailure,
+  type CommandOptions,
+  type FailureCode,
+} from "./command-context";
 import { launchInstalledTui } from "./tui-launcher";
 import { IntegrationError } from "@skctl/integrations";
 import { integrationCommand } from "./human/integration";
-type Output = {
-  write(chunk: string): unknown;
-};
-export interface MainOptions {
-  readonly cwd?: string;
+
+export interface MainOptions extends CommandOptions {
   readonly stdinIsTTY?: boolean;
   readonly stdoutIsTTY?: boolean;
-  readonly stdout?: Output;
-  readonly stderr?: Output;
   readonly launchTui?: typeof launchInstalledTui;
-  readonly api?: Partial<typeof api>;
-  readonly environment?: Partial<api.CoreOptions>;
 }
+
 export async function runMain(argv: readonly string[], options: MainOptions = {}): Promise<number> {
-  const cwd = options.cwd ?? process.cwd();
   const stdinIsTTY = options.stdinIsTTY ?? process.stdin.isTTY === true;
   const stdoutIsTTY = options.stdoutIsTTY ?? process.stdout.isTTY === true;
-  const stdout = options.stdout ?? process.stdout;
-  const stderr = options.stderr ?? process.stderr;
   let code = 0;
-  const launch = async (project?: string) => {
-    active = tui;
-    if (!stdinIsTTY || !stdoutIsTTY)
-      throw new Error("sktui requires an interactive input/output terminal.");
-    code = await (options.launchTui ?? launchInstalledTui)({ cwd, project });
+  const setExitCode = (status: number) => {
+    code = status;
   };
+  const context = createCommandContext(options, setExitCode);
+  const { cwd, stdout, stderr } = context;
   const command = new Command("skctl")
     .exitOverride()
     .enablePositionalOptions()
@@ -42,25 +38,24 @@ export async function runMain(argv: readonly string[], options: MainOptions = {}
       writeErr: (value) => void stderr.write(value),
     })
     .option("--project <path>", "Resolve project and local declarations from this path.");
-  let active = command;
-  const context: CommandContext = {
-    cwd,
-    stdout,
-    stderr,
-    api: { ...api, ...options.api },
-    environment: (action) => ({
-      ...options.environment,
-      cwd,
-      project: action.optsWithGlobals().project,
-    }),
-  };
   registerHumanCommands(command, context);
-  integrationCommand(command, context, (status) => {
-    code = status;
-  });
-  const agent = agentCommand(command, context, (status) => {
-    code = status;
-  });
+  integrationCommand(command, context, setExitCode);
+  const agent = agentCommand(command, context);
+  let failureCode: FailureCode = humanFailure;
+  const launch = async (project?: string) => {
+    failureCode = agentFailure;
+    if (!stdinIsTTY || !stdoutIsTTY)
+      throw new InvalidArgument({
+        message: "sktui requires an interactive input/output terminal.",
+      });
+    try {
+      code = await (options.launchTui ?? launchInstalledTui)({ cwd, project });
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("sktui is not installed."))
+        throw new InvalidArgument({ message: error.message });
+      throw error;
+    }
+  };
   const tui = command
     .command("tui")
     .description("Open the installed sktui in an interactive terminal.")
@@ -70,7 +65,7 @@ export async function runMain(argv: readonly string[], options: MainOptions = {}
   command
     .allowExcessArguments()
     .hook("preSubcommand", (_parent, child) => {
-      active = child;
+      if (child === agent || child === tui) failureCode = agentFailure;
     })
     .action(async () => {
       if (command.args.length) command.error(`unknown command '${command.args[0]}'`);
@@ -79,19 +74,19 @@ export async function runMain(argv: readonly string[], options: MainOptions = {}
     });
   try {
     await command.parseAsync(argv, { from: "user" });
-    return code;
   } catch (error) {
-    const human = active !== agent && active !== tui;
-    const failureCode = human ? 2 : 1;
     if (error instanceof CommanderError) return error.exitCode === 0 ? 0 : failureCode;
-    let message = error instanceof Error ? error.message : "Internal error";
-    if (human)
-      message = `${error instanceof SkctlError || error instanceof IntegrationError ? error.code : "INVALID_ARGUMENT"}: ${message}`;
-    else if (active === agent && !(error instanceof SkctlError)) message = "Internal error";
-    stderr.write(`${message}\n`);
-    return failureCode;
+    // Only known host errors may supply a message outside the Effect error channel.
+    if (error instanceof IntegrationError) context.fail(failureCode, error);
+    else
+      context.fail(
+        failureCode,
+        error instanceof InvalidArgument ? Cause.fail(error) : Cause.die(error),
+      );
   }
+  return code;
 }
+
 if (import.meta.main) {
   const code = await runMain(process.argv.slice(2));
   process.exitCode = code;

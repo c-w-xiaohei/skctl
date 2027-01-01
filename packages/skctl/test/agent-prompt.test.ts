@@ -11,7 +11,7 @@ test("root catalog carries discovery and resource instructions for direct system
   for (const command of [
     "browse <collection-id>",
     "load <selector>",
-    "read <selector>",
+    "read <address>",
     "download <selector>",
     "run <selector>",
   ])
@@ -20,6 +20,53 @@ test("root catalog carries discovery and resource instructions for direct system
   expect(output).toContain(
     '<managed_skill_catalog scope="root"><collection><id>team</id><name>team</name><description>Engineering workflows</description></collection></managed_skill_catalog>',
   );
+});
+
+test("root preamble: the ruled line order and wording exactly — Search and reuse after Enter, unified read in place; every other byte is the cross-version invariant", () => {
+  // Cross-version lock, item 5 of the plan scope (user-authorized change,
+  // final wording and order by ruling): the root preamble is compared byte
+  // for byte against its agreed composition. Exactly the specified
+  // explanation lines may differ from the pre-disclosure version: the
+  // Search line and the reuse line inserted as a pair after the Enter line,
+  // and the Read line replaced in place with the unified-reading form.
+  // Everything else — the three opening sentences, the Enter/Load/Resources/
+  // List/Copy/Run/help command lines byte for byte in their original order,
+  // and the managed_skill_catalog segment — is a byte-level invariant: any
+  // rewording, reordering or whitespace drift outside the specified lines
+  // fails this test.
+  const items = [
+    { kind: "collection", id: "team", name: "team", description: "Engineering workflows" },
+  ] as const;
+  const catalog =
+    '<managed_skill_catalog scope="root"><collection><id>team</id><name>team</name><description>Engineering workflows</description></collection></managed_skill_catalog>';
+  const output = renderAgentCatalog({ kind: "root" }, [...items]);
+  const expected = `${[
+    // Invariant opening sentences: pre-disclosure bytes exactly.
+    "Collection as Skill: description → custom instructions + member descriptions → selected Skill instructions. Follow applicable instructions.",
+    "Before planning or answering, browse relevant Collections and load matching Skills; skip unrelated branches. Use exact displayed addresses.",
+    "Reuse content in context, including across References; reread only if missing (e.g. after compaction) or stale.",
+    // Invariant command lines: byte for byte the pre-disclosure wording.
+    "- Enter: skctl agent browse <collection-id>",
+    // Specified inserted lines in the ruled order: unified search
+    // immediately after Enter, then the Load line in its original place,
+    // then reuse of bodies already expanded into the catalog.
+    "- Search: skctl agent search <query> [--in <collection-id>] [--recursive]",
+    "- Load one or more: skctl agent load <selector> [selector...]",
+    "Bodies already expanded in the catalog are ready to use; do not load them again.",
+    "Resources, as needed (paths relative to Skill Root):",
+    "- List: skctl agent ls <selector> [directory]",
+    // Unified read replacing the legacy resource-only Read line in place.
+    "- Read: skctl agent read <address> [root-relative-path]",
+    "- Copy: skctl agent download <selector> <root-relative-path> --output <host-path>",
+    "- Run: skctl agent run <selector> -- <command> [args...] (temporary Skill copy; use absolute paths for persistent outputs)",
+    "See subcommand --help for options.",
+    // Invariant catalog segment: byte for byte, including the final newline.
+    catalog,
+  ].join("\n")}\n`;
+  expect(output).toBe(expected);
+  // The catalog segment itself never participates in the explanation-line
+  // changes: it appears verbatim, exactly once.
+  expect(output.split(catalog).length).toBe(2);
 });
 
 test("collection catalog preserves typed hierarchy without repeating root instructions", () => {

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { testCoreRuntime } from "./test-core-runtime";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
@@ -8,7 +9,9 @@ import { openAllInstalledSkills, parsedEnter, parsedEscape } from "./reader-test
 
 test("filter edits a category and its values in one visible popup", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 100, height: 30 },
   );
   try {
@@ -29,7 +32,7 @@ test("filter edits a category and its values in one visible popup", async () => 
     expect(values).toBeDefined();
     expect(setup.renderer.currentFocusedRenderable === category).toBe(true);
     expect(category.getSelectedOption()?.value).toBe("Collection");
-    expect(setup.captureCharFrame()).toContain("2 results");
+    expect(await setup.waitForFrame((frame) => frame.includes("2 results"))).toContain("2 results");
 
     const sourceIndex = category.options.findIndex((option) => option.value === "Source");
     const direction = sourceIndex >= category.getSelectedIndex() ? "down" : "up";
@@ -55,7 +58,7 @@ test("filter edits a category and its values in one visible popup", async () => 
     await setup.mockMouse.click(target.screenX + 1, target.screenY + sourceRow);
     await setup.renderOnce();
     expect(setup.renderer.root.findDescendantById("skills-filter-overlay")).toBeDefined();
-    expect(setup.captureCharFrame()).toContain("2 results");
+    expect(await setup.waitForFrame((frame) => frame.includes("2 results"))).toContain("2 results");
 
     await parsedEscape(setup);
     await setup.waitFor(() => !setup.renderer.root.findDescendantById("skills-filter-overlay"));
@@ -65,8 +68,15 @@ test("filter edits a category and its values in one visible popup", async () => 
     const reopened = setup.renderer.root.findDescendantById(
       "skills-filter-dimensions",
     ) as SelectRenderable;
-    await setup.mockMouse.click(reopened.screenX + 1, reopened.screenY + sourceIndex);
-    await setup.renderOnce();
+    // Coordinates are valid only once the reopened popup is painted;
+    // clicking with pre-layout positions left the category on Collection
+    // (observed) and the Source values never appeared.
+    await setup.waitForFrame((frame) => frame.includes("Search Collections"));
+    const reopenedSourceRow = reopened.options.findIndex((option) => option.value === "Source");
+    expect(reopenedSourceRow).toBeGreaterThanOrEqual(0);
+    await setup.mockMouse.click(reopened.screenX + 1, reopened.screenY + reopenedSourceRow);
+    await setup.waitFor(() => reopened.getSelectedOption()?.value === "Source");
+    await setup.waitForFrame((frame) => frame.includes("Search Sources"));
     expect(
       (
         setup.renderer.root.findDescendantById("skills-filter-values") as SelectRenderable

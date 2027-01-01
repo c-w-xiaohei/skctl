@@ -120,6 +120,7 @@ test("workspace reconciliation drops expansion paths that disappeared", () => {
       status: "complete",
       managed: true,
       use: [],
+      useEntries: { collections: [], skills: [] },
       collectionsView: [],
     },
   });

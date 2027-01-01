@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerContent, readerProjection, readerResources } from "./installed-reader.fixture";
 import {
   enterLive,
@@ -15,7 +17,13 @@ import {
 test("search owns printable keys and Ctrl+C without quitting or changing route", async () => {
   let exits = 0;
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => exits++} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(readerProjection())}
+        exit={() => exits++}
+      />
+    ),
     { width: 120, height: 40, exitOnCtrlC: false },
   );
   try {
@@ -39,7 +47,13 @@ test("search owns printable keys and Ctrl+C without quitting or changing route",
 test("palette owns arrows, Tab, q and Escape without delivering them to the page", async () => {
   let exits = 0;
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => exits++} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(readerProjection())}
+        exit={() => exits++}
+      />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -67,18 +81,17 @@ test("Escape leaves resource content before returning from Reader", async () => 
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
-          listInstalledResources: async () => readerResources,
-          readInstalledResource: async (
-            _environment: import("@skctl/core").CoreOptions,
-            request,
-          ) => ({
-            kind: "text",
-            path: request.path,
-            text: "Resource body",
-            format: "text",
-          }),
+          loadInstalledSkill: () => Effect.succeed(readerContent),
+          listInstalledResources: () => Effect.succeed(readerResources),
+          readInstalledResource: (request) =>
+            Effect.succeed({
+              kind: "text" as const,
+              path: request.path,
+              text: "Resource body",
+              format: "text" as const,
+            }),
         })}
         exit={() => {}}
       />

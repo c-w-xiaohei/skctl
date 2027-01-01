@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { InputRenderable, SelectRenderable, ScrollBoxRenderable } from "@opentui/core";
+import {
+  InputRenderable,
+  SelectRenderable,
+  ScrollBoxRenderable,
+  type BaseRenderable,
+} from "@opentui/core";
 import { enterLive, focusLive } from "./reader-test-controls";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
@@ -15,6 +20,7 @@ import {
 } from "../src/collections/collection-table";
 import { directSourceCore, workspaceProjection } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 
 async function parsedEscape(setup: Awaited<ReturnType<typeof testRender>>) {
   await new Promise<void>((resolve) => {
@@ -28,6 +34,16 @@ async function parsedEscape(setup: Awaited<ReturnType<typeof testRender>>) {
     setup.mockInput.pressKey("ESCAPE");
   });
   await setup.renderOnce();
+}
+
+function visibleChain(target: BaseRenderable | null | undefined): boolean {
+  let visible = !!target;
+  let node = target;
+  while (node) {
+    visible &&= node.visible;
+    node = node.parent;
+  }
+  return visible;
 }
 
 async function openCollections(
@@ -416,7 +432,7 @@ test("RENDER Collection browser preserves direct, contributed, derived, linked, 
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -434,7 +450,9 @@ test("RENDER Collection browser preserves direct, contributed, derived, linked, 
 
 test("RENDER Collection query keeps one-line rows and restores the browser after Escape", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(collectionProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -450,7 +468,9 @@ test("RENDER Collection query keeps one-line rows and restores the browser after
 
 test("RENDER App routes Sources to Collections and opens a narrow Collection inspector", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(collectionProjection())} exit={() => {}} />
+    ),
     {
       width: 79,
       height: 24,
@@ -484,7 +504,7 @@ test("RENDER Collections captures the mounted browser scroll and restores it aft
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 79, height: 24 },
   );
   try {
@@ -520,7 +540,13 @@ test.each([120, 80, 79])(
   "RENDER Collection Inspector Esc restores the Collection Work Area at width %i",
   async (width) => {
     const setup = await testRender(
-      () => <App core={directSourceCore(collectionProjection())} exit={() => {}} />,
+      () => (
+        <App
+          {...testCoreRuntime()}
+          core={directSourceCore(collectionProjection())}
+          exit={() => {}}
+        />
+      ),
       { width, height: 24 },
     );
     try {
@@ -560,7 +586,9 @@ test("RENDER Settings Reference Inspect opens exact relation without a mutation 
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(relationProjection)} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(relationProjection)} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -580,7 +608,10 @@ test("RENDER Settings Reference Inspect opens exact relation without a mutation 
       () => !!setup.renderer.root.findDescendantById("collection-relation-inspector"),
     );
     expect(setup.renderer.root.findDescendantById("collection-relation-inspector")).toBeDefined();
-    expect(setup.captureCharFrame()).toContain("Docs");
+    // Assert on the frame the renderer delivers at its own frame boundary: a
+    // bare captureCharFrame can collide with an in-flight render (OutputBusy),
+    // including one started between the wait and a second capture.
+    expect(await setup.waitForFrame((frame) => frame.includes("Docs"))).toContain("Docs");
     expect(setup.renderer.root.findDescendantById("collection-review-choice")).toBeUndefined();
   } finally {
     setup.renderer.destroy();
@@ -595,6 +626,15 @@ test("RENDER Membership Details replaces the member table and exposes exact meta
   try {
     await setup.waitFor(
       () => !!setup.renderer.root.findDescendantById("collection-membership-inspector"),
+    );
+    // Tree membership precedes the native layout solve: the surface box
+    // reports height 0 until a frame assigns the flex-grown rows, and an idle
+    // renderer never starts that pass on its own. Pump one render, then let
+    // the geometry expectation itself be the settling condition.
+    await setup.renderOnce();
+    await setup.waitFor(
+      () =>
+        (setup.renderer.root.findDescendantById("collection-inspector-surface")?.height ?? 0) >= 6,
     );
     expect(!!setup.renderer.root.findDescendantById("collection-relationships")).toBe(false);
     expect(
@@ -799,7 +839,7 @@ test("RENDER Collection browser opens its exact memberships and their ownership 
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -1093,7 +1133,7 @@ test("RENDER Collection Work Area keeps context, tabs, and rows on separate line
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -1134,7 +1174,7 @@ test("TASK7 RENDER Collection browser uses remaining list height for long result
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 40 },
   );
   try {
@@ -1186,7 +1226,7 @@ test("TASK7 RENDER medium Collection browser fills the 80x24 Content height and 
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 24 },
   );
   try {
@@ -1223,7 +1263,7 @@ test("TASK7 RENDER Collection browser preserves query, selection, and scroll thr
     },
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 120, height: 24 },
   );
   try {
@@ -1263,6 +1303,50 @@ test("TASK7 RENDER Collection browser preserves query, selection, and scroll thr
         expect(restored.screenY + restored.height).toBeLessThan(24);
       }
     }
+  } finally {
+    setup.renderer.destroy();
+  }
+});
+
+test("RENDER Collections resize to narrow keeps the focused query input, its value, and the visible list", async () => {
+  const base = workspaceProjection();
+  if (base.effective.status !== "complete") throw new Error("expected complete fixture");
+  const projection = {
+    ...base,
+    effective: {
+      ...base.effective,
+      collectionsView: ["alpha", "bravo", "charlie", "delta"].map((id) => ({
+        id,
+        declared: [],
+        repository: { derived: false, producers: [] },
+        members: [],
+        references: [],
+        links: [],
+      })),
+    },
+  };
+  const setup = await testRender(
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
+    { width: 120, height: 24 },
+  );
+  try {
+    await openCollections(setup);
+    const input = (await focusLive(setup, "collections-query")) as InputRenderable;
+    await setup.mockInput.typeText("alp");
+    await setup.waitFor(
+      () =>
+        (setup.renderer.root.findDescendantById("collections-query") as InputRenderable).value ===
+        "alp",
+    );
+    expect(setup.renderer.currentFocusedRenderable).toBe(input);
+    setup.resize(79, 24);
+    await setup.flush();
+    const resized = setup.renderer.root.findDescendantById("collections-query");
+    expect(visibleChain(resized)).toBe(true);
+    expect((resized as InputRenderable).value).toBe("alp");
+    expect(setup.renderer.currentFocusedRenderable).toBe(resized ?? null);
+    expect(setup.captureCharFrame()).toContain("alpha");
+    expect(visibleChain(setup.renderer.root.findDescendantById("collection-browser"))).toBe(true);
   } finally {
     setup.renderer.destroy();
   }
@@ -1396,7 +1480,9 @@ test("RENDER Collections filter FocusRegistry target is replaced after filter mo
 
 test("RENDER Collection filter controls preserve one-line query filtering and clear controls", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(collectionProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {

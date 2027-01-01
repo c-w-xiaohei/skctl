@@ -2,8 +2,10 @@
 import { expect, test } from "bun:test";
 import { ScrollBoxRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import type { WorkspaceView } from "@skctl/core";
 import { App } from "../src/app";
+import { testCoreRuntime } from "./test-core-runtime";
 import { openMainPage } from "./main-page-controls";
 import { openSettingsCategory } from "./settings-test-controls";
 import { ConfigPage } from "../src/config-page";
@@ -31,13 +33,16 @@ test.each([
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
-          listInstalledResources: async () => readerResources,
-          readInstalledResource: async () =>
-            new Promise((resolve) => {
-              finish = resolve;
-            }),
+          loadInstalledSkill: () => Effect.succeed(readerContent),
+          listInstalledResources: () => Effect.succeed(readerResources),
+          readInstalledResource: () =>
+            Effect.callback<{ kind: "text"; path: string; format: "text"; text: string }>(
+              (resume) => {
+                finish = (value) => resume(Effect.succeed(value));
+              },
+            ),
         })}
         exit={() => {}}
       />
@@ -174,14 +179,17 @@ test("RENDER Reader resource uses shared Back without a route predecessor and pr
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
-          listInstalledResources: async () => readerResources,
-          readInstalledResource: (_environment: import("@skctl/core").CoreOptions, request) =>
-            new Promise((resolve) => {
-              settleRead = resolve;
-              expect(request.path).toBe("docs/guide.md");
-            }),
+          loadInstalledSkill: () => Effect.succeed(readerContent),
+          listInstalledResources: () => Effect.succeed(readerResources),
+          readInstalledResource: (request) =>
+            Effect.callback<{ kind: "text"; path: string; format: "markdown"; text: string }>(
+              (resume) => {
+                settleRead = (value) => resume(Effect.succeed(value));
+                expect(request.path).toBe("docs/guide.md");
+              },
+            ),
         })}
         exit={() => {}}
       />
@@ -219,6 +227,7 @@ test("RENDER Integrations keeps host entries reachable across resize and returns
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(configProjection())}
         integrations={{
           inspect: async (target) => ({
@@ -285,7 +294,9 @@ test("RENDER Integrations keeps host entries reachable across resize and returns
 });
 test("RENDER Config Source inspector returns through the shared header to its selected list", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(configProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(configProjection())} exit={() => {}} />
+    ),
     { width: 80, height: 30 },
   );
   try {
@@ -320,7 +331,13 @@ test("RENDER Config Source inspector returns through the shared header to its se
 });
 test("RENDER compact Collection tree keeps its path readable while shared Back returns to Skills", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(collectionsSourcesProjection())} exit={() => {}} />,
+    () => (
+      <App
+        {...testCoreRuntime()}
+        core={directSourceCore(collectionsSourcesProjection())}
+        exit={() => {}}
+      />
+    ),
     { width: 80, height: 24 },
   );
   try {
@@ -402,8 +419,9 @@ test("RENDER Reader management groups stay inside the actual pane and keep dange
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />

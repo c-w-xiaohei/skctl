@@ -3,9 +3,11 @@ import { expect, test } from "bun:test";
 import { ButtonRenderable } from "@tuiparts/core/button";
 import { ScrollBoxRenderable, SelectRenderable, type BaseRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { openMainPage } from "./main-page-controls";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { collectionsSourcesProjection } from "./collections-sources-operate.fixture";
 import { enterLive, focusLive, parsedEnter, parsedEscape } from "./reader-test-controls";
 type Setup = Awaited<ReturnType<typeof testRender>>;
@@ -29,21 +31,16 @@ async function mount(width = 144, height = 40, projection = collectionsSourcesPr
   const previews: unknown[] = [];
   const core = directSourceCore(projection);
   const preview = core.previewMembershipBatch;
-  core.previewMembershipBatch = async (
-    _environment: import("@skctl/core").CoreOptions,
-    request,
-    options,
-  ) => {
-    previews.push(request);
-    return preview(_environment, request, options);
-  };
+  core.previewMembershipBatch = (request) =>
+    Effect.suspend(() => {
+      previews.push(request);
+      return preview(request);
+    });
   core.addMember =
     core.removeMember =
     core.editMembers =
-      async () => {
-        throw new Error("Unconfirmed collection actions must not write configuration");
-      };
-  const setup = await testRender(() => <App core={core} exit={() => {}} />, {
+      () => Effect.die(new Error("Unconfirmed collection actions must not write configuration"));
+  const setup = await testRender(() => <App {...testCoreRuntime()} core={core} exit={() => {}} />, {
     width,
     height,
   });

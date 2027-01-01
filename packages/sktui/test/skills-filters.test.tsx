@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { InputRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerContent, readerProjection } from "./installed-reader.fixture";
@@ -10,12 +11,14 @@ import {
   openInstallation,
   parsedEnter,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 test("RENDER Skills browser owns slash query and updates its local result count", async () => {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
+          loadInstalledSkill: () => Effect.succeed(readerContent),
         })}
         exit={() => {}}
       />
@@ -50,29 +53,29 @@ test("RENDER filtering selected A reconciles Reader and Details Actions to visib
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (
-            _environment: import("@skctl/core").CoreOptions,
-            { address },
-          ) => {
-            loads.push(address.path);
-            return { ...readerContent, address, name: address.path };
-          },
-          checkUpdate: async (_environment: import("@skctl/core").CoreOptions, { source }) => {
-            checks.push(source);
-            return {
-              value: {
-                source,
-                kind: "github",
-                exactRevision: "a".repeat(40),
-                changed: [{ path: "reference", name: "reference", description: "reference" }],
-                added: [],
-                removed: [],
-                unchanged: [],
-              },
-              diagnostics: [],
-            };
-          },
+          loadInstalledSkill: ({ address }) =>
+            Effect.suspend(() => {
+              loads.push(address.path);
+              return Effect.succeed({ ...readerContent, address, name: address.path });
+            }),
+          checkUpdate: ({ source }) =>
+            Effect.suspend(() => {
+              checks.push(source);
+              return Effect.succeed({
+                value: {
+                  source,
+                  kind: "github" as const,
+                  exactRevision: "a".repeat(40),
+                  changed: [{ path: "reference", name: "reference", description: "reference" }],
+                  added: [],
+                  removed: [],
+                  unchanged: [],
+                },
+                diagnostics: [],
+              });
+            }),
         })}
         exit={() => {}}
       />

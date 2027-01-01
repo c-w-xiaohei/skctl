@@ -5,10 +5,13 @@ import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
 import { readerProjection } from "./installed-reader.fixture";
 import { openAllInstalledSkills } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 
 test("RENDER search shows a compact named match and Enter opens the result", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 140, height: 40 },
   );
   try {

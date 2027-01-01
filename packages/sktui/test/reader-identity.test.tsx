@@ -8,8 +8,10 @@ import {
   type BaseRenderable,
 } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerAddress, readerContent, readerProjection } from "./installed-reader.fixture";
 import {
   enterInstalledAddress,
@@ -68,9 +70,10 @@ test("RENDER Reader names one Installed Skill and retains exact ownership across
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async () => readerContent,
-          listInstalledResources: async () => [],
+          loadInstalledSkill: () => Effect.succeed(readerContent),
+          listInstalledResources: () => Effect.succeed([]),
         })}
         exit={() => {}}
       />
@@ -122,22 +125,21 @@ test("RENDER Reader retains full structural identity and native Markdown/raw wra
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(
           { ...projection, installedSkills: [longSkill] },
           {
-            loadInstalledSkill: async (
-              _environment: import("@skctl/core").CoreOptions,
-              request,
-            ) => {
-              reads.push(request.address);
-              return {
-                ...readerContent,
-                address,
-                name: longSkill.name,
-                markdownText: `# Guide\n\n${longProse}`,
-                rawText: longProse,
-              };
-            },
+            loadInstalledSkill: (request) =>
+              Effect.suspend(() => {
+                reads.push(request.address);
+                return Effect.succeed({
+                  ...readerContent,
+                  address,
+                  name: longSkill.name,
+                  markdownText: `# Guide\n\n${longProse}`,
+                  rawText: longProse,
+                });
+              }),
           },
         )}
         exit={() => {}}

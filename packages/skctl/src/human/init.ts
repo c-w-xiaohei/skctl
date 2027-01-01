@@ -1,34 +1,54 @@
 import type { Command } from "commander";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { SkctlError } from "@skctl/core";
-import type { CommandContext } from "../command-context";
+import { Effect } from "effect";
+import { ConfigSymlink, InvalidArgument } from "@skctl/core";
+import { humanFailure, type CommandContext } from "../command-context";
+import { filesystemFailure } from "./shared";
 
-export function initCommand(parent: Command, { cwd, stdout }: CommandContext) {
+export function initCommand(parent: Command, context: CommandContext) {
+  const { cwd, execute, stdout } = context;
   return parent
     .command("init [path]")
     .option("--host <host>", "project")
-    .action(async (path, flags) => {
-      if (flags.host !== "project" && flags.host !== "local")
-        throw new SkctlError("INVALID_ARGUMENT", "Host must be project or local");
-      const root = resolve(cwd, path ?? ".");
-      const file = join(root, flags.host === "local" ? "skctl.local.jsonc" : "skctl.jsonc");
-      await mkdir(root, { recursive: true });
-      const entry = await lstat(file).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (entry?.isSymbolicLink())
-        throw new SkctlError("CONFIG_SYMLINK", `Configuration file is a symlink: ${file}`);
-      if (entry && !entry.isFile())
-        throw new SkctlError(
-          "INVALID_ARGUMENT",
-          `Configuration path is not an ordinary file: ${file}`,
+    .action(async (path, flags, action) => {
+      const program = Effect.gen(function* () {
+        if (flags.host !== "project" && flags.host !== "local")
+          return yield* new InvalidArgument({ message: "Host must be project or local" });
+        const root = resolve(cwd, path ?? ".");
+        const file = join(root, flags.host === "local" ? "skctl.local.jsonc" : "skctl.jsonc");
+        yield* Effect.tryPromise({
+          try: () => mkdir(root, { recursive: true }),
+          catch: filesystemFailure("Cannot create configuration directory", root),
+        });
+        const entry = yield* Effect.tryPromise({
+          try: () =>
+            lstat(file).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT") throw error;
+              return undefined;
+            }),
+          catch: filesystemFailure("Cannot inspect configuration path", file),
+        });
+        if (entry?.isSymbolicLink())
+          return yield* new ConfigSymlink({ message: `Configuration file is a symlink: ${file}` });
+        if (entry && !entry.isFile())
+          return yield* new InvalidArgument({
+            message: `Configuration path is not an ordinary file: ${file}`,
+          });
+        if (!entry)
+          yield* Effect.tryPromise({
+            try: () => writeFile(file, "{}\n", { flag: "a" }),
+            catch: filesystemFailure("Cannot write configuration file", file),
+          });
+        yield* Effect.sync(
+          () =>
+            void stdout.write(
+              entry
+                ? `Configuration file already exists at ${file}; contents were not changed or validated.\n`
+                : `Initialized configuration at ${file}.\n`,
+            ),
         );
-      if (!entry) await writeFile(file, "{}\n", { flag: "a" });
-      stdout.write(
-        entry
-          ? `Configuration file already exists at ${file}; contents were not changed or validated.\n`
-          : `Initialized configuration at ${file}.\n`,
-      );
+      });
+      await execute(action, humanFailure, program);
     });
 }

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
+import { Effect } from "effect";
 import { TabsTabRenderable } from "@tuiparts/core/tabs";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
@@ -11,6 +12,7 @@ import {
   filterUncollectedSkills,
   openWorkspaceProblems,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
 test("RENDER Skills inventory, membership filter and diagnostics have independent entries", async () => {
   const projection = {
     ...readerProjection(),
@@ -30,7 +32,7 @@ test("RENDER Skills inventory, membership filter and diagnostics have independen
     })),
   };
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     {
       width: 120,
       height: 40,
@@ -50,7 +52,9 @@ test("RENDER Skills inventory, membership filter and diagnostics have independen
 });
 test("RENDER Section Right leaves Installed Skills and mounts the Collections browser once", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 120, height: 40 },
   );
   try {
@@ -78,11 +82,16 @@ test("RENDER first Space marks the focused Installed Skill without an additional
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(projection, {
-          loadInstalledSkill: async () => {
-            loads++;
-            throw new Error("Space must not load content");
-          },
+          loadInstalledSkill: () =>
+            // The count is part of the effect, not its construction: a read
+            // the host never runs must stay uncounted, which is exactly what
+            // the Space assertion measures.
+            Effect.suspend(() => {
+              loads++;
+              return Effect.die(new Error("Space must not load content"));
+            }),
         })}
         exit={() => {}}
       />

@@ -13,6 +13,8 @@ import {
   parsedEscape,
 } from "./reader-test-controls";
 import { openAgentAccess, press, rowId, selected, waitForBody } from "./agent-access-test-controls";
+import { Effect } from "effect";
+import { testCoreRuntime } from "./test-core-runtime";
 const rootPathKey = JSON.stringify([["root", null]]);
 const itemName = (index: number) => `edge-skill-${String(index).padStart(3, "0")}`;
 const itemKey = (index: number) =>
@@ -189,32 +191,34 @@ for (const viewport of [
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(canonicalManagementProjection(), {
-            loadInstalledSkill: async (
-              _environment: import("@skctl/core").CoreOptions,
-              { address },
-            ) => {
-              contentLoads.push(address.path);
-              return {
-                address,
-                name: address.path,
-                description: longDescription,
-                rawText: `Installed body ${address.path}`,
-                markdownText: `# ${address.path}\n\nInstalled body ${address.path}`,
-              };
-            },
-            installSkills: async () => {
-              installs++;
-              throw new Error("browsing Agent access must not install");
-            },
-            updateSkills: async () => {
-              mutations.push("update");
-              throw new Error("direct reading must not update");
-            },
-            discoverSkills: async () => {
-              mutations.push("discover");
-              throw new Error("direct reading must not acquire Source content");
-            },
+            loadInstalledSkill: ({ address }) =>
+              Effect.suspend(() => {
+                contentLoads.push(address.path);
+                return Effect.succeed({
+                  address,
+                  name: address.path,
+                  description: longDescription,
+                  rawText: `Installed body ${address.path}`,
+                  markdownText: `# ${address.path}\n\nInstalled body ${address.path}`,
+                });
+              }),
+            installSkills: () =>
+              Effect.suspend(() => {
+                installs++;
+                return Effect.die(new Error("browsing Agent access must not install"));
+              }),
+            updateSkills: () =>
+              Effect.suspend(() => {
+                mutations.push("update");
+                return Effect.die(new Error("direct reading must not update"));
+              }),
+            discoverSkills: () =>
+              Effect.suspend(() => {
+                mutations.push("discover");
+                return Effect.die(new Error("direct reading must not acquire Source content"));
+              }),
           })}
           exit={() => {}}
         />
@@ -304,18 +308,22 @@ test("RENDER Agent access after scrolling distinguishes a row press from its exa
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(scrolledDisclosureProjection(), {
-          loadInstalledSkill: async () => {
-            contentLoads++;
-            throw new Error("content must remain unloaded");
-          },
-          checkUpdate: async () => {
-            throw new Error("browsing Agent access must not check updates");
-          },
-          installSkills: async () => {
-            installs++;
-            throw new Error("browsing Agent access must not install");
-          },
+          loadInstalledSkill: () =>
+            Effect.suspend(() => {
+              contentLoads++;
+              return Effect.die(new Error("content must remain unloaded"));
+            }),
+          checkUpdate: () =>
+            Effect.suspend(() => {
+              return Effect.die(new Error("browsing Agent access must not check updates"));
+            }),
+          installSkills: () =>
+            Effect.suspend(() => {
+              installs++;
+              return Effect.die(new Error("browsing Agent access must not install"));
+            }),
         })}
         exit={() => {}}
       />

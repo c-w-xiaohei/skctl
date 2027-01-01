@@ -3,13 +3,14 @@ import { InputRenderable, SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerProjection } from "./installed-reader.fixture";
 import { openAllInstalledSkills, parsedEscape } from "./reader-test-controls";
 
 test("live filter popup keeps both panes visible and applies values without closing", async () => {
   const projection = readerProjection();
   const setup = await testRender(
-    () => <App core={directSourceCore(projection)} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(projection)} exit={() => {}} />,
     { width: 80, height: 18 },
   );
   const clickOption = async (id: string, value: string) => {
@@ -32,6 +33,9 @@ test("live filter popup keeps both panes visible and applies values without clos
     const popup = setup.renderer.root.findDescendantById("skills-filter-overlay")!;
     const categories = setup.renderer.root.findDescendantById("skills-filter-dimensions")!;
     const values = setup.renderer.root.findDescendantById("skills-filter-values")!;
+    // Coordinates are valid only after the popup content is painted
+    // (observed: both panes measured at screenX 0).
+    await setup.waitForFrame((frame) => frame.includes("Search Collections"));
     expect(categories.screenX).toBeLessThan(values.screenX);
     expect(categories.screenY).toBeLessThan(values.screenY);
     expect(popup.width).toBeLessThanOrEqual(78);
@@ -82,7 +86,9 @@ test("live filter popup keeps both panes visible and applies values without clos
 
 test("value search retains its native input and highlighting does not apply a filter", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 100, height: 30 },
   );
   try {
@@ -141,7 +147,9 @@ test("value search retains its native input and highlighting does not apply a fi
 
 test("narrow live filter popup stays bounded and Tab does not leave its controls", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(readerProjection())} exit={() => {}} />,
+    () => (
+      <App {...testCoreRuntime()} core={directSourceCore(readerProjection())} exit={() => {}} />
+    ),
     { width: 43, height: 13 },
   );
   try {
@@ -152,11 +160,15 @@ test("narrow live filter popup stays bounded and Tab does not leave its controls
     const popup = setup.renderer.root.findDescendantById("skills-filter-overlay")!;
     expect(popup.width).toBeLessThanOrEqual(41);
     expect(popup.screenY + popup.height).toBeLessThanOrEqual(13);
-    expect(setup.captureCharFrame()).toContain("Search Collections");
+    // The node existing does not mean its text is painted (observed);
+    // waitForFrame drains the render loop first.
+    expect(await setup.waitForFrame((frame) => frame.includes("Search Collections"))).toContain(
+      "Search Collections",
+    );
     expect(
       setup.renderer.root.findDescendantById("skills-filter-dimensions")!.screenX,
     ).toBeLessThan(setup.renderer.root.findDescendantById("skills-filter-search")!.screenX);
-    expect(setup.captureCharFrame()).toContain("2 results");
+    expect(await setup.waitForFrame((frame) => frame.includes("2 results"))).toContain("2 results");
     setup.mockInput.pressTab();
     await setup.renderOnce();
     await setup.waitFor(

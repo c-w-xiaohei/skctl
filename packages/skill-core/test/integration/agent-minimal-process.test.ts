@@ -1,5 +1,7 @@
 import * as api from "../../src/index";
+import { coreLayer } from "../../src/index";
 import { expect, test } from "bun:test";
+import { Effect } from "effect";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -37,10 +39,22 @@ test("Agent preserves multi-line metadata and raw content, forwards exit status 
       userConfigPath: join(config, "skctl/config.jsonc"),
     };
     expect(
-      (await api.discoverSkills(core, { source: "local" })).value.candidates[0]!.description,
+      (
+        await Effect.runPromise(
+          api.discoverSkills({ source: "local" }).pipe(Effect.provide(coreLayer(core))),
+        )
+      ).value.candidates[0]!.description,
     ).toBe("Use for code review.");
-    await api.installSkills(core, { source: "local", paths: ["review"] });
-    expect(await api.loadSkill(core, { selector: "engineering:review" })).toMatchObject({
+    await Effect.runPromise(
+      api
+        .installSkills({ source: "local", paths: ["review"] })
+        .pipe(Effect.provide(coreLayer(core))),
+    );
+    expect(
+      await Effect.runPromise(
+        api.loadSkill({ selector: "engineering:review" }).pipe(Effect.provide(coreLayer(core))),
+      ),
+    ).toMatchObject({
       name: "review",
       description: "Use for code review.",
       text,

@@ -3,13 +3,25 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promise
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  SkctlError,
-  type CoreOptions,
+  ProviderUnavailable,
+  TransactionConflict,
   type OperationResult,
   type UpdateObservation,
   type WorkspaceView,
 } from "@skctl/core";
+import { Effect, Schema } from "effect";
 import { directSourceCore, testEffects, workspaceProjection } from "./direct-source.fixture";
+
+/** Mirror of Core's provider-domain tag, which @skctl/core does not export as a class. */
+class PinnedCommitUnavailable extends Schema.TaggedError<PinnedCommitUnavailable>()(
+  "PINNED_COMMIT_UNAVAILABLE",
+  { message: Schema.String },
+) {}
+
+/** Mirror of Core's provider-domain tag, which @skctl/core does not export as a class. */
+class ProviderTimeout extends Schema.TaggedError<ProviderTimeout>()("PROVIDER_TIMEOUT", {
+  message: Schema.String,
+}) {}
 
 let directory: string;
 let prior: string | undefined;
@@ -69,12 +81,13 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+// Real-time polling: several waits target externally written files (the
+// update schedule), so the wait must be real time — Bun.sleep yields the
+// event loop — and the loop runs until the condition truly holds, never a
+// fixed iteration count. A state that never settles is bounded by each
+// test's own timeout.
 async function until(predicate: () => boolean | Promise<boolean>) {
-  for (let count = 0; count < 200; count++) {
-    if (await predicate()) return;
-    await Bun.sleep(5);
-  }
-  throw new Error("Expected session state did not settle");
+  while (!(await predicate())) await Bun.sleep(5);
 }
 function session(view: WorkspaceView, hooks: Parameters<typeof directSourceCore>[1] = {}) {
   const effects = testEffects(directSourceCore(view, hooks), { cwd: "/project" });
@@ -102,11 +115,15 @@ test("checks are sequential, coalesce a Source, and keep the opaque Core baselin
     pending = deferred<void>();
   const calls: string[] = [];
   const effects = session(view, {
-    checkUpdate: async (_options, { source }) => {
-      calls.push(source);
-      if (source === "first") await pending.promise;
-      return result(observation(source));
-    },
+    checkUpdate: ({ source }) =>
+      Effect.suspend((): Effect.Effect<OperationResult<UpdateObservation>> => {
+        calls.push(source);
+        if (source === "first")
+          return Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+            void pending.promise.then(() => resume(Effect.succeed(result(observation(source)))));
+          });
+        return Effect.succeed(result(observation(source)));
+      }),
   });
   const first = effects.checkUpdates(["first"]);
   const duplicate = effects.checkUpdates(["first"]);
@@ -121,23 +138,25 @@ test("checks are sequential, coalesce a Source, and keep the opaque Core baselin
 test("restart restores through Core retained observation; schedule contains timestamps only and does not slide", async () => {
   const view = snapshot();
   const first = session(view, {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   await first.checkUpdates();
   const saved = await scheduleWritten();
   first.teardown();
   const calls: unknown[] = [];
   const second = session(view, {
-    checkUpdate: async (_options, request) => {
+    checkUpdate: (request) => {
       calls.push(request);
-      return result({
-        ...observation(request.source),
-        baseline: "new-local-baseline",
-        changed: [],
-        unchanged: observation(request.source).changed,
-      });
+      return Effect.succeed(
+        result({
+          ...observation(request.source),
+          baseline: "new-local-baseline",
+          changed: [],
+          unchanged: observation(request.source).changed,
+        }),
+      );
     },
-    getUpdateBaseline: async () => result("new-local-baseline"),
+    getUpdateBaseline: () => Effect.succeed(result("new-local-baseline")),
   });
   await second.startUpdateChecks(view);
   await until(() => !second.checkingActive());
@@ -156,7 +175,7 @@ test.each(["expired", "future", "missing"])(
   async (kind) => {
     const view = snapshot();
     const first = session(view, {
-      checkUpdate: async (_options, { source }) => result(observation(source)),
+      checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
     });
     await first.checkUpdates();
     const saved = await scheduleWritten();
@@ -172,9 +191,9 @@ test.each(["expired", "future", "missing"])(
     );
     const calls: unknown[] = [];
     const next = session(view, {
-      checkUpdate: async (_options, request) => {
+      checkUpdate: (request) => {
         calls.push(request);
-        return result(observation(request.source));
+        return Effect.succeed(result(observation(request.source)));
       },
     });
     await next.startUpdateChecks(view);
@@ -186,26 +205,29 @@ test.each(["expired", "future", "missing"])(
 test("missing retained objects never bypass the eight-hour automatic interval", async () => {
   const view = snapshot();
   const first = session(view, {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   await first.checkUpdates();
   await scheduleWritten();
   first.teardown();
   const calls: unknown[] = [];
-  function checkUpdate(
-    options: CoreOptions,
-    request: { source: string; observation: "retained" },
-  ): Promise<OperationResult<UpdateObservation | undefined>>;
-  function checkUpdate(
-    options: CoreOptions,
-    request: { source: string; observation?: "current" },
-  ): Promise<OperationResult<UpdateObservation>>;
-  async function checkUpdate(
-    _options: CoreOptions,
-    request: { source: string; observation?: "current" | "retained" },
-  ): Promise<OperationResult<UpdateObservation | undefined>> {
+  type CheckError = Effect.Error<ReturnType<typeof import("@skctl/core").checkUpdate>>;
+  function checkUpdate(request: {
+    source: string;
+    observation: "retained";
+  }): Effect.Effect<OperationResult<UpdateObservation | undefined>, CheckError>;
+  function checkUpdate(request: {
+    source: string;
+    observation?: "current";
+  }): Effect.Effect<OperationResult<UpdateObservation>, CheckError>;
+  function checkUpdate(request: {
+    source: string;
+    observation?: "current" | "retained";
+  }): Effect.Effect<OperationResult<UpdateObservation | undefined>, CheckError> {
     calls.push(request);
-    return result(request.observation === "retained" ? undefined : observation(request.source));
+    return Effect.succeed(
+      result(request.observation === "retained" ? undefined : observation(request.source)),
+    );
   }
   const next = session(view, {
     checkUpdate,
@@ -218,18 +240,18 @@ test("missing retained objects never bypass the eight-hour automatic interval", 
 test("retained metadata failure waits for an explicit or due check", async () => {
   const view = snapshot();
   const first = session(view, {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   await first.checkUpdates();
   await scheduleWritten();
   await first.teardown();
   const calls: unknown[] = [];
   const next = session(view, {
-    checkUpdate: async (_options, request) => {
+    checkUpdate: (request) => {
       calls.push(request);
       if (request.observation === "retained")
-        throw new SkctlError("PINNED_COMMIT_UNAVAILABLE", "objects reclaimed");
-      return result(observation(request.source));
+        return Effect.fail(new PinnedCommitUnavailable({ message: "objects reclaimed" }));
+      return Effect.succeed(result(observation(request.source)));
     },
   });
   await next.startUpdateChecks(view);
@@ -241,9 +263,7 @@ test("retained metadata failure waits for an explicit or due check", async () =>
 test("failed automatic attempts stay throttled across restart", async () => {
   const view = snapshot();
   const first = session(view, {
-    checkUpdate: async () => {
-      throw new Error("offline");
-    },
+    checkUpdate: () => Effect.fail(new ProviderUnavailable({ message: "offline" })),
   });
   await first.startUpdateChecks(view);
   await until(() => !first.checkingActive());
@@ -251,9 +271,9 @@ test("failed automatic attempts stay throttled across restart", async () => {
   expect(Object.keys(await schedule())).toHaveLength(1);
   const calls: unknown[] = [];
   const next = session(view, {
-    checkUpdate: async (_options, request) => {
+    checkUpdate: (request) => {
       calls.push(request);
-      throw new Error("no retained observation");
+      return Effect.fail(new ProviderUnavailable({ message: "no retained observation" }));
     },
   });
   await next.startUpdateChecks(view);
@@ -264,18 +284,20 @@ test("failed automatic attempts stay throttled across restart", async () => {
 test("retained startup restores without showing checking activity", async () => {
   const view = snapshot();
   const first = session(view, {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   await first.checkUpdates();
   await first.teardown();
   const started = deferred<void>();
   const held = deferred<void>();
   const next = session(view, {
-    checkUpdate: async (_options, { source }) => {
-      started.resolve();
-      await held.promise;
-      return result(observation(source));
-    },
+    checkUpdate: ({ source }) =>
+      Effect.suspend((): Effect.Effect<OperationResult<UpdateObservation>> => {
+        started.resolve();
+        return Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+          void held.promise.then(() => resume(Effect.succeed(result(observation(source)))));
+        });
+      }),
   });
   await next.startUpdateChecks(view);
   await started.promise;
@@ -290,7 +312,7 @@ test("retained startup restores without showing checking activity", async () => 
 test("manual check interrupts retained-only startup and cannot accept its late observation", async () => {
   const view = snapshot();
   const first = session(view, {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   await first.checkUpdates();
   await scheduleWritten();
@@ -300,14 +322,17 @@ test("manual check interrupts retained-only startup and cannot accept its late o
   const calls: unknown[] = [];
   let signal: AbortSignal | undefined;
   const next = session(view, {
-    checkUpdate: async (_options, request, operation) => {
+    checkUpdate: (request) => {
       calls.push(request);
-      if (request.observation === "retained") {
-        signal = operation?.signal;
-        started.resolve();
-        return held.promise;
-      }
-      return result({ ...observation(request.source), exactRevision: "b".repeat(40) });
+      if (request.observation !== "retained")
+        return Effect.succeed(
+          result({ ...observation(request.source), exactRevision: "b".repeat(40) }),
+        );
+      started.resolve();
+      return Effect.callback<OperationResult<UpdateObservation>>((resume, callbackSignal) => {
+        signal = callbackSignal;
+        void held.promise.then((value) => resume(Effect.succeed(value)));
+      });
     },
   });
   await next.startUpdateChecks(view);
@@ -325,10 +350,13 @@ test("Stop while Core validates a check cannot publish its late result or restar
     started = deferred<void>();
   const view = snapshot();
   const next = session(view, {
-    checkUpdate: async () => {
-      started.resolve();
-      return checked.promise;
-    },
+    checkUpdate: () =>
+      Effect.suspend((): Effect.Effect<OperationResult<UpdateObservation>> => {
+        started.resolve();
+        return Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+          void checked.promise.then((value) => resume(Effect.succeed(value)));
+        });
+      }),
   });
   await next.startUpdateChecks(view);
   await started.promise;
@@ -343,10 +371,11 @@ test("a successful manual check preceding startup is not replaced or queued twic
   const view = snapshot();
   let checks = 0;
   const next = session(view, {
-    checkUpdate: async (_options, { source }) => {
-      checks++;
-      return result(observation(source));
-    },
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks++;
+        return Effect.succeed(result(observation(source)));
+      }),
   });
   await next.checkUpdates();
   await next.startUpdateChecks(view);
@@ -357,7 +386,7 @@ test("a successful manual check preceding startup is not replaced or queued twic
 test("schedule identity separates current environments and Source bindings", async () => {
   const view = snapshot();
   const first = session(view, {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   await first.checkUpdates();
   await scheduleWritten();
@@ -371,9 +400,9 @@ test("schedule identity separates current environments and Source bindings", asy
   };
   const calls: unknown[] = [];
   const next = session(rebound, {
-    checkUpdate: async (_options, request) => {
+    checkUpdate: (request) => {
       calls.push(request);
-      return result(observation(request.source));
+      return Effect.succeed(result(observation(request.source)));
     },
   });
   await next.startUpdateChecks(rebound);
@@ -386,13 +415,15 @@ test("schedule identity separates current environments and Source bindings", asy
 test("Core baseline conflict fails closed without a redundant frontend baseline capture", async () => {
   let baselines = 0;
   const effects = session(snapshot(), {
-    checkUpdate: async () => {
-      throw new SkctlError("TRANSACTION_CONFLICT", "Installed comparison changed; check again");
-    },
-    getUpdateBaseline: async () => {
-      baselines++;
-      return result("changed");
-    },
+    checkUpdate: () =>
+      Effect.fail(
+        new TransactionConflict({ message: "Installed comparison changed; check again" }),
+      ),
+    getUpdateBaseline: () =>
+      Effect.suspend(() => {
+        baselines++;
+        return Effect.succeed(result("changed"));
+      }),
   });
   expect(await effects.checkUpdates()).toBe(false);
   expect(effects.updates()!.group("first")!.status).toBe("failed");
@@ -404,8 +435,10 @@ test("Core baseline conflict fails closed without a redundant frontend baseline 
 test("refresh failure retains labelled facts with their original observation time and does not renew scheduling", async () => {
   let fail = false;
   const effects = session(snapshot(), {
-    checkUpdate: async (_options, { source }) =>
-      result({ ...observation(source), ...(fail ? { refreshError: "offline" } : {}) }),
+    checkUpdate: ({ source }) =>
+      Effect.succeed(
+        result({ ...observation(source), ...(fail ? { refreshError: "offline" } : {}) }),
+      ),
   });
   await effects.checkUpdates();
   const saved = await scheduleWritten();
@@ -424,9 +457,10 @@ test("refresh failure retains labelled facts with their original observation tim
 
 test("provider timeout fails one Source but permits the serial queue to continue", async () => {
   const effects = session(snapshot(["first", "second"]), {
-    checkUpdate: async (_options, { source }) => {
-      if (source === "first") throw new SkctlError("PROVIDER_TIMEOUT", "check deadline expired");
-      return result(observation(source));
+    checkUpdate: ({ source }) => {
+      if (source === "first")
+        return Effect.fail(new ProviderTimeout({ message: "check deadline expired" }));
+      return Effect.succeed(result(observation(source)));
     },
   });
   expect(await effects.checkUpdates()).toBe(false);
@@ -440,14 +474,17 @@ test("manual refresh promotes an automatic queued Source without duplicate work"
     started = deferred<void>();
   const calls: string[] = [];
   const effects = session(view, {
-    checkUpdate: async (_options, { source }) => {
-      calls.push(source);
-      if (source === "first") {
-        started.resolve();
-        await gate.promise;
-      }
-      return result(observation(source));
-    },
+    checkUpdate: ({ source }) =>
+      Effect.suspend((): Effect.Effect<OperationResult<UpdateObservation>> => {
+        calls.push(source);
+        if (source === "first") {
+          started.resolve();
+          return Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+            void gate.promise.then(() => resume(Effect.succeed(result(observation(source)))));
+          });
+        }
+        return Effect.succeed(result(observation(source)));
+      }),
   });
   await effects.startUpdateChecks(view);
   await started.promise;
@@ -464,13 +501,16 @@ test("concurrent automatic starts coalesce; Stop prevents restart and later manu
     started = deferred<void>();
   let calls = 0;
   const effects = session(view, {
-    checkUpdate: async (_options, { source }) => {
-      if (++calls === 1) {
-        started.resolve();
-        return pending.promise;
-      }
-      return result(observation(source));
-    },
+    checkUpdate: ({ source }) =>
+      Effect.suspend((): Effect.Effect<OperationResult<UpdateObservation>> => {
+        if (++calls === 1) {
+          started.resolve();
+          return Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+            void pending.promise.then((value) => resume(Effect.succeed(value)));
+          });
+        }
+        return Effect.succeed(result(observation(source)));
+      }),
   });
   await Promise.all([effects.startUpdateChecks(view), effects.startUpdateChecks(view)]);
   await started.promise;
@@ -486,7 +526,12 @@ test("concurrent automatic starts coalesce; Stop prevents restart and later manu
 
 test("Stop settles all queued check waiters and ignores a late fulfilled read", async () => {
   const gate = deferred<OperationResult<UpdateObservation>>();
-  const effects = session(snapshot(["first", "second"]), { checkUpdate: () => gate.promise });
+  const effects = session(snapshot(["first", "second"]), {
+    checkUpdate: () =>
+      Effect.callback<OperationResult<UpdateObservation>>((resume) => {
+        void gate.promise.then((value) => resume(Effect.succeed(value)));
+      }),
+  });
   const pending = effects.checkUpdates();
   expect(effects.checkActivity()).toMatchObject({ phase: "checking", source: "first" });
   effects.stopUpdateChecks();
@@ -507,18 +552,34 @@ test.each([false, true])(
     let calls = 0,
       signal: AbortSignal | undefined;
     const effects = session(snapshot(["first", "second"]), {
-      checkUpdate: async (_options, { source }, operation) => {
-        if (++calls === 1) {
-          signal = operation?.signal;
-          return gate.promise;
-        }
-        return result(observation(source));
-      },
-      createCollection: async () => {
-        started.resolve();
-        await mutation.promise;
-        return result({ level: "project" as const, file: "skctl.jsonc", changed: true });
-      },
+      checkUpdate: ({ source }) =>
+        Effect.suspend((): Effect.Effect<OperationResult<UpdateObservation>> => {
+          if (++calls === 1)
+            return Effect.callback<OperationResult<UpdateObservation>>((resume, callbackSignal) => {
+              signal = callbackSignal;
+              void gate.promise.then((value) => resume(Effect.succeed(value)));
+            });
+          return Effect.succeed(result(observation(source)));
+        }),
+      createCollection: () =>
+        Effect.suspend(
+          (): Effect.Effect<
+            OperationResult<{ level: "project"; file: string; changed: boolean }>
+          > => {
+            started.resolve();
+            return Effect.callback<
+              OperationResult<{ level: "project"; file: string; changed: boolean }>
+            >((resume) => {
+              void mutation.promise.then(() =>
+                resume(
+                  Effect.succeed(
+                    result({ level: "project" as const, file: "skctl.jsonc", changed: true }),
+                  ),
+                ),
+              );
+            });
+          },
+        ),
     });
     const checking = effects.checkUpdates();
     const changing = effects.createCollection({
@@ -544,15 +605,30 @@ test("queued checks stay visible while mutation owns the lane and Stop does not 
     started = deferred<void>();
   let checks = 0;
   const effects = session(snapshot(), {
-    checkUpdate: async (_options, { source }) => {
-      checks++;
-      return result(observation(source));
-    },
-    createCollection: async () => {
-      started.resolve();
-      await mutation.promise;
-      return result({ level: "project" as const, file: "skctl.jsonc", changed: true });
-    },
+    checkUpdate: ({ source }) =>
+      Effect.suspend(() => {
+        checks++;
+        return Effect.succeed(result(observation(source)));
+      }),
+    createCollection: () =>
+      Effect.suspend(
+        (): Effect.Effect<
+          OperationResult<{ level: "project"; file: string; changed: boolean }>
+        > => {
+          started.resolve();
+          return Effect.callback<
+            OperationResult<{ level: "project"; file: string; changed: boolean }>
+          >((resume) => {
+            void mutation.promise.then(() =>
+              resume(
+                Effect.succeed(
+                  result({ level: "project" as const, file: "skctl.jsonc", changed: true }),
+                ),
+              ),
+            );
+          });
+        },
+      ),
   });
   const changing = effects.createCollection({
     kind: "collection-create",
@@ -573,10 +649,11 @@ test("teardown suppresses late check publication and drains queued waiters", asy
   const gate = deferred<OperationResult<UpdateObservation>>();
   let signal: AbortSignal | undefined;
   const effects = session(snapshot(["first", "second"]), {
-    checkUpdate: (_options, _request, operation) => {
-      signal = operation?.signal;
-      return gate.promise;
-    },
+    checkUpdate: () =>
+      Effect.callback<OperationResult<UpdateObservation>>((resume, callbackSignal) => {
+        signal = callbackSignal;
+        void gate.promise.then((value) => resume(Effect.succeed(value)));
+      }),
   });
   const checking = effects.checkUpdates();
   const state = effects.updates()!,
@@ -592,7 +669,7 @@ test("schedule write errors are nonfatal and never hide a valid live check", asy
   await writeFile(join(directory, "blocked"), "not a directory");
   process.env.SKTUI_UPDATE_SCHEDULE_DIR = join(directory, "blocked");
   const effects = session(snapshot(), {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   expect(await effects.checkUpdates()).toBe(true);
   await until(() => !!effects.updateChecksWarning());
@@ -607,9 +684,9 @@ test("malformed schedule data cannot authorize restoration or submission", async
   const view = snapshot(),
     calls: unknown[] = [];
   const effects = session(view, {
-    checkUpdate: async (_options, request) => {
+    checkUpdate: (request) => {
       calls.push(request);
-      return result(observation(request.source));
+      return Effect.succeed(result(observation(request.source)));
     },
   });
   expect(effects.updatesSubmittable()).toEqual([]);
@@ -625,7 +702,7 @@ test("saving schedule prunes expired timestamps without retaining result payload
     JSON.stringify({ ["0".repeat(64)]: Date.now() - 9 * 60 * 60 * 1000 }),
   );
   const effects = session(snapshot(), {
-    checkUpdate: async (_options, { source }) => result(observation(source)),
+    checkUpdate: ({ source }) => Effect.succeed(result(observation(source))),
   });
   await effects.checkUpdates();
   await effects.teardown();

@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { testRender } from "@opentui/solid";
 import { TextRenderable } from "@opentui/core";
+import { Effect } from "effect";
 import { App } from "../src/app";
 import { directSourceCore } from "./direct-source.fixture";
+import { testCoreRuntime } from "./test-core-runtime";
 import { readerAddress, readerContent, readerProjection } from "./installed-reader.fixture";
 import {
   enterInstalledAddress,
@@ -15,11 +17,13 @@ test("RENDER Reader mounts a paintable content surface", async () => {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(readerProjection(), {
-          loadInstalledSkill: async (_environment: import("@skctl/core").CoreOptions, request) => {
-            reads.push(request);
-            return readerContent;
-          },
+          loadInstalledSkill: (request) =>
+            Effect.suspend(() => {
+              reads.push(request);
+              return Effect.succeed(readerContent);
+            }),
         })}
         exit={() => {}}
       />

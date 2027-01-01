@@ -29,6 +29,8 @@ import {
   parsedEnter,
   type ReaderSetup,
 } from "./reader-test-controls";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 afterEach(() => {
   theme.override(undefined);
   theme.setMode("system");
@@ -246,8 +248,9 @@ test.each([
     const setup = await testRender(
       () => (
         <App
+          {...testCoreRuntime()}
           core={directSourceCore(readerProjection(), {
-            loadInstalledSkill: async () => readerContent,
+            loadInstalledSkill: () => Effect.succeed(readerContent),
           })}
           exit={() => {}}
         />

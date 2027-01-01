@@ -8,7 +8,7 @@ block automatic selection until verified. Existing incompatible hooks remain
 removable and require explicit migration.
 
 The 0.164.0 native binary was staged from the official npm platform package after
-checking its SHA-512 integrity metadata. The bounded Docker probe uses isolated
+checking its SHA-512 integrity metadata. The probe uses isolated
 HOME, CODEX_HOME, project and skctl state. It reviews fixture hooks through the
 same `hooks/list` and `config/batchWrite` protocol used by Codex `/hooks`.
 Production skctl never writes trust records. No real installation was changed.
@@ -33,9 +33,9 @@ following or Skill selection.
 Reproduce with rebuilt skctl and staged native executables:
 
 ```sh
-scripts/resource-run.sh --timeout 180 bun verification/codex-composition.ts \
+bun verification/codex-composition.ts \
   tmp/codex-0.164.0/codex tmp/codex-0.164.0
-scripts/resource-run.sh --timeout 120 bun verification/codex-composition.ts \
+bun verification/codex-composition.ts \
   tmp/codex-real-host-20261027/codex tmp/codex-real-host-20261027
 ```
 
@@ -87,9 +87,9 @@ Inline TOML hooks and post-compaction refresh fail.
 
 ## What ran
 
-The probe runs inside `scripts/resource-run.sh` with an isolated HOME,
+The probe runs with an isolated HOME,
 CODEX_HOME, Git project and skctl state. No real installation, credentials or
-user trust storage are mounted or changed. The wrapper named `skctl` records hook
+user trust storage are used or changed. The wrapper named `skctl` records hook
 stdin and cwd, then executes `dist/skctl-linux-x64` with the original arguments.
 
 Codex is the real executable. A local Responses API recorder replaces only the
@@ -150,10 +150,9 @@ host ignoring the inline configuration. These are separate failures.
 
 ## Historical evidence
 
-Copy the intended native Codex binary into a directory under the checkout so the
-Docker runner can read it. A shell wrapper pointing into an unmounted package
-manager directory is insufficient. Do this preparation before verification.
-Build skctl through the runner if its artifact is missing or stale.
+Copy the intended native Codex binary, not a package-manager shell wrapper, into
+a directory under the checkout. Do this preparation before verification.
+Build skctl if its artifact is missing or stale.
 
 The historical run `tmp/codex-real-host-20261027/run-EsLthH` records the original
 failure. The current probe instead checks default guidance for this version.

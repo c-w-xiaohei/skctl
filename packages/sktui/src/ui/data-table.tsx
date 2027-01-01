@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { BoxRenderable, LayoutEvents, ScrollBoxRenderable, type Renderable } from "@opentui/core";
+import { BoxRenderable, ScrollBoxRenderable, type Renderable } from "@opentui/core";
 import type { BoxOptions } from "@opentui/core";
 import { useRenderer } from "@opentui/solid";
 import {
@@ -257,7 +257,7 @@ export function DataTable<T>(props: DataTableProps<T>) {
     renderer.off("frame", frame);
     root?.off("focused", focus);
     root?.off("blurred", blur);
-    body?.viewport.off(LayoutEvents.RESIZED, resize);
+    body?.viewport.off("resize", resize);
     unregister?.();
   });
 
@@ -545,9 +545,8 @@ export function DataTable<T>(props: DataTableProps<T>) {
         onSizeChange={resize}
         ref={(target: ScrollBoxRenderable) => {
           body = target;
-          target.viewport.on(LayoutEvents.RESIZED, resize);
-          target.verticalScrollBar.focusable = false;
-          target.verticalScrollBar.slider.focusable = false;
+          // Since 0.9 the viewport reports size changes as resize events, not LayoutEvents.RESIZED.
+          target.viewport.on("resize", resize);
         }}
       >
         <Show

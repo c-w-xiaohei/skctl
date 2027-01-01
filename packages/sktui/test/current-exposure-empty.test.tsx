@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { testCoreRuntime } from "./test-core-runtime";
+import { Effect } from "effect";
 import { SelectRenderable } from "@opentui/core";
 import { testRender } from "@opentui/solid";
 import { App } from "../src/app";
@@ -54,7 +56,7 @@ for (const width of [120, 80, 43]) {
   test(`empty Agent catalog chooses Collections directly and cancels back at ${width} columns`, async () => {
     const snapshot = noUse();
     const setup = await testRender(
-      () => <App core={directSourceCore(snapshot)} exit={() => {}} />,
+      () => <App {...testCoreRuntime()} core={directSourceCore(snapshot)} exit={() => {}} />,
       { width, height: 24 },
     );
     try {
@@ -95,7 +97,7 @@ for (const width of [120, 80, 43]) {
 
 test("many Collections reuse the native bounded selection list, not owner-specific recovery controls", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(noUse(false, 18))} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(noUse(false, 18))} exit={() => {}} />,
     { width: 80, height: 30 },
   );
   try {
@@ -119,7 +121,7 @@ test("many Collections reuse the native bounded selection list, not owner-specif
 
 test("global-only workspaces choose Collections at the existing global Config", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(noUse(true))} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(noUse(true))} exit={() => {}} />,
     { width: 100, height: 24 },
   );
   try {
@@ -150,11 +152,13 @@ test("empty Collections guide member selection and may remain empty after cancel
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(snapshot, {
-          editMembers: async () => {
-            writes++;
-            throw new Error("Cancellation must not write members");
-          },
+          editMembers: () =>
+            Effect.suspend(() => {
+              writes++;
+              return Effect.die(new Error("Cancellation must not write members"));
+            }),
         })}
         exit={() => {}}
       />
@@ -179,7 +183,7 @@ test("empty Collections guide member selection and may remain empty after cancel
 
 test("no Collections opens the existing create form without a navigation-only intermediate page", async () => {
   const setup = await testRender(
-    () => <App core={directSourceCore(noUse(false, 0))} exit={() => {}} />,
+    () => <App {...testCoreRuntime()} core={directSourceCore(noUse(false, 0))} exit={() => {}} />,
     { width: 100, height: 24 },
   );
   try {
@@ -202,8 +206,10 @@ test("Collection choice is reachable without a connected Agent", async () => {
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(current, {
-          getWorkspace: async () => ({ value: current, diagnostics: [] }),
+          getWorkspace: () =>
+            Effect.suspend(() => Effect.succeed({ value: current, diagnostics: [] })),
         })}
         exit={() => {}}
       />
@@ -229,31 +235,63 @@ test("Collection choice is reachable without a connected Agent", async () => {
 test("Collection choice previews only checked roots and returns to the catalog without enabling inherited integration again", async () => {
   let current = noUse();
   const written: unknown[] = [];
+  const impacts: unknown[] = [];
   const setup = await testRender(
     () => (
       <App
+        {...testCoreRuntime()}
         core={directSourceCore(current, {
-          getWorkspace: async () => ({ value: current, diagnostics: [] }),
-          setUse: async (_options, request) => {
-            written.push(request);
-            current = {
-              ...current,
-              effective: {
-                ...current.effective,
-                use: request.collections,
-                agent: { ...current.effective.agent, status: "available" },
-              },
-            };
-            return {
-              value: {
-                level: request.level,
-                file: "/project/skctl.jsonc",
-                changed: true,
-                use: { before: [], after: [...request.collections] },
-              },
-              diagnostics: [],
-            };
-          },
+          getWorkspace: () =>
+            Effect.suspend(() => Effect.succeed({ value: current, diagnostics: [] })),
+          previewCollectionUse: (request) =>
+            Effect.suspend(() => {
+              const impact = {
+                kind: "collection-use" as const,
+                scope: "captured-workspace" as const,
+                limitation:
+                  "Only the captured workspace is inspected; other projects and external consumers are not rewritten.",
+                baseline: "fixture-baseline",
+                owner: {
+                  level: "project" as const,
+                  file: "/workspace/skctl/skctl.jsonc",
+                  pointer: "/sources/team-main",
+                },
+                oldCollections: [],
+                newCollections: request.collections,
+                affectedSelectors: [],
+                newlyExposed: [],
+                removedAtOwner: [],
+                retained: [],
+                alternateOwners: [],
+                currentComplete: true,
+                proposedComplete: true,
+                blockers: [],
+                allowed: true,
+              };
+              impacts.push(impact);
+              return Effect.succeed({ value: impact, diagnostics: [] });
+            }),
+          setUse: (request) =>
+            Effect.suspend(() => {
+              written.push(request);
+              current = {
+                ...current,
+                effective: {
+                  ...current.effective,
+                  use: request.collections,
+                  agent: { ...current.effective.agent, status: "available" },
+                },
+              };
+              return Effect.succeed({
+                value: {
+                  level: request.level,
+                  file: "/project/skctl.jsonc",
+                  changed: true,
+                  use: { before: [], after: [...request.collections] },
+                },
+                diagnostics: [],
+              });
+            }),
         })}
         exit={() => {}}
       />
@@ -277,7 +315,19 @@ test("Collection choice previews only checked roots and returns to the catalog w
     await setup.waitForFrame((frame) => frame.includes("New: group-0"));
     await enterLive(setup, "collection-review-confirm");
     await setup.waitFor(() => !!setup.renderer.root.findDescendantById("current-exposure-browser"));
-    expect(written).toEqual([{ level: "project", collections: ["group-0"] }]);
+    expect(written).toHaveLength(1);
+    const submitted = written[0] as {
+      readonly level: string;
+      readonly collections: readonly string[];
+      readonly reviewedImpact?: unknown;
+    };
+    expect(submitted.level).toBe("project");
+    expect(submitted.collections).toEqual(["group-0"]);
+    // The exact preview evidence is carried verbatim into the commit: object
+    // identity with the impact the preview returned, so baseline, owner and
+    // old/new collections are the ones the review displayed.
+    expect(impacts).toHaveLength(1);
+    expect(submitted.reviewedImpact).toBe(impacts[0]);
     expect(setup.renderer.root.findDescendantById("skills-setup-pane")).toBeUndefined();
   } finally {
     setup.renderer.destroy();

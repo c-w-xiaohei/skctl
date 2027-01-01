@@ -208,7 +208,15 @@ for (const kind of [
           case "preview":
             return (
               <InstalledSkillPreviewOverlay
-                request={{ kind: "uninstall", address: { source: collection, path: "guide" } }}
+                // HEAD used path "guide"; that data wraps to exactly the 9-row
+                // viewport at 43x13, so the long target never overflows and the
+                // shared scrollHeight assertion cannot hold. Lengthening only
+                // this case's target keeps the fixture's intent: a target long
+                // enough to force real scrollable overflow.
+                request={{
+                  kind: "uninstall",
+                  address: { source: collection, path: "guide/" + "很长的技能目录/".repeat(6) },
+                }}
                 cancelling={false}
                 onCancel={cancel}
               />
